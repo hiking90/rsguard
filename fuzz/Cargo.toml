@@ -1,0 +1,56 @@
+# cargo-fuzz harness for rsguard's untrusted-input parsers.
+#
+# This is a standalone crate (its own `[workspace]`) so the instrumented
+# fuzz build never leaks into the parent crate's `cargo build`/`cargo
+# test`. Requires a nightly toolchain:
+#
+#   cargo install cargo-fuzz
+#   cargo +nightly fuzz run bin_ra
+#   cargo +nightly fuzz run text_fc
+#   cargo +nightly fuzz run bin_v6
+#   cargo +nightly fuzz run bin_v5
+[package]
+name = "rsguard-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+
+[dependencies.rsguard]
+path = ".."
+
+[[bin]]
+name = "bin_ra"
+path = "fuzz_targets/bin_ra.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "text_fc"
+path = "fuzz_targets/text_fc.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "bin_v6"
+path = "fuzz_targets/bin_v6.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "bin_v5"
+path = "fuzz_targets/bin_v5.rs"
+test = false
+doc = false
+bench = false
+
+# Own workspace: isolates fuzz builds from the parent crate.
+[workspace]

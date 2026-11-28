@@ -1,0 +1,2 @@
+/x/z	-d	system_u:object_r:zlocal_t:s0
+/x/w(/.*)?		system_u:object_r:w_t:s0

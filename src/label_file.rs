@@ -1,0 +1,4469 @@
+// Copyright 2024 Jeff Kim <hiking90@gmail.com>
+// SPDX-License-Identifier: Apache-2.0
+
+//! `SELABEL_CTX_FILE` backend — the `file_contexts` parser, spec
+//! tree, regex compiler, and lookup engine.
+//!
+//! Parses the text format (`file_contexts`, `.local`, `.homedirs`,
+//! `.subs[_dist]`) and the compiled `file_contexts.bin` cache in both
+//! v5 (flat) and v6 (TREE_LAYOUT) layouts (the PCRE2 blob is skipped and
+//! each regex is recompiled through the `regex_compat` RE2 adapter).
+//!
+//! See [`crate::LabelFile`] for the user-facing front-end; this module
+//! is the engine room.
+
+use core::str;
+use std::borrow::Cow;
+use std::collections::HashSet;
+use std::ffi::OsStr;
+use std::fs::{metadata, File, Metadata};
+use std::io::{BufRead, BufReader};
+// `Read` is only used by `subs_init`, which is itself
+// `#[cfg(not(target_os = "android"))]`.
+#[cfg(not(target_os = "android"))]
+use std::io::Read;
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+use regex_automata::dfa::dense::{BuildError, Builder as DenseBuilder, DFA};
+use regex_automata::dfa::sparse::DFA as SparseDFA;
+use regex_automata::dfa::Automaton;
+use regex_automata::nfa::thompson;
+use regex_automata::util::primitives::StateID;
+use regex_automata::util::start::Config as StartConfig;
+use regex_automata::util::syntax;
+use regex_automata::{Anchored, Input};
+
+use crate::restorecon::{SehashAlgorithm, SehashFormat, SehashInput};
+use crate::{errors::*, label::*, mmap::*, regex_compat};
+
+/// Magic at the head of a libselinux `file_contexts.bin` (v1-v6).
+/// `fcontext_bin` only handles v6 TREE_LAYOUT today; the magic is
+/// used to distinguish binary input from text in `process_file`.
+/// Defined once in `fcontext_bin_common` and shared with the readers.
+use crate::fcontext_bin_common::SELINUX_MAGIC_COMPILED_FCONTEXT;
+
+/// Name that stands for a [`LabelFile::from_bytes`] input in error
+/// messages and in [`LabelStats`]'s `Display`. Never opened.
+const MEMORY_SOURCE: &str = "<memory>";
+
+/*
+ * Max depth of specification nodes
+ *
+ * Measure before changing:
+ *   - 2  leads to slower lookup
+ *   - >4 require more memory (and allocations) for no performance gain
+ */
+const SPEC_NODE_MAX_DEPTH: u32 = 3;
+
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum FileKind {
+    #[default]
+    All,
+    Regular,
+    Directory,
+    Socket,
+    Symlink,
+    BlockDevice,
+    CharDevice,
+    Fifo,
+}
+
+impl FileKind {
+    /// Parse a file_contexts mode marker like `-d`, `-b`, `-c`, etc.
+    /// into the matching `FileKind`. Use [`FromStr`](std::str::FromStr)
+    /// for the trait form; this method exists because the return is
+    /// `Option` (mode strings come from a closed set, so absence ==
+    /// "no recognized prefix").
+    pub fn from_mode_str(mode: &str) -> Option<Self> {
+        if mode.chars().nth(0) != Some('-') || mode.len() < 2 {
+            return None;
+        }
+        match mode.chars().nth(1) {
+            Some('d') => Some(Self::Directory),
+            Some('b') => Some(Self::BlockDevice),
+            Some('c') => Some(Self::CharDevice),
+            Some('s') => Some(Self::Socket),
+            Some('l') => Some(Self::Symlink),
+            Some('p') => Some(Self::Fifo),
+            Some('-') => Some(Self::Regular),
+            _ => None,
+        }
+    }
+
+    /// Build a `FileKind` from a POSIX file mode (`stat::st_mode` or the
+    /// `mode` argument of `selabel_lookup`). A zero argument is treated as
+    /// "any kind" — mirroring libselinux's behavior when the caller cannot
+    /// or does not want to constrain by file type.
+    pub fn from_mode(mode: u32) -> Self {
+        use crate::stringrep::{
+            S_IFBLK, S_IFCHR, S_IFDIR, S_IFIFO, S_IFLNK, S_IFMT, S_IFREG, S_IFSOCK,
+        };
+        if mode == 0 {
+            return Self::All;
+        }
+        match mode & S_IFMT {
+            S_IFREG => Self::Regular,
+            S_IFDIR => Self::Directory,
+            S_IFSOCK => Self::Socket,
+            S_IFLNK => Self::Symlink,
+            S_IFBLK => Self::BlockDevice,
+            S_IFCHR => Self::CharDevice,
+            S_IFIFO => Self::Fifo,
+            _ => Self::All,
+        }
+    }
+
+    /// Does this `FileKind` (associated with a spec) cover `wanted`?
+    /// `All` is the wildcard. Equal kinds always match. Anything else fails.
+    fn covers(self, wanted: FileKind) -> bool {
+        matches!(self, FileKind::All) || matches!(wanted, FileKind::All) || self == wanted
+    }
+}
+
+/// The on-disk `file_kind` byte. These values are libselinux's
+/// `LABEL_FILE_KIND_*` numbering (`libselinux/src/label_file.h`), which
+/// is the byte written into a compiled `file_contexts.bin` (v6
+/// TREE_LAYOUT) and read back verbatim — so the mapping MUST match
+/// upstream. rsguard's own random-access archive
+/// (`fcontext_bin_ra`) reuses the same encoding, so this single
+/// conversion is the source of truth for both directions and both
+/// formats (previously two hand-written `match`es had diverged from each
+/// other and from upstream).
+impl From<FileKind> for u8 {
+    fn from(k: FileKind) -> u8 {
+        match k {
+            FileKind::All => 0,
+            FileKind::Directory => 1,
+            FileKind::CharDevice => 2,
+            FileKind::BlockDevice => 3,
+            FileKind::Socket => 4,
+            FileKind::Fifo => 5,
+            FileKind::Symlink => 6,
+            FileKind::Regular => 7,
+        }
+    }
+}
+
+/// A byte above 7 is an error, as in libselinux 3.11's compiled-file
+/// loader (35ac53b5). Earlier releases kept such a byte, which then
+/// matched only lookups with mode 0.
+impl TryFrom<u8> for FileKind {
+    type Error = Error;
+
+    fn try_from(b: u8) -> Result<FileKind> {
+        Ok(match b {
+            0 => FileKind::All,
+            1 => FileKind::Directory,
+            2 => FileKind::CharDevice,
+            3 => FileKind::BlockDevice,
+            4 => FileKind::Socket,
+            5 => FileKind::Fifo,
+            6 => FileKind::Symlink,
+            7 => FileKind::Regular,
+            _ => return Err(Error::invalid_data("compiled spec: file kind byte above 7")),
+        })
+    }
+}
+
+impl std::str::FromStr for FileKind {
+    type Err = Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        Self::from_mode_str(s)
+            .ok_or_else(|| Error::invalid_data("FileKind: unrecognized file_contexts mode marker"))
+    }
+}
+
+#[derive(Default)]
+struct SelabelLookupRec {
+    /// Raw security context string. May borrow into an mmap-backed
+    /// archive (zero-copy graft) or own a heap string (text-compile
+    /// path). The borrowed variant's `'static` lifetime is laundered;
+    /// safety rests on `LabelFile::mmap_regions` outliving every
+    /// reachable `RegexSpec`, same invariant as `dfa_bytes`.
+    ctx_raw: std::borrow::Cow<'static, str>,
+    ctx_trans: Option<String>,
+    lineno: usize,
+}
+
+/// In-memory regex form for a single spec.
+///
+/// Three variants split along two axes:
+///
+/// - **Dense vs Sparse** — which regex-automata DFA representation.
+///   Archive-grafted specs inherit the archive's `dfa_kind`; text-
+///   compiled specs always land as Dense.
+/// - **Owned vs Borrowed** — does the DFA own its transition table
+///   (`Vec<u32>`) or borrow it from an mmap region (`&'static [u32]`
+///   / `&'static [u8]`)? Sparse never lands as owned: archive sparse
+///   is always borrowed and text compilation always emits Dense.
+///
+/// The borrowed variants are the **true zero-copy** lookup path:
+/// `DFA::from_bytes_unchecked` returns a `DFA<&[u32]>` view straight
+/// over the archive bytes, and we keep it that way instead of calling
+/// `to_owned()`. That eliminates ~3.5 MB of per-process heap (731
+/// dense specs × ~5 KB transition table) and lets multiple processes
+/// share the mmap's page-cache backing for DFA bytes.
+///
+/// The `'static` lifetime is laundered: the borrows actually live as
+/// long as the `Arc<Mmap>` parked on [`LabelFile::mmap_regions`].
+/// Field-drop order (`root` above `mmap_regions`) guarantees the
+/// borrows expire first. See [`crate::fcontext_bin_ra::read_mmap`]
+/// for the same invariant.
+enum CompiledDfa {
+    DenseOwned(DFA<Vec<u32>>),
+    DenseBorrowed(DFA<&'static [u32]>),
+    SparseBorrowed(SparseDFA<&'static [u8]>),
+}
+
+/// Dispatch over every [`CompiledDfa`] variant.
+///
+/// The three variants are *different concrete types* in
+/// `regex-automata` — `DFA<Vec<u32>>` and `DFA<&'static [u32]>` share
+/// no trait that's both object-safe and inlinable. We accept the
+/// fan-out, but keep it in one macro so each accessor reads as a
+/// single delegation rather than a multi-line `match`.
+macro_rules! dispatch {
+    ($self:expr, $dfa:ident => $body:expr) => {
+        match $self {
+            CompiledDfa::DenseOwned($dfa) => $body,
+            CompiledDfa::DenseBorrowed($dfa) => $body,
+            CompiledDfa::SparseBorrowed($dfa) => $body,
+        }
+    };
+}
+
+impl CompiledDfa {
+    fn try_search_fwd(&self, input: &Input<'_>) -> bool {
+        dispatch!(self, d => d.try_search_fwd(input).ok().flatten().is_some())
+    }
+
+    fn start_state(&self, config: &StartConfig) -> std::result::Result<StateID, ()> {
+        dispatch!(self, d => d.start_state(config).map_err(|_| ()))
+    }
+
+    fn next_state(&self, state: StateID, byte: u8) -> StateID {
+        dispatch!(self, d => d.next_state(state, byte))
+    }
+
+    fn is_dead_state(&self, state: StateID) -> bool {
+        dispatch!(self, d => d.is_dead_state(state))
+    }
+
+    fn is_quit_state(&self, state: StateID) -> bool {
+        dispatch!(self, d => d.is_quit_state(state))
+    }
+}
+
+/// Tags how `dfa_bytes` (if any) should be decoded into [`CompiledDfa`].
+/// Text-compiled specs use `Dense`; archive-grafted specs inherit
+/// whatever the archive header recorded.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum DfaBytesKind {
+    #[default]
+    Dense,
+    Sparse,
+}
+
+#[derive(Default)]
+struct RegexSpec {
+    lookup_rec: SelabelLookupRec,
+    /// Original regex source string. `Cow::Borrowed` for archive-
+    /// grafted specs (zero-copy into mmap), `Cow::Owned` for text.
+    regex_str: std::borrow::Cow<'static, str>,
+    regex: OnceLock<std::result::Result<CompiledDfa, DfaBuildError>>,
+    /// Pre-serialized DFA from a `.bin.ra` archive, used as the lazy
+    /// init source when present. None means the DFA must be built from
+    /// `regex_str` via `regex_compat` + `build_byte_dfa`.
+    ///
+    /// Storing the raw bytes (rather than calling
+    /// `deserialize_dense_dfa` eagerly during graft) keeps cold-load
+    /// O(text load time): a typical restorecon walker skips most regex
+    /// patterns via `partial_match` and never deserializes them at
+    /// all. Patterns that *do* match pay one deserialize on first
+    /// lookup, identical in cost to text's first-compile.
+    ///
+    /// `Cow` lets us point the slice straight into an mmap-backed
+    /// archive (zero-copy graft, [`Cow::Borrowed`]) **or** keep an
+    /// owned heap copy ([`Cow::Owned`], used by tests and by callers
+    /// who hand us a buffer they don't keep alive). The borrowed
+    /// variant's `'static` lifetime is laundered — see
+    /// [`crate::fcontext_bin_ra::read_mmap`] for the invariant.
+    dfa_bytes: Option<std::borrow::Cow<'static, [u8]>>,
+    /// How to interpret [`Self::dfa_bytes`]. Ignored when `dfa_bytes`
+    /// is `None` (text path always builds dense).
+    dfa_kind: DfaBytesKind,
+    lineno: usize,
+    prefix_len: usize,
+    inputno: usize,
+    file_kind: FileKind,
+}
+
+impl RegexSpec {
+    #[allow(clippy::result_large_err)] // OnceLock closure mirrors build_byte_dfa's signature
+    fn regex(&self) -> std::result::Result<&CompiledDfa, &DfaBuildError> {
+        self.regex
+            .get_or_init(|| {
+                // Archive-backed path: deserialize the precompiled DFA
+                // directly into a borrowed view over the mmap region —
+                // no `to_owned()`, no transition-table copy. The borrow
+                // is laundered to `'static`; safety rests on
+                // `LabelFile::mmap_regions` outliving every reachable
+                // `RegexSpec`, enforced by field-drop order
+                // (`root` declared above `mmap_regions`).
+                //
+                // `from_bytes_unchecked`'s `unsafe` covers two things:
+                //   1. The archive's `src_sha256` stamp was already
+                //      matched against the live text at load time, so
+                //      structural validation can be skipped.
+                //   2. The slice we pass in is on the correct alignment
+                //      boundary — FORMAT_VERS 3's writer-side padding
+                //      guarantees an 8-byte multiple from the archive
+                //      base, and mmap base is page-aligned, so absolute
+                //      addresses are aligned (dense DFAs require 4-byte
+                //      alignment per `align_of::<StateID>()`).
+                if let Some(bytes) = self.dfa_bytes.as_ref() {
+                    // Lifetime laundering: the `Cow::Borrowed` variant
+                    // already pretends `'static`; relaunder through the
+                    // central helper so the `unsafe` lives in exactly
+                    // one place. Owned `Cow` (text-side test specs)
+                    // falls through the same borrow form but is harmless
+                    // — the resulting `DenseBorrowed` is bounded by the
+                    // Cow's drop, which is tied to the `RegexSpec`
+                    // anyway (the OnceLock holding the laundered borrow
+                    // is declared above `dfa_bytes`, so it drops first).
+                    //
+                    // SAFETY: see [`crate::mmap::launder_static`].
+                    let static_bytes: &'static [u8] =
+                        unsafe { crate::mmap::launder_static(bytes.as_ref()) };
+                    match self.dfa_kind {
+                        DfaBytesKind::Dense => {
+                            // SAFETY: archive validated by sha256 stamp;
+                            // alignment guaranteed by FORMAT_VERS 3
+                            // writer padding + page-aligned mmap base.
+                            let view = unsafe { DFA::from_bytes_unchecked(static_bytes) };
+                            match view {
+                                Ok((dfa, _)) => return Ok(CompiledDfa::DenseBorrowed(dfa)),
+                                Err(e) => {
+                                    log::warn!(
+                                        "fcontext_bin_ra: lazy dense dfa decode failed for {:?}: {}; \
+                                         falling back to text compile",
+                                        self.regex_str,
+                                        e
+                                    );
+                                }
+                            }
+                        }
+                        DfaBytesKind::Sparse => {
+                            // SAFETY: archive validated by sha256 stamp;
+                            // sparse DFAs have alignment 1 (no padding
+                            // requirement) — any borrow into the archive
+                            // is well-formed.
+                            let view = unsafe { SparseDFA::from_bytes_unchecked(static_bytes) };
+                            match view {
+                                Ok((dfa, _)) => return Ok(CompiledDfa::SparseBorrowed(dfa)),
+                                Err(e) => {
+                                    log::warn!(
+                                        "fcontext_bin_ra: lazy sparse dfa decode failed for {:?}: {}; \
+                                         falling back to text compile",
+                                        self.regex_str,
+                                        e
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                let translated = match regex_compat::compat_translate(
+                    &self.regex_str,
+                    Path::new("<file_contexts>"),
+                    self.lineno,
+                ) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        log::error!(
+                            "regex_compat rejected {:?}: {}",
+                            self.regex_str,
+                            e
+                        );
+                        return build_byte_dfa("^$").map(CompiledDfa::DenseOwned);
+                    }
+                };
+                build_byte_dfa(&translated).map(CompiledDfa::DenseOwned)
+            })
+            .as_ref()
+    }
+
+    /// Run an anchored fullmatch against `key`. Returns true if the path
+    /// matches this regex.
+    fn matches(&self, key: &[u8]) -> bool {
+        let dfa = match self.regex() {
+            Ok(d) => d,
+            Err(_) => return false,
+        };
+        let input = Input::new(key).anchored(Anchored::Yes);
+        dfa.try_search_fwd(&input)
+    }
+
+    /// Test whether some path with `prefix` as its first bytes could match
+    /// this regex. Used for `partial_match`. Conservative: if anything is
+    /// uncertain we return `true` so callers err on the safe side
+    /// (over-match → restorecon walks the directory; under-match would
+    /// silently skip a directory that needs relabeling).
+    fn could_match_prefix(&self, prefix: &[u8]) -> bool {
+        let dfa = match self.regex() {
+            Ok(d) => d,
+            Err(_) => return true,
+        };
+        // Walk the DFA byte-by-byte over `prefix`. If at any point we reach
+        // a dead state, we can prove no continuation can match. Otherwise
+        // the prefix is a viable lead.
+        let bytes = prefix;
+        let config = StartConfig::new().anchored(Anchored::Yes);
+        let mut state = match dfa.start_state(&config) {
+            Ok(s) => s,
+            Err(_) => return true,
+        };
+        for &b in bytes {
+            state = dfa.next_state(state, b);
+            if dfa.is_dead_state(state) || dfa.is_quit_state(state) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+#[derive(Default)]
+struct LiteralSpec {
+    lookup_rec: SelabelLookupRec,
+    /// Original regex source (kept for diagnostics).
+    regex_str: std::borrow::Cow<'static, str>,
+    /// Decoded literal-match key (no metacharacters; what an exact
+    /// match compares against). Borrowed when grafted from an mmap-
+    /// backed archive, owned for text-compiled specs.
+    literal_match: std::borrow::Cow<'static, str>,
+    lineno: usize,
+    prefix_len: usize,
+    inputno: usize,
+    file_kind: FileKind,
+}
+
+impl LiteralSpec {
+    fn matches(&self, key: &[u8]) -> bool {
+        self.literal_match.as_bytes() == key
+    }
+}
+
+/// A spec that matched a given key, captured during `lookup` for winner
+/// selection; see [`Candidate::better_than`].
+#[derive(Clone)]
+struct Candidate<'a> {
+    ctx_raw: &'a str,
+    ctx_trans: Option<&'a str>,
+    lineno: usize,
+    prefix_len: usize,
+    inputno: usize,
+    is_literal: bool,
+    rule_lineno: usize,
+}
+
+impl<'a> Candidate<'a> {
+    /// libselinux's winner rules (`lookup_check_node`):
+    ///   1. a literal spec beats any regex;
+    ///   2. otherwise the spec that comes last wins: later inputno
+    ///      (local > homedirs > base), then higher lineno.
+    ///
+    /// The fixed prefix length plays no part: libselinux keeps scanning
+    /// a parent node's regexes after a child node matched, and a later
+    /// parent spec replaces the child match. `prefix_len` only ranks
+    /// aliases in [`LabelFile::lookup_best_match`].
+    ///
+    /// On a full tie (v6 literals all have lineno 0) the spec found
+    /// first stays, which is the order the compiled file lists them in.
+    fn better_than(&self, other: &Candidate<'a>) -> bool {
+        if self.is_literal != other.is_literal {
+            return self.is_literal;
+        }
+        (self.inputno, self.rule_lineno) > (other.inputno, other.rule_lineno)
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct SpecNode {
+    /// Literal-prefix segment that selects this node's children
+    /// during tree descent. Borrowed when grafted from an mmap-backed
+    /// archive, owned for text-built nodes.
+    stem: std::borrow::Cow<'static, str>,
+    literal_specs: Vec<LiteralSpec>,
+    regex_specs: Vec<RegexSpec>,
+    children: Vec<SpecNode>,
+}
+
+pub struct LabelFile {
+    /// Base `file_contexts` files, in load order; empty for a
+    /// [`LabelFile::from_bytes`] load. Exposed via `paths()`.
+    paths: Vec<PathBuf>,
+    /// Distribution substitutions (`file_contexts.subs_dist`).
+    /// Internal — `subs.rs`-equivalent lookup is performed inside
+    /// `apply_subs`.
+    pub(crate) dist_subs: Vec<(PathBuf, PathBuf)>,
+    /// Local substitutions (`file_contexts.subs`). Same caveat.
+    pub(crate) subs: Vec<(PathBuf, PathBuf)>,
+
+    /// Root of the spec tree. `SpecNode` is intentionally private;
+    /// callers should drive lookups through `Backend` methods.
+    ///
+    /// `RegexSpec`s reachable from here may borrow into one of
+    /// [`Self::mmap_regions`] when the spec was grafted from an
+    /// mmap-backed `.bin.ra` archive (see
+    /// [`crate::fcontext_bin_ra::read_mmap`]). Rust field-drop order
+    /// runs top-down, so the spec tree is torn down — releasing
+    /// every borrow — **before** the mmap handles below. Keep this
+    /// declaration above `mmap_regions`.
+    pub(crate) root: SpecNode,
+    /// Total number of `Spec`s loaded (literal + regex, all inputs).
+    /// Exposed read-only via `num_specs()`.
+    num_specs: usize,
+
+    /// Specs dropped at load time because the source pattern uses a
+    /// PCRE feature the pure-Rust `regex-automata` backend cannot
+    /// express (lookaround, backref, atomic groups). The count is
+    /// surfaced via [`LabelStats::dropped_specs`] so callers can
+    /// detect silent loss of policy.
+    dropped_specs: usize,
+
+    validating: bool,
+    /// Contexts the kernel already accepted during the current
+    /// validating load. [`Self::compat_validate`] consults it so each
+    /// unique context costs one `<selinuxfs>/context` round trip
+    /// instead of one per spec line. Emptied when `load` returns, so a
+    /// loaded `LabelFile` carries no copy of it.
+    validated_contexts: HashSet<String>,
+    digest: Digest,
+    /// See [`Self::flat_spec_order`].
+    flat_spec_order: OnceLock<Vec<FlatSpecRef>>,
+
+    /// `.bin.ra` mmap handles backing any `Cow::Borrowed` `dfa_bytes`
+    /// reachable from [`Self::root`]. Each loaded archive contributes
+    /// one entry; the order here is irrelevant — what matters is
+    /// that this field drops *after* `root` so borrowed DFA slices
+    /// remain valid for the entire lifetime of the labeler.
+    ///
+    /// `Arc` is used (rather than a bare `Mmap`) so the handle can
+    /// move through the loader without reopening the file, and to
+    /// keep the door open for sharing the same mapping between
+    /// `LabelFile` instances in the future.
+    mmap_regions: Vec<std::sync::Arc<Mmap>>,
+}
+
+impl LabelFile {
+    /// The base `file_contexts` files, in load order; empty when the
+    /// specs came from [`LabelFile::from_bytes`]. Overlays are not
+    /// listed.
+    pub fn paths(&self) -> &[PathBuf] {
+        &self.paths
+    }
+
+    /// Total number of `Spec`s loaded from every input file.
+    pub fn num_specs(&self) -> usize {
+        self.num_specs
+    }
+
+    /// Raw SHA-1 bytes of the spec-files digest. 20 bytes when at
+    /// least one spec file fed the hasher; empty slice for the
+    /// degenerate "no input" case. Internal — `label.rs`'s
+    /// `LabelDigest` wrapper is the public surface.
+    pub(crate) fn digest_bytes(&self) -> &[u8] {
+        self.digest.bytes()
+    }
+
+    /// Spec files that contributed to the digest, in load order.
+    /// Internal — see `LabelDigest::spec_files` for the public form.
+    pub(crate) fn digest_specfile_list(&self) -> &[std::path::PathBuf] {
+        &self.digest.specfile_list
+    }
+
+    /// Force-initialize every `RegexSpec`'s lazy DFA so subsequent
+    /// lookups never pay the compile cost.
+    ///
+    /// **Bench-oriented**, not something most callers should reach
+    /// for. The library's default lazy-compile model is faster end
+    /// to end because `partial_match`-driven walkers skip most
+    /// regex patterns entirely. Use this when you need a fair
+    /// "everything ready" timing comparison between the text and
+    /// `.bin.ra` load paths (where the archive eagerly stages each
+    /// DFA's bytes but defers `from_bytes` until first hit).
+    ///
+    /// Returns the number of regex specs that successfully compiled
+    /// (vs. patterns that `regex_compat` rejected — those are
+    /// excluded from lookup at runtime anyway).
+    #[doc(hidden)]
+    pub fn force_compile_all_regex(&self) -> usize {
+        let mut ok = 0usize;
+        fn walk(node: &SpecNode, ok: &mut usize) {
+            for rx in &node.regex_specs {
+                if rx.regex().is_ok() {
+                    *ok += 1;
+                }
+            }
+            for child in &node.children {
+                walk(child, ok);
+            }
+        }
+        walk(&self.root, &mut ok);
+        ok
+    }
+
+    /// Serialize the loaded spec tree into rsguard's `.bin.ra` format
+    /// using **dense** DFA encoding (the default, fastest-matching
+    /// option). See [`Self::to_bin_ra_with`] for the sparse variant.
+    pub fn to_bin_ra(&self, source_text: &[u8]) -> Result<Vec<u8>> {
+        self.to_bin_ra_with(source_text, BinRaEncoding::Dense)
+    }
+
+    /// Serialize with a caller-chosen DFA encoding. **Sparse** trades
+    /// ~50% smaller on-disk size for ~2× slower matching — appropriate
+    /// for disk-constrained environments (Android system partition,
+    /// embedded images) where boot-time RSS or image bytes matter more
+    /// than per-lookup latency. See [`BinRaEncoding`].
+    ///
+    /// `source_text` is the raw `file_contexts` source whose sha256
+    /// should be stamped into the archive header. Mismatch with the
+    /// live text at load time triggers a fallback to text.
+    pub fn to_bin_ra_with(&self, source_text: &[u8], encoding: BinRaEncoding) -> Result<Vec<u8>> {
+        use crate::fcontext_bin_ra::{ra_version, sha256_of, write, DfaKind, RaArchive};
+
+        // Walk the spec tree pre-order so that every child node lands
+        // in the flat `nodes: Vec<_>` after its parent. A small
+        // recursive helper carries the running sidtab and node list.
+        let mut archive = RaArchive {
+            src_sha256: sha256_of(source_text),
+            ra_version: ra_version().to_owned(),
+            dfa_kind: match encoding {
+                BinRaEncoding::Dense => DfaKind::Dense,
+                BinRaEncoding::Sparse => DfaKind::Sparse,
+            },
+            sidtab: Vec::new(),
+            nodes: Vec::new(),
+        };
+        let mut sidtab_lookup: std::collections::HashSet<String> = std::collections::HashSet::new();
+        emit_node(
+            &self.root,
+            None,
+            &mut archive.sidtab,
+            &mut sidtab_lookup,
+            &mut archive.nodes,
+            encoding,
+        )?;
+        write(&archive)
+    }
+}
+
+/// Encoding choice for [`LabelFile::to_bin_ra_with`].
+///
+/// Dense DFAs win on matching speed at the cost of disk size; sparse
+/// flips that trade-off. Pick **dense** unless you've measured a
+/// concrete disk budget that requires sparse — at AOSP-corpus sizes
+/// dense's matching is roughly 2× faster.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum BinRaEncoding {
+    /// `regex_automata::dfa::dense::DFA` — fastest matching, ~5× the
+    /// PCRE2 reference on disk.
+    Dense,
+    /// `regex_automata::dfa::sparse::DFA` — ~40-50% smaller than dense,
+    /// ~2× slower matching.
+    Sparse,
+}
+
+fn emit_node(
+    node: &SpecNode,
+    parent: Option<u32>,
+    sidtab: &mut Vec<std::borrow::Cow<'static, str>>,
+    sidtab_lookup: &mut std::collections::HashSet<String>,
+    out_nodes: &mut Vec<crate::fcontext_bin_ra::RaNode>,
+    encoding: BinRaEncoding,
+) -> Result<()> {
+    use crate::fcontext_bin_ra::{RaLiteralSpec, RaNode, RaRegexSpec};
+
+    let mut lit_specs = Vec::with_capacity(node.literal_specs.len());
+    for lit in &node.literal_specs {
+        intern_ctx(&lit.lookup_rec.ctx_raw, sidtab, sidtab_lookup);
+        lit_specs.push(RaLiteralSpec {
+            ctx_raw: lit.lookup_rec.ctx_raw.clone(),
+            regex_str: lit.regex_str.clone(),
+            literal_match: lit.literal_match.clone(),
+            file_kind: u8::from(lit.file_kind),
+        });
+    }
+
+    let mut rx_specs = Vec::with_capacity(node.regex_specs.len());
+    for rx in &node.regex_specs {
+        intern_ctx(&rx.lookup_rec.ctx_raw, sidtab, sidtab_lookup);
+        // Force regex compilation so we can serialize the resulting
+        // DFA. Compilation failures are propagated — a half-compiled
+        // archive would be useless.
+        let compiled = match rx.regex() {
+            Ok(d) => d,
+            Err(e) => {
+                log::warn!(
+                    "to_bin_ra: regex compile failed for {:?}: {}",
+                    rx.regex_str,
+                    e
+                );
+                return Err(Error::invalid_data("to_bin_ra: regex compile failed"));
+            }
+        };
+        // Serialize via the dense path regardless of whether the
+        // in-memory form was owned or borrowed — `to_bytes` and
+        // `to_sparse` are `&self` methods, so a borrowed `DFA<&[u32]>`
+        // re-emits identical bytes to its owned twin. Sparse specs
+        // cannot round-trip back to a dense blob (no recovery path),
+        // so we refuse them.
+        let dfa_bytes = match compiled {
+            CompiledDfa::DenseOwned(dense) => emit_dense_bytes(dense, encoding, &rx.regex_str)?,
+            CompiledDfa::DenseBorrowed(dense) => emit_dense_bytes(dense, encoding, &rx.regex_str)?,
+            CompiledDfa::SparseBorrowed(_) => {
+                // Archive-grafted sparse specs cannot be re-serialized
+                // because there's no `from_sparse → dense` in
+                // regex-automata. Run `rsfcontext_compile` against a
+                // freshly loaded text source instead.
+                return Err(Error::invalid_data(
+                    "to_bin_ra: cannot re-serialize an archive-loaded sparse spec",
+                ));
+            }
+        };
+        rx_specs.push(RaRegexSpec {
+            ctx_raw: rx.lookup_rec.ctx_raw.clone(),
+            lineno: rx.lineno as u32,
+            regex_str: rx.regex_str.clone(),
+            prefix_len: rx.prefix_len as u16,
+            file_kind: u8::from(rx.file_kind),
+            dfa_bytes: std::borrow::Cow::Owned(dfa_bytes),
+        });
+    }
+
+    let my_idx = out_nodes.len() as u32;
+    out_nodes.push(RaNode {
+        parent,
+        stem: node.stem.clone(),
+        literal_specs: lit_specs,
+        regex_specs: rx_specs,
+    });
+
+    for child in &node.children {
+        emit_node(
+            child,
+            Some(my_idx),
+            sidtab,
+            sidtab_lookup,
+            out_nodes,
+            encoding,
+        )?;
+    }
+    Ok(())
+}
+
+/// Emit DFA bytes for the writer, picking dense or sparse encoding per
+/// the archive-wide tag. Generic over the source DFA's storage
+/// (`Vec<u32>` or `&[u32]`) so both owned (text-compiled) and
+/// borrowed (mmap-grafted) variants funnel through here without an
+/// explicit `to_owned()`.
+fn emit_dense_bytes<T>(dense: &DFA<T>, encoding: BinRaEncoding, regex_str: &str) -> Result<Vec<u8>>
+where
+    T: AsRef<[u32]>,
+{
+    match encoding {
+        BinRaEncoding::Dense => Ok(dense.to_bytes_little_endian().0),
+        BinRaEncoding::Sparse => dense
+            .to_sparse()
+            .map_err(|e| {
+                log::warn!(
+                    "to_bin_ra: dense → sparse conversion failed for {:?}: {}",
+                    regex_str,
+                    e
+                );
+                Error::invalid_data("to_bin_ra: dense → sparse conversion failed")
+            })
+            .map(|sparse| sparse.to_bytes_little_endian()),
+    }
+}
+
+fn intern_ctx(
+    ctx: &str,
+    sidtab: &mut Vec<std::borrow::Cow<'static, str>>,
+    sidtab_lookup: &mut std::collections::HashSet<String>,
+) {
+    if sidtab_lookup.insert(ctx.to_owned()) {
+        sidtab.push(std::borrow::Cow::Owned(ctx.to_owned()));
+    }
+}
+
+/// Fluent builder for [`LabelFile`].
+///
+/// Defaults match libselinux's `selabel_open` behavior: load the
+/// distribution-default `file_contexts` (plus its `.homedirs` /
+/// `.local` overlays and `.subs[_dist]` substitution maps) without
+/// pre-validation.
+///
+/// ```no_run
+/// use rsguard::LabelFile;
+///
+/// // Distribution default — equivalent to libselinux's
+/// // `selabel_open(SELABEL_CTX_FILE, NULL, 0)`.
+/// let label = LabelFile::open_default()?;
+///
+/// // Custom file_contexts plus pre-flight validation.
+/// let label = LabelFile::builder()
+///     .path("/etc/selinux/targeted/contexts/files/file_contexts")
+///     .validate(true)
+///     .build()?;
+/// # Ok::<(), rsguard::Error>(())
+/// ```
+#[derive(Debug, Default, Clone)]
+pub struct LabelFileBuilder {
+    paths: Vec<PathBuf>,
+    subset: Option<String>,
+    base_only: bool,
+    validate: bool,
+}
+
+/// Most `file_contexts` paths one [`LabelFile`] loads. Each path, and
+/// each of the two overlays, gets its own `u8` input number.
+const MAX_SPEC_FILES: usize = 200;
+
+impl LabelFileBuilder {
+    /// Override the base `file_contexts` path; same as `paths([p])`.
+    pub fn path<P: AsRef<Path>>(self, p: P) -> Self {
+        self.paths([p])
+    }
+
+    /// Load these `file_contexts` files, in order, instead of the
+    /// default one. Mirrors passing several `SELABEL_OPT_PATH` options,
+    /// as Android does with one file per partition (AOSP's libselinux).
+    ///
+    /// A spec in a later file outranks one in an earlier file, as a
+    /// later line outranks an earlier one. The `.homedirs` / `.local`
+    /// overlays are looked for next to the first file only; on Linux
+    /// each file's `.subs_dist` / `.subs` are read. At most 200 files.
+    ///
+    /// The default, when no path is given, is
+    /// [`SelinuxPaths::file_context`](crate::path::SelinuxPaths::file_context)
+    /// on Linux (typically `/etc/selinux/<policy>/contexts/files/file_contexts`)
+    /// and the partition files of
+    /// [`ContextKind::File`](crate::android_contexts::ContextKind::File)
+    /// on Android.
+    pub fn paths<P: AsRef<Path>, I: IntoIterator<Item = P>>(mut self, paths: I) -> Self {
+        self.paths = paths.into_iter().map(|p| p.as_ref().to_owned()).collect();
+        self
+    }
+
+    /// Restrict the loaded specs to keys with this prefix. Mirrors
+    /// libselinux's `SELABEL_OPT_SUBSET`.
+    pub fn subset<S: Into<String>>(mut self, s: S) -> Self {
+        self.subset = Some(s.into());
+        self
+    }
+
+    /// When `true`, skip the optional `.homedirs` / `.local` overlays.
+    /// Mirrors `SELABEL_OPT_BASEONLY`.
+    pub fn base_only(mut self, on: bool) -> Self {
+        self.base_only = on;
+        self
+    }
+
+    /// When `true`, check every spec's context against the loaded policy
+    /// at load time. Mirrors `SELABEL_OPT_VALIDATE`.
+    ///
+    /// Each context other than `<<none>>` goes through
+    /// [`check_context`](crate::check_context): trans→raw translation,
+    /// then a write to `<selinuxfs>/context`. Each unique context is
+    /// checked once per load. Applies to text, v5/v6 `file_contexts.bin`
+    /// and `.bin.ra` input alike.
+    ///
+    /// `build()` then fails with
+    /// - [`Error::InvalidSpecContext`] when the policy rejects a context;
+    /// - the [`Selinux::as_self`](crate::Selinux::as_self) error when
+    ///   SELinux is not enabled and any spec carries a real context —
+    ///   libselinux fails the same way (`ENOENT`).
+    pub fn validate(mut self, on: bool) -> Self {
+        self.validate = on;
+        self
+    }
+
+    /// Drive the load. Errors from a missing or malformed
+    /// `file_contexts` propagate as [`Error::Io`] /
+    /// [`Error::InvalidData`].
+    pub fn build(self) -> Result<LabelFile> {
+        LabelFile::load(self.paths, self.subset, self.base_only, self.validate)
+    }
+
+    /// Load the specs from `data` instead of from a file. `data` is read
+    /// as text, v5 or v6 `file_contexts.bin` by the same magic check a
+    /// file load uses; a `.bin.ra` archive is not accepted.
+    ///
+    /// [`subset`](Self::subset) and [`validate`](Self::validate) apply.
+    /// [`path`](Self::path) and [`base_only`](Self::base_only) do not:
+    /// there is no base path to look for overlays or `subs` files next
+    /// to. The result's [`LabelFile::paths`] is empty, and its digest is
+    /// the SHA-1 of `data` with an empty spec-file list.
+    pub fn build_from_bytes(self, data: &[u8]) -> Result<LabelFile> {
+        LabelFile::load_bytes(data, self.subset, self.validate)
+    }
+}
+
+/// Outcome of [`LabelFile::try_load_bin_ra`].
+enum BinRaLoad {
+    /// Archive grafted; the input is fully loaded.
+    Loaded,
+    /// No archive next to the input; continue with `.bin` / text.
+    Absent,
+    /// Archive present but unusable (stale stamp, version mismatch,
+    /// corrupt). The caller logs the error and continues with `.bin` /
+    /// text.
+    Unusable(Error),
+}
+
+/// One parsed `file_contexts` line, plus the source position needed to
+/// report and validate it. Bundled into a struct so [`LabelFile::insert_spec`]
+/// takes a single argument rather than a long positional list. `prefix`,
+/// `path`, and `inputno` are constant across a `process_text` run; the rest
+/// vary per line.
+struct SpecEntry<'a> {
+    prefix: Option<&'a str>,
+    regex_str: &'a str,
+    file_kind: FileKind,
+    context: &'a str,
+    path: &'a Path,
+    inputno: u8,
+    lineno: usize,
+}
+
+impl LabelFile {
+    /// Open the distribution-default `file_contexts` (equivalent to
+    /// `LabelFile::builder().build()`). On Android this loads every
+    /// partition's file with `base_only`, as
+    /// `selinux_android_file_context_handle` does.
+    pub fn open_default() -> Result<Self> {
+        let builder = Self::builder();
+        #[cfg(target_os = "android")]
+        let builder = builder.base_only(true);
+        builder.build()
+    }
+
+    /// Open a specific `file_contexts` file (equivalent to
+    /// `LabelFile::builder().path(p).build()`).
+    pub fn open<P: AsRef<Path>>(path: P) -> Result<Self> {
+        Self::builder().path(path).build()
+    }
+
+    /// Load `file_contexts` specs from memory (equivalent to
+    /// `LabelFile::builder().build_from_bytes(data)`). See
+    /// [`LabelFileBuilder::build_from_bytes`].
+    pub fn from_bytes(data: &[u8]) -> Result<Self> {
+        Self::builder().build_from_bytes(data)
+    }
+
+    /// Start building a [`LabelFile`].
+    pub fn builder() -> LabelFileBuilder {
+        LabelFileBuilder::default()
+    }
+
+    /// A `LabelFile` with no specs loaded yet.
+    fn empty(paths: Vec<PathBuf>, dist_subs: SubsTable, subs: SubsTable, validating: bool) -> Self {
+        Self {
+            paths,
+            dist_subs,
+            subs,
+            root: SpecNode::default(),
+            num_specs: 0,
+            dropped_specs: 0,
+            validating,
+            validated_contexts: HashSet::new(),
+            digest: Digest::default(),
+            flat_spec_order: OnceLock::new(),
+            mmap_regions: Vec::new(),
+        }
+    }
+
+    fn load_bytes(data: &[u8], subset: Option<String>, validating: bool) -> Result<Self> {
+        let name = Path::new(MEMORY_SOURCE);
+        let mut thiz = Self::empty(Vec::new(), SubsTable::new(), SubsTable::new(), validating);
+        thiz.parse_buffer(data, subset.as_deref(), name, 0)?;
+        if validating {
+            thiz.check_no_duplicate_specs(name)?;
+        }
+        thiz.digest.update(data);
+        thiz.digest.finalize();
+        thiz.validated_contexts = HashSet::new();
+        Ok(thiz)
+    }
+
+    fn load(
+        paths: Vec<PathBuf>,
+        subset: Option<String>,
+        baseonly: bool,
+        validating: bool,
+    ) -> Result<Self> {
+        if paths.len() > MAX_SPEC_FILES {
+            return Err(Error::invalid_data(
+                "LabelFile: more than 200 file_contexts paths",
+            ));
+        }
+        let prefix = subset;
+        let mut digest = Digest::default();
+        let (paths, dist_subs, subs) = resolve_default_paths_and_subs(paths, &mut digest)?;
+
+        let mut thiz = Self::empty(paths.clone(), dist_subs, subs, validating);
+
+        // Base files, inputno 0..n in the given order. Equivalent to
+        // libselinux's file_context_init pass (one pass per
+        // SELABEL_OPT_PATH in AOSP's libselinux).
+        for (inputno, path) in paths.iter().enumerate() {
+            thiz.process_file(path, prefix.as_deref(), &mut digest, inputno as u8)?;
+            // libselinux checks for duplicates in validating mode only,
+            // after each base file and before the overlays are added.
+            // The check covers every spec loaded so far.
+            if validating {
+                thiz.check_no_duplicate_specs(path)?;
+            }
+        }
+
+        // file_contexts.homedirs (inputno n) and file_contexts.local
+        // (inputno n+1), next to the first base file. Both are optional;
+        // their absence is not an error. Later inputs outrank earlier
+        // ones, so local overrides homedirs which overrides the base.
+        if !baseonly {
+            let first = paths[0].as_path();
+            let n = paths.len() as u8;
+            // A missing overlay is fine; a present but broken one fails
+            // the load, as libselinux's `status && errno != ENOENT`.
+            thiz.process_optional_file(first, "homedirs", &mut digest, n, prefix.as_deref())?;
+            thiz.process_optional_file(first, "local", &mut digest, n + 1, prefix.as_deref())?;
+        }
+
+        digest.finalize();
+        thiz.digest = digest;
+        thiz.validated_contexts = HashSet::new();
+
+        Ok(thiz)
+    }
+
+    /// Load the `<path>.<suffix>` overlay (`homedirs`, `local`). It is
+    /// skipped only when none of its forms exists — the [`open_file`]
+    /// candidates or rsguard's `.bin.ra` — as libselinux skips it only on
+    /// `ENOENT` from `open_file`. Errors from a present but broken
+    /// overlay are propagated.
+    fn process_optional_file(
+        &mut self,
+        path: &Path,
+        suffix: &str,
+        digest: &mut Digest,
+        inputno: u8,
+        prefix: Option<&str>,
+    ) -> Result<()> {
+        let candidate = with_suffix(path, suffix);
+        let present = file_candidates(&candidate)
+            .into_iter()
+            .chain([crate::fcontext_bin_ra::candidate_path(&candidate)])
+            .any(|p| p.exists());
+        if !present {
+            return Ok(());
+        }
+        self.process_file(candidate.as_path(), prefix, digest, inputno)
+    }
+
+    fn process_file(
+        &mut self,
+        path: &Path,
+        prefix: Option<&str>,
+        digest: &mut Digest,
+        inputno: u8,
+    ) -> Result<()> {
+        // Try `.bin.ra` first — rsguard's pure-Rust compiled cache.
+        // Success here lets us skip both the libselinux `.bin` reader
+        // and the text parse + regex compile pass.
+        match self.try_load_bin_ra(path, digest, inputno)? {
+            BinRaLoad::Loaded => return Ok(()),
+            BinRaLoad::Absent => { /* not present; fall through */ }
+            BinRaLoad::Unusable(e) => {
+                // Present but unusable (stale stamp, bad blob, version
+                // mismatch). Log so operators can diagnose a precompile
+                // drift, but keep walking the chain.
+                log::info!("fcontext_bin_ra fallback for {}: {}", path.display(), e);
+            }
+        }
+
+        // Try the freshest of `<path>` and `<path>.bin` first; if it
+        // fails, fall back to the oldest one — libselinux's retry for
+        // file_contexts atomic-rename races.
+        let mut last_err: Option<Error> = None;
+        let (num_specs, dropped_specs) = (self.num_specs, self.dropped_specs);
+        for &open_oldest in &[false, true] {
+            if last_err.is_some() {
+                // Undo what the failed attempt added, so only the
+                // candidate that loads contributes specs. libselinux
+                // keeps them; see `remove_input`.
+                self.remove_input(inputno);
+                (self.num_specs, self.dropped_specs) = (num_specs, dropped_specs);
+            }
+            let (file, resolved_path) = open_file(path, open_oldest)?;
+            // Size the mapping from the opened file, not from the stat
+            // that chose it: a file replaced in between (an atomic
+            // rename) may be shorter, and touching pages past its end
+            // raises SIGBUS. libselinux 3.12 does the same (b351eaf6).
+            let len = file
+                .metadata()
+                .map_err(|e| Error::from_io_path("process_file::fstat", &resolved_path, e))?
+                .len();
+            // An empty file is a text file with no specs, as libselinux
+            // reads it (Fedora ships an empty `file_contexts.local`).
+            // `mmap` rejects a zero length, so skip the mapping.
+            let mmap = match len {
+                0 => None,
+                len => Some(Mmap::new(&file, len as usize)?),
+            };
+            let buf = mmap.as_ref().map_or(&[][..], Mmap::as_slice);
+            let parse = self.parse_buffer(buf, prefix, resolved_path.as_path(), inputno);
+
+            match parse {
+                Ok(()) => {
+                    digest.add_specific(buf, resolved_path.as_path());
+                    return Ok(());
+                }
+                Err(e) => {
+                    log::warn!("process_file failed: {}", e);
+                    last_err = Some(e);
+                }
+            }
+        }
+        Err(last_err.expect("loop runs at least once, so an error is recorded on failure"))
+    }
+
+    /// Drop every spec of input `inputno`, and the nodes left empty.
+    ///
+    /// Each `process_file` call is the only one that inserts with its
+    /// input number (base files 0..n, overlays n and n+1), so this
+    /// removes exactly what a failed attempt added. Nodes are created
+    /// only to hold specs, so a node of another input is never emptied.
+    ///
+    /// libselinux's `process_file` does not undo a failed attempt before
+    /// trying the other candidate; when that one loads, the handle also
+    /// holds the specs read before the failure.
+    fn remove_input(&mut self, inputno: u8) {
+        fn prune(node: &mut SpecNode, inputno: usize) {
+            node.literal_specs.retain(|s| s.inputno != inputno);
+            node.regex_specs.retain(|s| s.inputno != inputno);
+            for child in &mut node.children {
+                prune(child, inputno);
+            }
+            node.children.retain(|c| {
+                !(c.literal_specs.is_empty() && c.regex_specs.is_empty() && c.children.is_empty())
+            });
+        }
+        prune(&mut self.root, inputno as usize);
+    }
+
+    /// Parse one input buffer as v6 `.bin`, v5 `.bin` or text and add
+    /// its specs to the tree. `path` names the input in diagnostics.
+    ///
+    /// The layout is chosen from the byte order of the magic word:
+    ///   * v6 (TREE_LAYOUT) is written `htobe*` → big-endian.
+    ///   * v1–v5 (flat) used the writer's native byte order, which on
+    ///     every rsguard target is little-endian.
+    ///
+    /// The magic (0xf97cff8a) is not a byte palindrome, so the BE and LE
+    /// checks are mutually exclusive; a text file matches neither.
+    fn parse_buffer(
+        &mut self,
+        buf: &[u8],
+        prefix: Option<&str>,
+        path: &Path,
+        inputno: u8,
+    ) -> Result<()> {
+        let first4 = buf.first_chunk::<4>().copied();
+        let is_be_magic =
+            first4.is_some_and(|b| u32::from_be_bytes(b) == SELINUX_MAGIC_COMPILED_FCONTEXT);
+        let is_le_magic =
+            first4.is_some_and(|b| u32::from_le_bytes(b) == SELINUX_MAGIC_COMPILED_FCONTEXT);
+
+        if is_be_magic {
+            self.process_binary(buf, path, inputno)
+        } else if is_le_magic && cfg!(target_endian = "little") {
+            // Native-endian v5 is only safe to read as little-endian on
+            // a little-endian host (all supported targets).
+            self.process_binary_v5(buf, path, inputno)
+        } else {
+            self.process_text(buf, prefix, path, inputno)
+        }
+    }
+
+    /// Probe for a sibling `<path>.bin.ra` archive and graft it when
+    /// usable. See [`BinRaLoad`] for the outcomes.
+    ///
+    /// `Err` is reserved for a validating load whose archive names a
+    /// context the policy rejects (or that cannot be checked). The
+    /// archive's stamp ties it to the text source, so falling back to the
+    /// text would reach the same verdict — and when the archive is the
+    /// only source there is nothing to fall back to.
+    fn try_load_bin_ra(
+        &mut self,
+        path: &Path,
+        digest: &mut Digest,
+        inputno: u8,
+    ) -> Result<BinRaLoad> {
+        use std::sync::Arc;
+
+        let candidate = crate::fcontext_bin_ra::candidate_path(path);
+        if !candidate.exists() {
+            return Ok(BinRaLoad::Absent);
+        }
+        // Compute the sibling text source's sha256 (if the text file
+        // is missing, skip the stamp check — the archive might be the
+        // *only* source).
+        let want_sha = std::fs::read(path)
+            .ok()
+            .map(|b| crate::fcontext_bin_ra::sha256_of(&b));
+
+        // mmap the archive instead of reading it into a heap buffer.
+        // The two reasons that matters:
+        //   1. The kernel fault-handles pages on demand — for the
+        //      partial-match-driven walkers that visit only a slice
+        //      of regex specs, untouched DFA blobs never page in.
+        //   2. `read_mmap` parses without copying each DFA blob,
+        //      and graft moves the borrowed Cow straight into the
+        //      live `RegexSpec`. The 2 MB memcpy in the old `fs::read`
+        //      + `to_vec()` chain disappears.
+        let opened = (|| -> Result<_> {
+            let file = std::fs::File::open(&candidate)
+                .map_err(|e| Error::from_io_path("open .bin.ra", &candidate, e))?;
+            let len = file
+                .metadata()
+                .map_err(|e| Error::from_io_path("stat .bin.ra", &candidate, e))?
+                .len();
+            if len == 0 {
+                return Err(Error::invalid_data("fcontext_bin_ra: empty archive file"));
+            }
+            let mmap = Arc::new(Mmap::new(&file, len as usize)?);
+            // SAFETY: the borrowed slices inside `archive` point into
+            // `mmap.as_slice()`. The caller parks the mapping on `self`
+            // before validating or grafting, so even a partial-failure
+            // graft path (an `Err` return after some specs have been
+            // pushed into `self.root`) leaves a consistent state: the
+            // borrowed slices stay valid because the `Arc<Mmap>` lives
+            // on `self.mmap_regions`. `LabelFile::root` is declared
+            // above `mmap_regions`, so field-drop order guarantees every
+            // borrow expires before the mapping is torn down at
+            // LabelFile drop time. See the `read_mmap` safety contract.
+            let archive =
+                unsafe { crate::fcontext_bin_ra::read_mmap(mmap.as_slice(), want_sha.as_ref())? };
+            Ok((archive, mmap, len))
+        })();
+        let (archive, mmap, len) = match opened {
+            Ok(v) => v,
+            Err(e) => return Ok(BinRaLoad::Unusable(e)),
+        };
+        let node_count = archive.nodes.len();
+
+        // Mix the .bin.ra bytes into the load digest before grafting
+        // so a downstream restorecon partial-match digest reflects
+        // the source we consumed. Doing it before `mmap` is moved
+        // onto `self` keeps `mmap.as_slice()` borrow lifetime tight.
+        digest.add_specific(mmap.as_slice(), &candidate);
+
+        log::debug!(
+            "fcontext_bin_ra: loaded {} ({} nodes, {} bytes mmapped)",
+            candidate.display(),
+            node_count,
+            len
+        );
+
+        // Park the mapping on self BEFORE validation and graft so any
+        // early return leaves no dangling borrows. See the safety
+        // comment above for the full invariant.
+        self.mmap_regions.push(mmap);
+
+        // Validate before grafting so a rejected archive adds no specs
+        // to the tree. The archive records no line numbers.
+        if self.validating {
+            for node in &archive.nodes {
+                let contexts = node
+                    .literal_specs
+                    .iter()
+                    .map(|s| &s.ctx_raw)
+                    .chain(node.regex_specs.iter().map(|s| &s.ctx_raw));
+                for ctx in contexts {
+                    self.compat_validate(ctx, &candidate, None)?;
+                }
+            }
+        }
+
+        match self.graft_bin_ra(archive, inputno) {
+            Ok(()) => Ok(BinRaLoad::Loaded),
+            Err(e) => Ok(BinRaLoad::Unusable(e)),
+        }
+    }
+
+    /// Graft an [`crate::fcontext_bin_ra::RaArchive`] into the live
+    /// spec tree. Walks `archive.nodes` in pre-order (writer
+    /// guarantees parent appears before child).
+    fn graft_bin_ra(
+        &mut self,
+        archive: crate::fcontext_bin_ra::RaArchive,
+        inputno: u8,
+    ) -> Result<()> {
+        use crate::fcontext_bin_ra::DfaKind;
+
+        let dfa_kind_runtime = match archive.dfa_kind {
+            DfaKind::Dense => DfaBytesKind::Dense,
+            DfaKind::Sparse => DfaBytesKind::Sparse,
+        };
+
+        let mut live_paths: Vec<Vec<usize>> = Vec::with_capacity(archive.nodes.len());
+
+        for (i, node) in archive.nodes.into_iter().enumerate() {
+            let crate::fcontext_bin_ra::RaNode {
+                parent,
+                stem,
+                literal_specs,
+                regex_specs,
+            } = node;
+
+            let parent_path = match parent {
+                None => Vec::new(),
+                Some(p) => live_paths
+                    .get(p as usize)
+                    .cloned()
+                    .ok_or_else(|| Error::invalid_data("bin_ra: dangling parent"))?,
+            };
+
+            let live_path = if i == 0 && parent.is_none() {
+                Vec::new()
+            } else {
+                let mut cursor = &mut self.root;
+                for &idx in &parent_path {
+                    cursor = &mut cursor.children[idx];
+                }
+                let child_idx = match cursor.children.iter().position(|c| c.stem == stem) {
+                    Some(i) => i,
+                    None => {
+                        cursor.children.push(SpecNode {
+                            stem,
+                            ..Default::default()
+                        });
+                        cursor.children.len() - 1
+                    }
+                };
+                let mut p = parent_path.clone();
+                p.push(child_idx);
+                p
+            };
+
+            let mut live = &mut self.root;
+            for &idx in &live_path {
+                live = &mut live.children[idx];
+            }
+
+            live.literal_specs.reserve(literal_specs.len());
+            for lit in literal_specs {
+                let lookup_rec = SelabelLookupRec {
+                    ctx_raw: lit.ctx_raw,
+                    lineno: 0,
+                    ..Default::default()
+                };
+                let prefix_len = lit.literal_match.len();
+                live.literal_specs.push(LiteralSpec {
+                    regex_str: lit.regex_str,
+                    literal_match: lit.literal_match,
+                    lineno: 0,
+                    prefix_len,
+                    inputno: inputno as usize,
+                    file_kind: FileKind::try_from(lit.file_kind)?,
+                    lookup_rec,
+                });
+                self.num_specs += 1;
+            }
+            live.regex_specs.reserve(regex_specs.len());
+            for rx in regex_specs {
+                // Move the precompiled DFA bytes into the spec but
+                // defer deserialization until first lookup. Patterns
+                // that get filtered out by `partial_match` (the common
+                // case in restorecon-style walkers) never pay the
+                // deserialize at all. This keeps archive cold-load on
+                // par with text cold-load.
+                let lookup_rec = SelabelLookupRec {
+                    ctx_raw: rx.ctx_raw,
+                    lineno: rx.lineno as usize,
+                    ctx_trans: None,
+                };
+                live.regex_specs.push(RegexSpec {
+                    regex_str: rx.regex_str,
+                    regex: OnceLock::new(),
+                    dfa_bytes: Some(rx.dfa_bytes),
+                    dfa_kind: dfa_kind_runtime,
+                    prefix_len: rx.prefix_len as usize,
+                    file_kind: FileKind::try_from(rx.file_kind)?,
+                    inputno: inputno as usize,
+                    lineno: rx.lineno as usize,
+                    lookup_rec,
+                });
+                self.num_specs += 1;
+            }
+
+            live_paths.push(live_path);
+        }
+        Ok(())
+    }
+
+    fn process_text(
+        &mut self,
+        buf: &[u8],
+        prefix: Option<&str>,
+        path: &Path,
+        inputno: u8,
+    ) -> Result<()> {
+        if let Some(prefix) = prefix {
+            if !prefix.starts_with('/')
+                || prefix.len() < 2
+                || prefix.get(1..).unwrap_or_default().contains('/')
+            {
+                log::error!("process_text: invalid prefix: {}", prefix);
+                return Err(Error::invalid_data("process_text: invalid prefix."));
+            }
+        }
+
+        let reader = BufReader::new(buf);
+
+        for (idx, line) in reader.lines().enumerate() {
+            let line =
+                line.map_err(|e| Error::from_io_path("process_text::BufReader::lines", path, e))?;
+            let lineno = idx + 1; // 1-based for diagnostics
+
+            // Skip blank lines and `# ...` comments. libselinux's
+            // process_line() applies the same rule. Without this the
+            // parser would treat every comment as a malformed spec
+            // and refuse the entire file.
+            let trimmed = line.trim_start();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+
+            let entries = line.split_whitespace().collect::<Vec<&str>>();
+
+            if entries.len() < 2 {
+                return Err(Error::invalid_data(
+                    "process_text: not enough entries in line.",
+                ));
+            }
+
+            let (file_kind, context) = if entries.len() == 2 {
+                (FileKind::All, entries[1])
+            } else {
+                let file_kind = match FileKind::from_mode_str(entries[1]) {
+                    Some(kind) => kind,
+                    None => {
+                        log::warn!("process_text: invalid file kind in line: {}", line);
+                        continue;
+                    }
+                };
+                (file_kind, entries[2])
+            };
+
+            self.insert_spec(SpecEntry {
+                prefix,
+                regex_str: entries[0],
+                file_kind,
+                context,
+                path,
+                inputno,
+                lineno,
+            })?;
+        }
+        Ok(())
+    }
+
+    fn insert_spec(&mut self, spec: SpecEntry<'_>) -> Result<()> {
+        let SpecEntry {
+            prefix,
+            regex_str,
+            file_kind,
+            context,
+            path,
+            inputno,
+            lineno,
+        } = spec;
+        if self.num_specs >= u32::MAX as usize {
+            return Err(Error::overflow());
+        }
+        // libselinux's `read_spec_entry` rejects a field of `UINT16_MAX`
+        // bytes or more. The asserts on `prefix_len` and stem lengths
+        // below rely on it. v5 specs come here too, with lengths read
+        // from the file.
+        if regex_str.len() >= u16::MAX as usize || context.len() >= u16::MAX as usize {
+            log::warn!(
+                "insert_spec: spec entry too long at {} line {}",
+                path.display(),
+                lineno
+            );
+            return Err(Error::invalid_data("insert_spec: spec entry too long."));
+        }
+
+        let (prefix_len, has_meta) = regex_has_meta_chars(regex_str, path, lineno);
+
+        assert!(prefix_len < u16::MAX as usize);
+
+        if has_meta {
+            // Preflight: if the PCRE-to-Rust translator rejects the
+            // pattern up front, we cannot build a DFA for it. Rather
+            // than later emit a silent never-match DFA at lookup time
+            // (which left specs invisibly dropped), drop the spec
+            // here, bump the dropped_specs counter, and surface as a
+            // hard error in validating mode.
+            if let Err(e) = regex_compat::compat_translate(regex_str, path, lineno) {
+                log::warn!(
+                    "process_text: regex_compat rejected {:?} at {}:{}: {} \
+                     (spec dropped — files matching this pattern will not be labeled)",
+                    regex_str,
+                    path.display(),
+                    lineno,
+                    e,
+                );
+                self.dropped_specs += 1;
+                if self.validating {
+                    return Err(Error::invalid_data(
+                        "process_text: regex_compat rejected pattern in validating mode",
+                    ));
+                }
+                return Ok(());
+            }
+
+            let mut node = &mut self.root;
+            let mut p = 0;
+            let mut depth = 0;
+
+            while depth < SPEC_NODE_MAX_DEPTH {
+                // Only file-context patterns that are absolute paths
+                // decompose into stems. Requiring a leading '/' also keeps
+                // the byte slicing below char-boundary-safe: after this
+                // guard `p + 1` always sits just past an ASCII '/', so
+                // `regex_str[p + 1..]` never splits a multi-byte UTF-8
+                // sequence (which would panic on a non-ASCII pattern).
+                if !regex_str.starts_with('/') {
+                    break;
+                }
+
+                let q = if let Some(q) = regex_str[p + 1..].find('/') {
+                    q + p + 1
+                } else {
+                    break;
+                };
+
+                let regex_stem_len = q - p - 1;
+                // Double quote the stem.
+                if regex_stem_len == 0 {
+                    p = q;
+                    continue;
+                }
+
+                let Some(stem) =
+                    regex_simplify(&regex_str[p + 1..p + 1 + regex_stem_len], path, lineno)
+                else {
+                    break;
+                };
+
+                if depth == 0 && prefix.is_some_and(|p| p[1..] != stem) {
+                    return Ok(());
+                }
+
+                node = match node.children.iter().position(|c| c.stem == stem) {
+                    Some(i) => &mut node.children[i],
+                    None => {
+                        node.children.push(SpecNode {
+                            stem: std::borrow::Cow::Owned(stem),
+                            ..Default::default()
+                        });
+                        node.children.last_mut().expect("Just pushed a new node.")
+                    }
+                };
+
+                p += regex_stem_len + 1; // +1 for the '/' character
+                depth += 1;
+            }
+
+            node.regex_specs.push(RegexSpec {
+                regex_str: std::borrow::Cow::Owned(regex_str.to_owned()),
+                prefix_len,
+                file_kind,
+                inputno: inputno as usize,
+                lineno,
+                lookup_rec: SelabelLookupRec {
+                    ctx_raw: std::borrow::Cow::Owned(context.to_owned()),
+                    ctx_trans: None,
+                    lineno,
+                },
+                regex: OnceLock::new(),
+                dfa_bytes: None,
+                dfa_kind: DfaBytesKind::default(),
+            });
+
+            self.num_specs += 1;
+
+            if self.validating {
+                let regex_specs = node
+                    .regex_specs
+                    .last_mut()
+                    .expect("Just pushed a new regex spec.");
+
+                regex_specs.regex().map_err(|e| {
+                    log::error!(
+                        "process_text: regex compilation failed for {}: {}",
+                        regex_str,
+                        e
+                    );
+                    Error::invalid_data("process_text: regex compilation failed.")
+                })?;
+
+                // Same order as libselinux's insert_spec: regex first,
+                // then the context.
+                self.compat_validate(context, path, Some(lineno))?;
+            }
+        } else {
+            let mut node = &mut self.root;
+            let mut p = 0;
+            let mut depth = 0;
+
+            let Some(literal_regex) = regex_simplify(regex_str, path, lineno) else {
+                log::warn!(
+                    "process_text: regex_simplify failed for {}: {} at line {}",
+                    regex_str,
+                    path.display(),
+                    lineno
+                );
+                return Err(Error::invalid_data("process_text: regex_simplify failed."));
+            };
+
+            while depth < SPEC_NODE_MAX_DEPTH {
+                if !literal_regex.starts_with('/') {
+                    break;
+                }
+
+                let Some(q) = literal_regex[p + 1..].find('/').map(|q| q + p + 1) else {
+                    break;
+                };
+
+                let length = q - p - 1;
+                // Double quote the stem.
+                if length == 0 {
+                    p = q;
+                    continue;
+                }
+
+                assert!(length < u16::MAX as usize);
+
+                let stem = &literal_regex[p + 1..p + 1 + length];
+
+                if depth == 0 && prefix.is_some_and(|prefix| &prefix[1..] != stem) {
+                    return Ok(());
+                }
+
+                node = match node.children.iter().position(|c| c.stem == stem) {
+                    Some(i) => &mut node.children[i],
+                    None => {
+                        node.children.push(SpecNode {
+                            stem: std::borrow::Cow::Owned(stem.to_owned()),
+                            ..Default::default()
+                        });
+                        node.children.last_mut().expect("Just pushed a new node.")
+                    }
+                };
+
+                p = q; // +1 for the '/' character
+                depth += 1;
+            }
+
+            // Now that `regex_has_meta_chars` counts bytes, `prefix_len`
+            // equals the byte length of the de-escaped literal. Keep this
+            // as a debug-only check: a mismatch would be an internal logic
+            // error, but it must never crash a release build parsing a
+            // (possibly untrusted) file_contexts file.
+            debug_assert!(prefix_len == literal_regex.len());
+
+            node.literal_specs.push(LiteralSpec {
+                regex_str: std::borrow::Cow::Owned(regex_str.to_owned()),
+                literal_match: std::borrow::Cow::Owned(literal_regex),
+                prefix_len,
+                lineno,
+                file_kind,
+                inputno: inputno as usize,
+                lookup_rec: SelabelLookupRec {
+                    ctx_raw: std::borrow::Cow::Owned(context.to_owned()),
+                    ctx_trans: None,
+                    lineno,
+                },
+            });
+
+            self.num_specs += 1;
+
+            if self.validating {
+                self.compat_validate(context, path, Some(lineno))?;
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Check `ctx` against the loaded policy, as libselinux's
+    /// `compat_validate` does for `SELABEL_OPT_VALIDATE` loads.
+    ///
+    /// libselinux's default validator is `security_check_context` (the
+    /// trans-form variant), so this calls [`crate::check::check_context`]
+    /// rather than the raw form. `<<none>>` is never checked.
+    ///
+    /// Each unique context is sent to the kernel once per load and
+    /// remembered in [`Self::validated_contexts`]. libselinux's text
+    /// path repeats the check for every spec line; the outcome is the
+    /// same unless the policy is reloaded mid-load, which libselinux's
+    /// v6 `.bin` path (one check per context-array entry) also ignores.
+    ///
+    /// A kernel rejection becomes [`Error::InvalidSpecContext`]. Other
+    /// failures — SELinux disabled, selinuxfs I/O — pass through
+    /// unchanged so the caller can tell them apart from a bad spec.
+    fn compat_validate(&mut self, ctx: &str, path: &Path, lineno: Option<usize>) -> Result<()> {
+        if ctx == "<<none>>" || self.validated_contexts.contains(ctx) {
+            return Ok(());
+        }
+        match crate::check::check_context(ctx) {
+            Ok(()) => {
+                self.validated_contexts.insert(ctx.to_owned());
+                Ok(())
+            }
+            Err(Error::InvalidData { .. }) => {
+                let err = Error::InvalidSpecContext {
+                    path: path.to_owned(),
+                    lineno,
+                    context: ctx.to_owned(),
+                };
+                log::warn!("{err}");
+                Err(err)
+            }
+            Err(err) => {
+                log::warn!(
+                    "{}: cannot validate context {}: {}",
+                    path.display(),
+                    ctx,
+                    err
+                );
+                Err(err)
+            }
+        }
+    }
+
+    /// Fail with [`Error::DuplicateSpec`] if two loaded specs share a
+    /// pattern and their file kinds overlap. Port of libselinux's
+    /// `nodups_spec_node`.
+    ///
+    /// Duplicate rules:
+    /// - literal specs: same `literal_match`;
+    /// - regex specs: same `regex_str` (and therefore `prefix_len`);
+    /// - and in both cases the kinds are equal or either is `All`.
+    ///
+    /// libselinux sorts each node and compares neighbours. Sorting puts
+    /// equal kinds together and `All` last within a pattern, so a
+    /// duplicate pair exists exactly when a neighbouring one does; a hash
+    /// lookup per spec gives the same verdict without sorting. Equal
+    /// patterns always land in the same node, so checking per pattern
+    /// rather than per node changes nothing. Which pair is reported can
+    /// differ from libselinux.
+    fn check_no_duplicate_specs(&self, path: &Path) -> Result<()> {
+        use std::collections::HashMap;
+
+        fn first_duplicate<'a>(
+            specs: impl Iterator<Item = (&'a str, FileKind, &'a str)>,
+        ) -> Option<(&'a str, FileKind, &'a str, &'a str)> {
+            let mut seen: HashMap<&str, Vec<(FileKind, &str)>> = HashMap::new();
+            for (pattern, kind, ctx) in specs {
+                let earlier = seen.entry(pattern).or_default();
+                if let Some(&(k, c)) = earlier
+                    .iter()
+                    .find(|(k, _)| *k == kind || *k == FileKind::All || kind == FileKind::All)
+                {
+                    return Some((pattern, k, c, ctx));
+                }
+                earlier.push((kind, ctx));
+            }
+            None
+        }
+
+        fn walk<'a>(node: &'a SpecNode, out: &mut Vec<&'a SpecNode>) {
+            out.push(node);
+            for child in &node.children {
+                walk(child, out);
+            }
+        }
+        let mut nodes = Vec::new();
+        walk(&self.root, &mut nodes);
+
+        let literals = nodes.iter().flat_map(|n| &n.literal_specs).map(|s| {
+            (
+                s.literal_match.as_ref(),
+                s.file_kind,
+                s.lookup_rec.ctx_raw.as_ref(),
+            )
+        });
+        let regexes = nodes.iter().flat_map(|n| &n.regex_specs).map(|s| {
+            (
+                s.regex_str.as_ref(),
+                s.file_kind,
+                s.lookup_rec.ctx_raw.as_ref(),
+            )
+        });
+        // Checked separately: a literal and a regex never duplicate
+        // each other, even when the strings coincide.
+        let dup = first_duplicate(literals).or_else(|| first_duplicate(regexes));
+
+        match dup {
+            None => Ok(()),
+            Some((spec, file_kind, first, second)) => {
+                let err = Error::DuplicateSpec {
+                    path: path.to_owned(),
+                    spec: spec.to_owned(),
+                    file_kind,
+                    first: first.to_owned(),
+                    second: second.to_owned(),
+                };
+                log::error!("{err}");
+                Err(err)
+            }
+        }
+    }
+
+    fn process_binary(&mut self, buf: &[u8], path: &Path, inputno: u8) -> Result<()> {
+        log::debug!("process_binary: loading {}", path.display());
+        let root = crate::fcontext_bin::parse(buf)?;
+        // Validate before grafting so a rejected file adds no specs to
+        // the tree. libselinux checks each entry of the v6 context
+        // array once (`load_mmap_ctxarray`); `compat_validate`
+        // deduplicates to the same effect. v6 records no line numbers
+        // for literal specs, so none is reported.
+        if self.validating {
+            self.validate_bin_node(&root, path)?;
+        }
+        // The binary file gives us a fully-formed spec tree. Graft
+        // it into the live tree, recompiling each regex through
+        // regex_compat so lookups exercise the same DFA path as
+        // text-loaded specs.
+        self.graft_binary_root(&root, inputno)?;
+        Ok(())
+    }
+
+    /// Run [`Self::compat_validate`] on every spec context in `node` and
+    /// its descendants.
+    fn validate_bin_node(
+        &mut self,
+        node: &crate::fcontext_bin::BinNode,
+        path: &Path,
+    ) -> Result<()> {
+        let contexts = node
+            .literal_specs
+            .iter()
+            .map(|s| &s.ctx_raw)
+            .chain(node.regex_specs.iter().map(|s| &s.ctx_raw));
+        for ctx in contexts {
+            self.compat_validate(ctx, path, None)?;
+        }
+        for child in &node.children {
+            self.validate_bin_node(child, path)?;
+        }
+        Ok(())
+    }
+
+    /// Load a v5 (flat, little-endian) compiled `file_contexts.bin`.
+    ///
+    /// Unlike v6, v5 has no spec tree: it is a flat array of specs whose
+    /// `regex_str` is the full anchored pattern. We feed each through the
+    /// same [`insert_spec`](Self::insert_spec) builder the text path
+    /// uses, so regex compilation, byte-counted prefix length, file-kind
+    /// `covers()` and stem-tree placement are all identical. The only v5
+    /// specific bit is the kind: v5 stores raw `S_IFMT` mode bits, mapped
+    /// via [`FileKind::from_mode`] (v6 stores a `file_kind` enum byte).
+    fn process_binary_v5(&mut self, buf: &[u8], path: &Path, inputno: u8) -> Result<()> {
+        log::debug!("process_binary_v5: loading {}", path.display());
+        let specs = crate::fcontext_bin_v5::parse(buf)?;
+        for (idx, spec) in specs.into_iter().enumerate() {
+            self.insert_spec(SpecEntry {
+                prefix: None,
+                regex_str: &spec.regex_str,
+                file_kind: FileKind::from_mode(spec.mode),
+                context: &spec.ctx_raw,
+                path,
+                // The v5 spec array is in file order. Among regexes the
+                // later spec wins (libselinux's reverse-order scan), so
+                // each spec needs a strictly increasing lineno — a flat 0
+                // would let an earlier rule (e.g. `/usr/.*` usr_t) shadow
+                // a later one (`/usr/(.*/)?bin(/.*)?` bin_t). v5 stores no
+                // per-spec line number, so the 1-based array index is the
+                // order key.
+                inputno,
+                lineno: idx + 1,
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Walk a `BinNode` tree starting at the root and merge each spec
+    /// into `self.root`. Children with matching stems are folded into
+    /// the existing subtree so a base + local binary pair end up with
+    /// a single tree (same invariant the text path maintains).
+    fn graft_binary_root(
+        &mut self,
+        bin_root: &crate::fcontext_bin::BinNode,
+        inputno: u8,
+    ) -> Result<()> {
+        // SAFETY-of-correctness note: we use raw indices into
+        // `self.root` instead of holding a `&mut SpecNode` across
+        // recursive descent because Rust's borrow checker would
+        // otherwise reject re-borrows when locating an existing child.
+        Self::graft_into(&mut self.root, bin_root, inputno, &mut self.num_specs)
+    }
+
+    fn graft_into(
+        node: &mut SpecNode,
+        bin: &crate::fcontext_bin::BinNode,
+        inputno: u8,
+        num_specs: &mut usize,
+    ) -> Result<()> {
+        for lit in &bin.literal_specs {
+            node.literal_specs.push(LiteralSpec {
+                regex_str: std::borrow::Cow::Owned(lit.regex_str.clone()),
+                literal_match: std::borrow::Cow::Owned(lit.literal_match.clone()),
+                lineno: 0,
+                prefix_len: lit.literal_match.len(),
+                inputno: inputno as usize,
+                file_kind: FileKind::try_from(lit.file_kind)?,
+                lookup_rec: SelabelLookupRec {
+                    ctx_raw: std::borrow::Cow::Owned(lit.ctx_raw.clone()),
+                    ctx_trans: None,
+                    lineno: 0,
+                },
+            });
+            *num_specs += 1;
+        }
+        for rspec in &bin.regex_specs {
+            node.regex_specs.push(RegexSpec {
+                regex_str: std::borrow::Cow::Owned(rspec.regex_str.clone()),
+                prefix_len: rspec.prefix_len as usize,
+                file_kind: FileKind::try_from(rspec.file_kind)?,
+                inputno: inputno as usize,
+                lineno: rspec.lineno as usize,
+                lookup_rec: SelabelLookupRec {
+                    ctx_raw: std::borrow::Cow::Owned(rspec.ctx_raw.clone()),
+                    lineno: rspec.lineno as usize,
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+            *num_specs += 1;
+        }
+        for child in &bin.children {
+            let idx = match node
+                .children
+                .iter()
+                .position(|c| c.stem.as_ref() == child.stem)
+            {
+                Some(i) => i,
+                None => {
+                    node.children.push(SpecNode {
+                        stem: std::borrow::Cow::Owned(child.stem.clone()),
+                        ..Default::default()
+                    });
+                    node.children.len() - 1
+                }
+            };
+            Self::graft_into(&mut node.children[idx], child, inputno, num_specs)?;
+        }
+        Ok(())
+    }
+}
+
+impl LabelFile {
+    /// Apply the loaded `subs` / `subs_dist` aliases to `key`. The substitution
+    /// rule is a literal prefix swap — if a rule says `src dst` then any key
+    /// of the form `src` or `src/...` is rewritten with `dst` in front.
+    ///
+    /// As libselinux's `selabel_sub_key`: `subs` is applied first, then
+    /// `subs_dist` to that result (or to the key when `subs` has no
+    /// match). Within a table the first matching entry wins; see
+    /// `parse_subs` for the order. A `/` destination does not double
+    /// the slash that follows the source.
+    fn apply_subs<'a>(&self, key: &'a [u8]) -> Cow<'a, [u8]> {
+        fn try_one(key: &[u8], table: &[(PathBuf, PathBuf)]) -> Option<Vec<u8>> {
+            for (src, dst) in table {
+                let src_b = src.as_os_str().as_bytes();
+                let dst_b = dst.as_os_str().as_bytes();
+                if let Some(rest) = key.strip_prefix(src_b) {
+                    if rest.is_empty() || rest.starts_with(b"/") {
+                        let rest = if dst_b == b"/" {
+                            rest.strip_prefix(b"/").unwrap_or(rest)
+                        } else {
+                            rest
+                        };
+                        let mut out = Vec::with_capacity(dst_b.len() + rest.len());
+                        out.extend_from_slice(dst_b);
+                        out.extend_from_slice(rest);
+                        return Some(out);
+                    }
+                }
+            }
+            None
+        }
+
+        match try_one(key, &self.subs) {
+            Some(swapped) => match try_one(&swapped, &self.dist_subs) {
+                Some(again) => Cow::Owned(again),
+                None => Cow::Owned(swapped),
+            },
+            None => try_one(key, &self.dist_subs).map_or(Cow::Borrowed(key), Cow::Owned),
+        }
+    }
+
+    /// Collapse consecutive `/` runs and strip a single trailing `/`
+    /// (for keys longer than `"/"`). Matches libselinux's
+    /// `lookup_all` preamble (label_file.c:2028-2064). Required so
+    /// lookups against `/etc//passwd` or `/etc/passwd/` resolve the
+    /// same as against `/etc/passwd`.
+    fn normalize_key(key: &[u8]) -> Cow<'_, [u8]> {
+        let has_double = key.windows(2).any(|w| w == b"//");
+        let has_trailing = key.len() > 1 && key.ends_with(b"/");
+        if !has_double && !has_trailing {
+            return Cow::Borrowed(key);
+        }
+        let mut out = Vec::with_capacity(key.len());
+        let mut prev_slash = false;
+        for &b in key {
+            if b == b'/' {
+                if !prev_slash {
+                    out.push(b'/');
+                }
+                prev_slash = true;
+            } else {
+                out.push(b);
+                prev_slash = false;
+            }
+        }
+        if out.len() > 1 && out.ends_with(b"/") {
+            out.pop();
+        }
+        Cow::Owned(out)
+    }
+
+    /// `normalize_key` followed by `apply_subs` — the key every lookup
+    /// entry point matches against.
+    fn prepare_key<'a>(&self, key: &'a [u8]) -> Cow<'a, [u8]> {
+        match Self::normalize_key(key) {
+            Cow::Borrowed(k) => self.apply_subs(k),
+            Cow::Owned(k) => {
+                let swapped = match self.apply_subs(&k) {
+                    Cow::Owned(v) => Some(v),
+                    Cow::Borrowed(_) => None,
+                };
+                Cow::Owned(swapped.unwrap_or(k))
+            }
+        }
+    }
+
+    /// Walk the SpecNode stem tree from root and visit every node on the
+    /// path that could possibly contain a matching spec. The tree is
+    /// organized by literal path segment, so we descend by comparing
+    /// successive `/segment` slices of `key` against `node.children[i].stem`.
+    ///
+    /// `visit` is called for the root and every reachable node — the root
+    /// holds catch-all regex specs and must always be considered.
+    fn descend_tree<'a, F: FnMut(&'a SpecNode)>(&'a self, key: &[u8], mut visit: F) {
+        visit(&self.root);
+        let mut node: &SpecNode = &self.root;
+        let mut p = 0usize;
+        let bytes = key;
+        // First descend through "/seg/" boundaries.
+        while p < bytes.len() && bytes[p] == b'/' {
+            let q = match key[p + 1..].iter().position(|&b| b == b'/') {
+                Some(idx) => idx + p + 1,
+                None => break,
+            };
+            if q == p + 1 {
+                p = q;
+                continue;
+            }
+            let segment = &key[p + 1..q];
+            let mut next: Option<&SpecNode> = None;
+            for child in &node.children {
+                if child.stem.as_bytes() == segment {
+                    next = Some(child);
+                    break;
+                }
+            }
+            match next {
+                Some(n) => {
+                    visit(n);
+                    node = n;
+                    p = q;
+                }
+                None => return,
+            }
+        }
+        // After the loop, the input may still have a trailing segment
+        // (the leaf filename, or a prefix without trailing '/'). Try to
+        // descend one more step on that segment so a node like
+        // `/var/log` is visited even when the input is exactly that.
+        if p < bytes.len() && bytes[p] == b'/' && p + 1 < bytes.len() {
+            let segment = &key[p + 1..];
+            for child in &node.children {
+                if child.stem.as_bytes() == segment {
+                    visit(child);
+                    break;
+                }
+            }
+        }
+    }
+
+    /// `true` when [`Self::collect_partial_match_specs`] finds a spec,
+    /// as libselinux's `partial_match` tests its partial `lookup_all`.
+    fn partial_match_internal(&self, prefix: &[u8]) -> bool {
+        self.collect_partial_match_specs(prefix, SehashInput::V3_11)
+            .is_some_and(|specs| !specs.is_empty())
+    }
+
+    fn collect_candidates<'a>(
+        node: &'a SpecNode,
+        key: &[u8],
+        wanted: FileKind,
+        best: &mut Option<Candidate<'a>>,
+    ) {
+        for lit in &node.literal_specs {
+            if !lit.file_kind.covers(wanted) {
+                continue;
+            }
+            if !lit.matches(key) {
+                continue;
+            }
+            let cand = Candidate {
+                ctx_raw: &lit.lookup_rec.ctx_raw,
+                ctx_trans: lit.lookup_rec.ctx_trans.as_deref(),
+                lineno: lit.lookup_rec.lineno,
+                prefix_len: lit.prefix_len,
+                inputno: lit.inputno,
+                is_literal: true,
+                rule_lineno: lit.lineno,
+            };
+            replace_if_better(best, cand);
+        }
+        for spec in &node.regex_specs {
+            if !spec.file_kind.covers(wanted) {
+                continue;
+            }
+            if !spec.matches(key) {
+                continue;
+            }
+            let cand = Candidate {
+                ctx_raw: &spec.lookup_rec.ctx_raw,
+                ctx_trans: spec.lookup_rec.ctx_trans.as_deref(),
+                lineno: spec.lookup_rec.lineno,
+                prefix_len: spec.prefix_len,
+                inputno: spec.inputno,
+                is_literal: false,
+                rule_lineno: spec.lineno,
+            };
+            replace_if_better(best, cand);
+        }
+    }
+}
+
+fn replace_if_better<'a>(slot: &mut Option<Candidate<'a>>, cand: Candidate<'a>) {
+    match slot {
+        Some(prev) if !cand.better_than(prev) => {}
+        _ => *slot = Some(cand),
+    }
+}
+
+/// Inherent lookup / digest / comparison methods — previously the
+/// `Backend` trait surface, kept inherent now that there's only one
+/// backend in scope.
+impl LabelFile {
+    /// Look up the policy-prescribed context for `key`. `mode` is a
+    /// POSIX file mode (`stat::st_mode` or 0 for "any kind"). Returns
+    /// the highest-priority matching spec — local overrides homedirs
+    /// overrides base.
+    ///
+    /// `key` is matched as bytes, like libselinux: a path that is not
+    /// valid UTF-8 is looked up as-is. Callers holding a raw byte
+    /// slice pass `OsStr::from_bytes(bytes)`.
+    pub fn lookup(&self, key: impl AsRef<OsStr>, mode: u32) -> Result<LookupRecord> {
+        self.lookup_bytes(key.as_ref().as_bytes(), mode)
+    }
+
+    fn lookup_bytes(&self, key: &[u8], mode: u32) -> Result<LookupRecord> {
+        if key.is_empty() {
+            return Err(Error::invalid_data("lookup: empty key"));
+        }
+        let path_key = self.prepare_key(key);
+        let path_key: &[u8] = path_key.as_ref();
+        let wanted = FileKind::from_mode(mode);
+
+        let mut best: Option<Candidate<'_>> = None;
+        self.descend_tree(path_key, |node| {
+            Self::collect_candidates(node, path_key, wanted, &mut best);
+        });
+
+        let not_found = || {
+            Error::from_io_path(
+                "lookup",
+                Path::new(OsStr::from_bytes(path_key)),
+                std::io::Error::from(std::io::ErrorKind::NotFound),
+            )
+        };
+        match best {
+            Some(cand) => {
+                if cand.ctx_raw == "<<none>>" {
+                    return Err(not_found());
+                }
+                let context_raw = cand.ctx_raw.to_owned();
+                let ctx = match cand.ctx_trans {
+                    Some(t) => {
+                        crate::SecurityContext::from_raw_with_trans(context_raw, t.to_owned())
+                    }
+                    None => crate::SecurityContext::from_raw(context_raw),
+                };
+                let mut rec = LookupRecord::new(ctx, true, cand.lineno as u32);
+                rec.prefix_len = cand.prefix_len as u32;
+                rec.is_literal = cand.is_literal;
+                Ok(rec)
+            }
+            None => Err(not_found()),
+        }
+    }
+
+    /// Return a snapshot of the loaded label store. The returned
+    /// struct implements [`Display`](std::fmt::Display) so callers can
+    /// `println!("{}", label.stats())` or render it into logs.
+    pub fn stats(&self) -> LabelStats {
+        LabelStats {
+            paths: self.paths.clone(),
+            num_specs: self.num_specs,
+            root_children: self.root.children.len(),
+            dropped_specs: self.dropped_specs,
+        }
+    }
+
+    /// Return `true` if there is *any* spec that could match a
+    /// continuation of `key`. Used by `restorecon` to skip whole
+    /// directory subtrees that the policy can't label.
+    pub fn partial_match(&self, key: impl AsRef<OsStr>) -> Result<bool> {
+        let key = key.as_ref().as_bytes();
+        if key.is_empty() {
+            return Ok(false);
+        }
+        Ok(self.partial_match_internal(&self.prepare_key(key)))
+    }
+
+    /// The specs the tree lookup of libselinux 3.8 and later,
+    /// `lookup_all(key, partial, find_all)`, returns, in its order. The
+    /// partial-match digest hashes them in this order, so it must be
+    /// followed exactly. `None` where `input` gives no digest.
+    ///
+    /// 1. Descend through the components of `key` that are followed by
+    ///    `/` and have a child node with that stem. `rest` is the part
+    ///    of `key` after the last node reached.
+    /// 2. 3.11 only (33930961, "correctly find partial matches"): for
+    ///    each child of that node whose stem starts with `rest`, in
+    ///    descending stem order, every spec of its subtree
+    ///    ([`Self::subtree_specs`]).
+    /// 3. The node's literal specs that start with `key`, in
+    ///    [`sorted_literals`] order.
+    /// 4. The regex specs of the node and then of each ancestor that
+    ///    match `key` or could match a continuation of it, last added
+    ///    first.
+    ///
+    /// No file kind is filtered. 3.11 leaves `<<none>>` specs out; 3.8
+    /// to 3.10 fail the whole lookup when step 3 or 4 meets one.
+    fn collect_partial_match_specs(
+        &self,
+        key: &[u8],
+        input: SehashInput,
+    ) -> Option<Vec<DigestSpec<'_>>> {
+        let mut path: Vec<&SpecNode> = vec![&self.root];
+        let mut rest: Option<&[u8]> = None;
+        let mut p = 0;
+        while key.get(p) == Some(&b'/') {
+            let Some(q) = key[p + 1..]
+                .iter()
+                .position(|&b| b == b'/')
+                .map(|i| p + 1 + i)
+            else {
+                rest = Some(&key[p + 1..]);
+                break;
+            };
+            if q == p + 1 {
+                p = q;
+                continue;
+            }
+            let node = path[path.len() - 1];
+            match node
+                .children
+                .iter()
+                .find(|c| c.stem.as_bytes() == &key[p + 1..q])
+            {
+                Some(child) => {
+                    path.push(child);
+                    p = q;
+                }
+                None => {
+                    rest = Some(&key[p + 1..]);
+                    break;
+                }
+            }
+        }
+
+        let node = path[path.len() - 1];
+        let mut out = Vec::new();
+        if let (Some(rest), SehashInput::V3_11) = (rest, input) {
+            let mut children: Vec<&SpecNode> = node
+                .children
+                .iter()
+                .filter(|c| c.stem.as_bytes().starts_with(rest))
+                .collect();
+            children.sort_by(|a, b| b.stem.cmp(&a.stem));
+            for child in children {
+                Self::subtree_specs(child, &mut out);
+            }
+        }
+        let mut matched = Vec::new();
+        for lit in sorted_literals(node, input) {
+            if lit.literal_match.as_bytes().starts_with(key) {
+                matched.push(lit.digest_spec());
+            }
+        }
+        for n in path.iter().rev() {
+            for spec in regexes_in_input_order(n).into_iter().rev() {
+                if spec.could_match_prefix(key) {
+                    matched.push(spec.digest_spec());
+                }
+            }
+        }
+        if input != SehashInput::V3_11 && matched.iter().any(|s| s.2 == NONE_CONTEXT) {
+            return None;
+        }
+        out.extend(matched.into_iter().filter(|s| s.2 != NONE_CONTEXT));
+        Some(out)
+    }
+
+    /// Every spec of `node` and its descendants, as libselinux's
+    /// `all_node_specs`: the literals, the regexes in the order they were
+    /// added, then each child in stem order. `<<none>>` specs are left
+    /// out.
+    fn subtree_specs<'a>(node: &'a SpecNode, out: &mut Vec<DigestSpec<'a>>) {
+        let literals = sorted_literals(node, SehashInput::V3_11)
+            .into_iter()
+            .map(LiteralSpec::digest_spec);
+        let regexes = regexes_in_input_order(node)
+            .into_iter()
+            .map(RegexSpec::digest_spec);
+        out.extend(literals.chain(regexes).filter(|s| s.2 != NONE_CONTEXT));
+        let mut children: Vec<&SpecNode> = node.children.iter().collect();
+        children.sort_by(|a, b| a.stem.cmp(&b.stem));
+        for child in children {
+            Self::subtree_specs(child, out);
+        }
+    }
+
+    /// The specs libselinux 3.0 to 3.7 hash for `key`: walking the flat
+    /// spec array from the end, every spec whose regex matches `key` or
+    /// could match a continuation of it, up to the first such spec
+    /// whose context is `<<none>>`.
+    fn collect_flat_partial_match_specs(&self, key: &[u8]) -> Vec<DigestSpec<'_>> {
+        let nodes = self.nodes_preorder();
+        let mut out = Vec::new();
+        for r in self.flat_spec_order().iter().rev() {
+            let node = nodes[r.node];
+            let (spec, matched) = if r.literal {
+                let lit = &node.literal_specs[r.index];
+                (
+                    lit.digest_spec(),
+                    lit.literal_match.as_bytes().starts_with(key),
+                )
+            } else {
+                let rx = &node.regex_specs[r.index];
+                (rx.digest_spec(), rx.could_match_prefix(key))
+            };
+            if !matched {
+                continue;
+            }
+            if spec.2 == NONE_CONTEXT {
+                break;
+            }
+            out.push(spec);
+        }
+        out
+    }
+
+    /// The tree's nodes in pre-order, children in their stored order.
+    /// [`FlatSpecRef::node`] indexes this list.
+    fn nodes_preorder(&self) -> Vec<&SpecNode> {
+        let mut out = Vec::new();
+        let mut stack = vec![&self.root];
+        while let Some(node) = stack.pop() {
+            out.push(node);
+            stack.extend(node.children.iter().rev());
+        }
+        out
+    }
+
+    /// Every spec in the order of libselinux 3.7's spec array after
+    /// `sort_specs`: the specs with a metacharacter
+    /// ([`flat_has_meta_chars`]) in load order, then the others in load
+    /// order. Load order is input number, then line number. Computed
+    /// once; the tree does not change after loading.
+    fn flat_spec_order(&self) -> &[FlatSpecRef] {
+        self.flat_spec_order.get_or_init(|| {
+            let mut keyed = Vec::with_capacity(self.num_specs);
+            for (n, node) in self.nodes_preorder().into_iter().enumerate() {
+                for (i, lit) in node.literal_specs.iter().enumerate() {
+                    let exact = !flat_has_meta_chars(&lit.regex_str);
+                    keyed.push((
+                        (exact, lit.inputno, lit.lineno),
+                        FlatSpecRef {
+                            node: n,
+                            literal: true,
+                            index: i,
+                        },
+                    ));
+                }
+                for (i, rx) in node.regex_specs.iter().enumerate() {
+                    let exact = !flat_has_meta_chars(&rx.regex_str);
+                    keyed.push((
+                        (exact, rx.inputno, rx.lineno),
+                        FlatSpecRef {
+                            node: n,
+                            literal: false,
+                            index: i,
+                        },
+                    ));
+                }
+            }
+            keyed.sort_by_key(|k| k.0);
+            keyed.into_iter().map(|k| k.1).collect()
+        })
+    }
+
+    /// Compute the per-path partial-match digest the way libselinux's
+    /// `hash_all_partial_matches` does: hash, for every spec its
+    /// partial lookup of `key` returns, in that order, `regex_str +
+    /// NUL`, the file kind, then `ctx_raw + NUL`. Which specs, their
+    /// order and the file kind's encoding follow
+    /// [`SehashInput`]: see `collect_partial_match_specs` and
+    /// `collect_flat_partial_match_specs`.
+    ///
+    /// This is deliberately NOT the whole-`file_contexts` digest — that
+    /// would yield the same value for every directory and defeat the
+    /// per-directory `security.sehash` fast-path entirely. The second
+    /// element is the newline-joined source path list (libselinux's
+    /// `xattr_digest` slot is filled by the caller from the on-disk
+    /// xattr, which `restorecon` does itself).
+    ///
+    /// Keyed by `partial_match(key)`: if no spec could match a
+    /// continuation of `key`, both buffers come back empty so callers
+    /// know there is nothing to compare against.
+    pub fn get_digests_all_partial_matches(
+        &self,
+        key: impl AsRef<OsStr>,
+    ) -> Result<(Vec<u8>, Vec<u8>)> {
+        let digest = self.partial_match_digest(key, SehashFormat::default())?;
+        if digest.is_empty() {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        Ok((digest, self.digest.specfiles()))
+    }
+
+    /// The partial-match digest of
+    /// [`get_digests_all_partial_matches`](Self::get_digests_all_partial_matches)
+    /// for `format`: the input of a libselinux release, hashed with
+    /// SHA-1 as upstream libselinux does or SHA-256 as Fedora's does.
+    /// Empty when that release would give no digest: no spec could
+    /// match a continuation of `key`, or (3.8 to 3.10) a `<<none>>`
+    /// spec could.
+    pub fn partial_match_digest(
+        &self,
+        key: impl AsRef<OsStr>,
+        format: SehashFormat,
+    ) -> Result<Vec<u8>> {
+        let key = key.as_ref().as_bytes();
+        if key.is_empty() {
+            return Ok(Vec::new());
+        }
+        let key = self.prepare_key(key);
+        let specs = match format.input {
+            SehashInput::V3_0 | SehashInput::V3_0Mode16 => {
+                self.collect_flat_partial_match_specs(&key)
+            }
+            input => match self.collect_partial_match_specs(&key, input) {
+                Some(specs) => specs,
+                None => return Ok(Vec::new()),
+            },
+        };
+        if specs.is_empty() {
+            return Ok(Vec::new());
+        }
+        Ok(match format.algorithm {
+            SehashAlgorithm::Sha1 => hash_specs::<sha1::Sha1>(&specs, format.input),
+            SehashAlgorithm::Sha256 => hash_specs::<sha2::Sha256>(&specs, format.input),
+        })
+    }
+}
+
+/// The context string of a spec that leaves its files unlabeled.
+const NONE_CONTEXT: &str = "<<none>>";
+
+/// A spec as the partial-match digest hashes it: `(regex_str,
+/// file_kind, ctx_raw)`.
+type DigestSpec<'a> = (&'a str, FileKind, &'a str);
+
+/// Where a spec sits in the tree: the node's index in
+/// [`LabelFile::nodes_preorder`], and its index in that node's literal
+/// or regex list.
+#[derive(Debug, Clone, Copy)]
+struct FlatSpecRef {
+    node: usize,
+    literal: bool,
+    index: usize,
+}
+
+impl LiteralSpec {
+    fn digest_spec(&self) -> DigestSpec<'_> {
+        (&self.regex_str, self.file_kind, &self.lookup_rec.ctx_raw)
+    }
+}
+
+impl RegexSpec {
+    fn digest_spec(&self) -> DigestSpec<'_> {
+        (&self.regex_str, self.file_kind, &self.lookup_rec.ctx_raw)
+    }
+}
+
+/// libselinux 3.7's `spec_hasMetaChars`: whether `regex` has one of
+/// `. ^ $ ? * + | [ ( {` outside a `\` escape. Unlike
+/// [`regex_has_meta_chars`], a closing bracket is not a metacharacter
+/// and any escaped character is skipped.
+fn flat_has_meta_chars(regex: &str) -> bool {
+    let mut bytes = regex.bytes();
+    while let Some(b) = bytes.next() {
+        match b {
+            b'.' | b'^' | b'$' | b'?' | b'*' | b'+' | b'|' | b'[' | b'(' | b'{' => return true,
+            b'\\' => {
+                bytes.next();
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// `node`'s literal specs in the array order of `input`'s release
+/// (`compare_literal_spec`): by literal, then later input first (3.9
+/// and later, 98110193) or higher file kind first (3.8). Ties keep the
+/// order they were added.
+fn sorted_literals(node: &SpecNode, input: SehashInput) -> Vec<&LiteralSpec> {
+    let mut v: Vec<&LiteralSpec> = node.literal_specs.iter().collect();
+    v.sort_by(|a, b| {
+        let tie = if input == SehashInput::V3_8 {
+            u8::from(b.file_kind).cmp(&u8::from(a.file_kind))
+        } else {
+            b.inputno.cmp(&a.inputno)
+        };
+        a.literal_match.cmp(&b.literal_match).then(tie)
+    });
+    v
+}
+
+/// `node`'s regex specs in the order libselinux added them: by input,
+/// then by line.
+fn regexes_in_input_order(node: &SpecNode) -> Vec<&RegexSpec> {
+    let mut v: Vec<&RegexSpec> = node.regex_specs.iter().collect();
+    v.sort_by_key(|s| (s.inputno, s.lineno));
+    v
+}
+
+/// Hash specs as libselinux's `hash_all_partial_matches` does:
+/// `regex_str` and its NUL, the file kind, `ctx_raw` and its NUL. The
+/// kind is a byte from 3.8 on and a native-endian `mode_t` before, of
+/// 32 or 16 bits ([`SehashInput::V3_0Mode16`]).
+fn hash_specs<D: sha2::Digest>(specs: &[DigestSpec<'_>], input: SehashInput) -> Vec<u8> {
+    let mut hasher = D::new();
+    for &(regex_str, file_kind, ctx_raw) in specs {
+        hasher.update(regex_str.as_bytes());
+        hasher.update([0u8]);
+        let mode = file_kind_mode(file_kind);
+        match input {
+            SehashInput::V3_0 => hasher.update(mode.to_ne_bytes()),
+            // The S_IFMT bits fit in 16 bits.
+            SehashInput::V3_0Mode16 => hasher.update((mode as u16).to_ne_bytes()),
+            _ => hasher.update([u8::from(file_kind)]),
+        }
+        hasher.update(ctx_raw.as_bytes());
+        hasher.update([0u8]);
+    }
+    hasher.finalize().to_vec()
+}
+
+/// The `mode_t` libselinux 3.7's `string_to_mode` gives `kind`: the
+/// `S_IFMT` bits, 0 for a spec without a kind.
+fn file_kind_mode(kind: FileKind) -> u32 {
+    use crate::stringrep::{S_IFBLK, S_IFCHR, S_IFDIR, S_IFIFO, S_IFLNK, S_IFREG, S_IFSOCK};
+    match kind {
+        FileKind::All => 0,
+        FileKind::Regular => S_IFREG,
+        FileKind::Directory => S_IFDIR,
+        FileKind::Socket => S_IFSOCK,
+        FileKind::Symlink => S_IFLNK,
+        FileKind::BlockDevice => S_IFBLK,
+        FileKind::CharDevice => S_IFCHR,
+        FileKind::Fifo => S_IFIFO,
+    }
+}
+
+impl LabelFile {
+    /// Return the first byte of the per-path partial-match digest — a
+    /// cheap 8-bit invalidation token before comparing the full digest.
+    pub fn hash_all_partial_matches(&self, key: impl AsRef<OsStr>) -> Result<u8> {
+        let (digest, _) = self.get_digests_all_partial_matches(key)?;
+        Ok(digest.first().copied().unwrap_or(0))
+    }
+
+    /// Mirror of libselinux's `lookup_best_match`: probe the canonical
+    /// key and every alias in turn, returning the result whose matching
+    /// spec has the longest fixed prefix. Literal (no-meta) matches
+    /// short-circuit because no regex can be more specific than an
+    /// exact match.
+    pub fn lookup_best_match<A: AsRef<OsStr>>(
+        &self,
+        key: impl AsRef<OsStr>,
+        aliases: &[A],
+        mode: u32,
+    ) -> Result<LookupRecord> {
+        let key = key.as_ref();
+        if aliases.is_empty() {
+            return self.lookup(key, mode);
+        }
+
+        let mut best: Option<LookupRecord> = None;
+        let mut first_err: Option<Error> = None;
+
+        for k in std::iter::once(key).chain(aliases.iter().map(AsRef::as_ref)) {
+            match self.lookup(k, mode) {
+                // Exact match — no regex on any alias can beat it.
+                Ok(rec) if rec.is_literal => return Ok(rec),
+                Ok(rec) => match &best {
+                    Some(prev) if prev.prefix_len >= rec.prefix_len => {}
+                    _ => best = Some(rec),
+                },
+                Err(e) => {
+                    first_err.get_or_insert(e);
+                }
+            }
+        }
+
+        match best {
+            Some(rec) => Ok(rec),
+            None => Err(first_err.unwrap_or_else(|| Error::operation_failed("lookup_best_match"))),
+        }
+    }
+}
+
+/// Set-comparison between two loaded label stores, mirroring libselinux's
+/// `selabel_cmp`. The four `selabel_cmp` outcomes map losslessly onto a
+/// partial order: `Equal` ⇒ same spec set, `Less` ⇒ proper subset,
+/// `Greater` ⇒ proper superset, `None` ⇒ incomparable (neither contains
+/// the other). This matches how the `selinux` crate exposes `selabel_cmp`
+/// (`impl PartialOrd for Labeler`).
+impl PartialOrd for LabelFile {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        use std::cmp::Ordering;
+
+        let lhs = self.collect_spec_set();
+        let rhs = other.collect_spec_set();
+
+        let lhs_subset = lhs.iter().all(|s| rhs.contains(s));
+        let rhs_subset = rhs.iter().all(|s| lhs.contains(s));
+
+        match (lhs_subset, rhs_subset) {
+            (true, true) => Some(Ordering::Equal),
+            (true, false) => Some(Ordering::Less), // lhs ⊂ rhs (subset)
+            (false, true) => Some(Ordering::Greater), // lhs ⊃ rhs (superset)
+            (false, false) => None,                // incomparable
+        }
+    }
+}
+
+impl PartialEq for LabelFile {
+    /// Two stores are equal when they hold exactly the same spec set
+    /// (`selabel_cmp` ⇒ `SELABEL_EQUAL`).
+    fn eq(&self, other: &Self) -> bool {
+        self.partial_cmp(other) == Some(std::cmp::Ordering::Equal)
+    }
+}
+
+/// Identity of one spec for [`LabelFile`]'s `PartialOrd`. Field order matches
+/// `Hash + Eq` semantics — every field that defines whether two specs
+/// represent the same rule is included, nothing more. Borrows directly
+/// into the originating [`LabelFile`]'s spec tree, so set assembly does
+/// not allocate per-spec strings (the old approach formatted each spec
+/// into `"L|<rs>|<ctx>|<fk>|<in>"` and stored that in a `BTreeSet`).
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct SpecKey<'a> {
+    /// `true` for literal specs, `false` for regex specs. Discriminates
+    /// the two spec families so a literal `/etc/foo` and a regex that
+    /// happens to spell `/etc/foo` aren't conflated.
+    is_literal: bool,
+    regex_str: &'a str,
+    ctx_raw: &'a str,
+    file_kind: FileKind,
+    inputno: usize,
+}
+
+/// Snapshot of a [`LabelFile`]'s load state, returned by
+/// [`LabelFile::stats`]. `Display` prints a compact one-line summary.
+#[derive(Debug, Clone)]
+pub struct LabelStats {
+    /// See [`LabelFile::paths`].
+    pub paths: Vec<PathBuf>,
+    pub num_specs: usize,
+    pub root_children: usize,
+    /// Specs silently dropped at load time because the regex used a
+    /// PCRE feature the pure-Rust backend cannot translate. Non-zero
+    /// means some files may not be labeled by policy.
+    pub dropped_specs: usize,
+}
+
+impl std::fmt::Display for LabelStats {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let paths = if self.paths.is_empty() {
+            MEMORY_SOURCE.to_owned()
+        } else {
+            let shown: Vec<_> = self.paths.iter().map(|p| p.display().to_string()).collect();
+            shown.join(",")
+        };
+        write!(
+            f,
+            "LabelFile path={} num_specs={} root_children={} dropped_specs={}",
+            paths, self.num_specs, self.root_children, self.dropped_specs,
+        )
+    }
+}
+
+impl LabelFile {
+    fn collect_spec_set(&self) -> std::collections::HashSet<SpecKey<'_>> {
+        let mut acc = std::collections::HashSet::new();
+        fn walk<'a>(node: &'a SpecNode, acc: &mut std::collections::HashSet<SpecKey<'a>>) {
+            for lit in &node.literal_specs {
+                acc.insert(SpecKey {
+                    is_literal: true,
+                    regex_str: &lit.regex_str,
+                    ctx_raw: &lit.lookup_rec.ctx_raw,
+                    file_kind: lit.file_kind,
+                    inputno: lit.inputno,
+                });
+            }
+            for spec in &node.regex_specs {
+                acc.insert(SpecKey {
+                    is_literal: false,
+                    regex_str: &spec.regex_str,
+                    ctx_raw: &spec.lookup_rec.ctx_raw,
+                    file_kind: spec.file_kind,
+                    inputno: spec.inputno,
+                });
+            }
+            for child in &node.children {
+                walk(child, acc);
+            }
+        }
+        walk(&self.root, &mut acc);
+        acc
+    }
+}
+
+/// One entry in a `file_contexts.subs` / `file_contexts.subs_dist`
+/// table: `(prefix, replacement)`. Matches the shape stored on
+/// [`LabelFile::dist_subs`] and [`LabelFile::subs`].
+type SubsTable = Vec<(PathBuf, PathBuf)>;
+
+/// Resolve the default `file_contexts` paths when none were supplied
+/// and load the `*.subs_dist` / `*.subs` tables. The result always
+/// holds at least one path.
+///
+/// On Linux the default is the policy's `file_contexts` with the
+/// policy-wide subs tables; given paths each bring their own sibling
+/// subs tables, as AOSP's libselinux reads them on non-Android builds.
+#[cfg(not(target_os = "android"))]
+fn resolve_default_paths_and_subs(
+    paths: Vec<PathBuf>,
+    digest: &mut Digest,
+) -> Result<(Vec<PathBuf>, SubsTable, SubsTable)> {
+    let mut dist_subs = SubsTable::new();
+    let mut subs = SubsTable::new();
+    if paths.is_empty() {
+        let config = crate::init::Selinux::as_self()?.paths();
+        subs_init(config.file_context_subs_dist(), digest, &mut dist_subs)?;
+        subs_init(config.file_context_subs(), digest, &mut subs)?;
+        return Ok((vec![config.file_context().to_owned()], dist_subs, subs));
+    }
+    for path in &paths {
+        subs_init(&with_suffix(path, "subs_dist"), digest, &mut dist_subs)?;
+        subs_init(&with_suffix(path, "subs"), digest, &mut subs)?;
+    }
+    Ok((paths, dist_subs, subs))
+}
+
+/// On Android the default is one file per partition
+/// ([`ContextKind::File`](crate::android_contexts::ContextKind::File));
+/// AOSP's libselinux reads no subs tables there.
+#[cfg(target_os = "android")]
+fn resolve_default_paths_and_subs(
+    paths: Vec<PathBuf>,
+    _digest: &mut Digest,
+) -> Result<(Vec<PathBuf>, SubsTable, SubsTable)> {
+    let paths = if paths.is_empty() {
+        crate::android_contexts::ContextKind::File.existing_files(Path::new("/"))
+    } else {
+        paths
+    };
+    if paths.is_empty() {
+        return Err(Error::from_io_path(
+            "LabelFile::open_default",
+            Path::new("/system/etc/selinux/plat_file_contexts"),
+            std::io::ErrorKind::NotFound.into(),
+        ));
+    }
+    Ok((paths, SubsTable::new(), SubsTable::new()))
+}
+
+#[cfg(not(target_os = "android"))]
+fn subs_init(path: &Path, digest: &mut Digest, subs: &mut Vec<(PathBuf, PathBuf)>) -> Result<()> {
+    let mut cfg = match File::open(path) {
+        Ok(cfg) => cfg,
+        Err(e) => {
+            // If the file does not exist, it is not an error.
+            if e.kind() == std::io::ErrorKind::NotFound {
+                return Ok(());
+            }
+            return Err(Error::from_io_path("subs_init::File::open", path, e));
+        }
+    };
+
+    let mut buffer = Vec::new();
+    cfg.read_to_end(&mut buffer)
+        .map_err(|e| Error::from_io_path("subs_init::cfg.read_to_end", path, e))?;
+
+    parse_subs(&buffer, subs);
+    digest.add_specific(&buffer, path);
+
+    Ok(())
+}
+
+/// Append the aliases of one `.subs` file, as libselinux 3.11's
+/// `selabel_subs_init` reads them: skip leading whitespace and lines
+/// starting with `#`, take the first two tokens, ignore the rest, skip
+/// a line with fewer than two. Paths are kept as bytes.
+///
+/// The file's aliases are appended last line first, as libselinux
+/// stores them ("LIFO order for backward compatibility"), so when two
+/// lines share a source the later one is applied. libselinux 3.8 alone
+/// kept file order (4d436e4b, undone in 3.9 by b1802386).
+///
+/// libselinux reads with a 1024-byte `fgets` buffer, so it splits a
+/// longer line into several; rsguard reads each line whole.
+#[cfg(not(target_os = "android"))]
+fn parse_subs(buffer: &[u8], subs: &mut Vec<(PathBuf, PathBuf)>) {
+    // C `isspace` in the C locale; `u8::is_ascii_whitespace` leaves
+    // out `\v`.
+    let is_space = |b: &u8| matches!(b, b' ' | b'\t'..=b'\r');
+    let first = subs.len();
+    for line in buffer.split(|&b| b == b'\n') {
+        // C string functions stop at a NUL.
+        let line = line.split(|&b| b == 0).next().unwrap_or_default();
+        let mut tokens = line.split(is_space).filter(|t| !t.is_empty());
+        let Some(src) = tokens.next() else { continue };
+        if src[0] == b'#' {
+            continue;
+        }
+        let Some(dst) = tokens.next() else { continue };
+        subs.push((
+            PathBuf::from(OsStr::from_bytes(src)),
+            PathBuf::from(OsStr::from_bytes(dst)),
+        ));
+    }
+    subs[first..].reverse();
+}
+
+/// `path` with `.<suffix>` appended, as libselinux's `rolling_append`
+/// and `"%s.subs"` build sibling names. Unlike `Path::with_extension`,
+/// an existing extension is kept: `x.fc` gives `x.fc.local`.
+fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut s = path.as_os_str().to_os_string();
+    s.push(".");
+    s.push(suffix);
+    PathBuf::from(s)
+}
+
+/// The files [`open_file`] chooses among, in order: `path`, the
+/// libselinux-compiled `path.bin`, and `path.rctx`.
+///
+/// `.rctx` is a name only rsguard looks for, kept from earlier rsguard
+/// versions, which read it instead of `.bin`. Its content may be any
+/// format the loader accepts (text, v5 or v6), told apart by magic like
+/// the other two.
+fn file_candidates(path: &Path) -> [PathBuf; 3] {
+    [
+        path.to_path_buf(),
+        with_suffix(path, "bin"),
+        with_suffix(path, "rctx"),
+    ]
+}
+
+/// Open one of [`file_candidates`], picking the newest (or with
+/// `open_oldest`, the oldest) by `st_mtime` in seconds, as libselinux's
+/// `open_file` does for `path` and `path.bin`. libselinux keeps the
+/// first candidate found and replaces it when
+/// `open_oldest ^ (later_mtime >= kept_mtime)`, so on equal mtimes the
+/// newest pick is the last candidate (`.rctx`, else `.bin`) and the
+/// oldest pick is the text file. Without a `.rctx` the choice is
+/// libselinux's.
+fn open_file(path: &Path, open_oldest: bool) -> Result<(File, PathBuf)> {
+    use std::os::unix::fs::MetadataExt;
+
+    let mut found: Option<(PathBuf, Metadata)> = None;
+    for candidate in file_candidates(path) {
+        let Ok(meta) = metadata(&candidate) else {
+            continue;
+        };
+        let replace = match &found {
+            None => true,
+            Some((_, kept)) => open_oldest ^ (meta.mtime() >= kept.mtime()),
+        };
+        if replace {
+            found = Some((candidate, meta));
+        }
+    }
+
+    let Some((selected, _)) = found else {
+        return Err(Error::from_io_path(
+            "open_file",
+            path,
+            std::io::Error::from(std::io::ErrorKind::NotFound),
+        ));
+    };
+    let file =
+        File::open(&selected).map_err(|e| Error::from_io_path("File::open", &selected, e))?;
+    Ok((file, selected))
+}
+
+/// Why [`build_byte_dfa`] failed.
+#[derive(Debug)]
+pub(crate) enum DfaBuildError {
+    Syntax(Box<regex_syntax::Error>),
+    Nfa(thompson::BuildError),
+    Dfa(BuildError),
+}
+
+impl std::fmt::Display for DfaBuildError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            DfaBuildError::Syntax(e) => e.fmt(f),
+            DfaBuildError::Nfa(e) => e.fmt(f),
+            DfaBuildError::Dfa(e) => e.fmt(f),
+        }
+    }
+}
+
+/// Build a `regex-automata` dense DFA that matches `pattern` against a
+/// whole key, on raw bytes (so `(?-u)` patterns and non-UTF-8 paths
+/// work).
+///
+/// The parsed pattern is placed between a start and an end assertion,
+/// as `^(?:pattern)$` would place it. This is libselinux 3.12's
+/// anchoring (c42116d3, `PCRE2_EXTRA_MATCH_LINE`). Up to 3.11,
+/// libselinux compiled the string `^pattern$`, so a top-level `|`
+/// anchored only its first and last branches. The wrapping is done on
+/// the parsed pattern, not on the string: a string wrap would make
+/// `a)|(b` valid, and a `(?x)` comment would swallow the closing `)$`.
+#[allow(clippy::result_large_err)]
+fn build_byte_dfa(pattern: &str) -> std::result::Result<DFA<Vec<u32>>, DfaBuildError> {
+    use regex_syntax::hir::{Hir, Look};
+
+    let config = syntax::Config::new()
+        .utf8(false)
+        // libselinux compiles with PCRE2_DOTALL — `.` matches a '\n'
+        // byte. Patterns from `compat_translate` already carry the
+        // inline `(?s)` flag, but set the default here too so a raw
+        // pattern built directly stays consistent.
+        .dot_matches_new_line(true);
+    let hir =
+        syntax::parse_with(pattern, &config).map_err(|e| DfaBuildError::Syntax(Box::new(e)))?;
+    let whole = Hir::concat(vec![Hir::look(Look::Start), hir, Hir::look(Look::End)]);
+    let nfa = thompson::Compiler::new()
+        .configure(thompson::Config::new().utf8(false))
+        .build_from_hir(&whole)
+        .map_err(DfaBuildError::Nfa)?;
+    DenseBuilder::new()
+        .build_from_nfa(&nfa)
+        .map_err(DfaBuildError::Dfa)
+}
+
+/// Why [`scan_literal_prefix`] stopped before the end of a pattern —
+/// surfaced so each caller can emit its own diagnostic.
+enum MetaStop {
+    /// A bare (unescaped) metacharacter: `.`, `*`, `[`, …
+    Metachar,
+    /// `c` followed a backslash but is not in the curated de-escape set.
+    UnsupportedEscape(char),
+    /// The pattern ended immediately after a backslash.
+    DanglingEscape,
+}
+
+/// The de-escaped literal prefix of a file-context pattern, plus why the
+/// scan stopped. `text`'s **byte** length is exactly libselinux
+/// `regex_has_meta_chars`'s `plen`; `stop` is `None` iff the whole pattern
+/// is a literal (then `text` is the complete de-escaped string).
+struct LiteralPrefix {
+    text: String,
+    stop: Option<MetaStop>,
+}
+
+/// Single source of truth for "what counts as a metacharacter" and "which
+/// `\`-escapes de-escape to a literal byte", shared by
+/// [`regex_has_meta_chars`] (which wants the prefix length) and
+/// [`regex_simplify`] (which wants the de-escaped literal). Keeping the
+/// curated metacharacter/escape sets in one place stops the two callers
+/// from silently drifting apart — they MUST match libselinux
+/// `regex_has_meta_chars` byte-for-byte.
+///
+/// `text` is built by byte length, not `char` count, so it lines up with
+/// `literal_match.len()` and with byte offsets into `regex_str`. Counting
+/// `char`s would over/under-shoot on any non-ASCII path and break the
+/// `prefix_len == literal_match.len()` invariant downstream.
+fn scan_literal_prefix(regex: &str) -> LiteralPrefix {
+    let mut text = String::with_capacity(regex.len());
+    let mut chars = regex.chars();
+
+    while let Some(c) = chars.next() {
+        match c {
+            '.' | '^' | '$' | '?' | '*' | '+' | '|' | '[' | '(' | '{' | ']' | ')' | '}' => {
+                return LiteralPrefix {
+                    text,
+                    stop: Some(MetaStop::Metachar),
+                };
+            }
+            '\\' => match chars.next() {
+                // curated list of supported characters: push the
+                // de-escaped `next`, not the backslash.
+                Some(
+                    next @ ('.' | '^' | '$' | '?' | '*' | '+' | '|' | '[' | '(' | '{' | ']' | ')'
+                    | '}' | '-' | '_' | ','),
+                ) => {
+                    text.push(next);
+                }
+                Some(next) => {
+                    return LiteralPrefix {
+                        text,
+                        stop: Some(MetaStop::UnsupportedEscape(next)),
+                    };
+                }
+                None => {
+                    return LiteralPrefix {
+                        text,
+                        stop: Some(MetaStop::DanglingEscape),
+                    };
+                }
+            },
+            _ => text.push(c),
+        }
+    }
+
+    LiteralPrefix { text, stop: None }
+}
+
+fn regex_has_meta_chars(regex: &str, path: &Path, lineno: usize) -> (usize, bool) {
+    let scan = scan_literal_prefix(regex);
+    if let Some(MetaStop::UnsupportedEscape(next)) = scan.stop {
+        log::info!("{}:  line {} has unsupported escaped character {} ({:#x}) for literal matching, continuing using regex",
+            path.display(), lineno,
+            if next.is_ascii() && !next.is_ascii_control() { next } else { '?' },
+            next as u32);
+    }
+    (scan.text.len(), scan.stop.is_some())
+}
+
+fn regex_simplify(regex: &str, path: &Path, lineno: usize) -> Option<String> {
+    let scan = scan_literal_prefix(regex);
+    match scan.stop {
+        // Fully literal — `text` is the complete de-escaped string.
+        None => Some(scan.text),
+        Some(MetaStop::DanglingEscape) => {
+            log::warn!(
+                "{}:  line {} has unsupported final escape character",
+                path.display(),
+                lineno
+            );
+            None
+        }
+        // Metachar / unsupported escape: `regex_has_meta_chars` already
+        // reported the notable occurrences, so stay quiet here.
+        Some(_) => None,
+    }
+}
+
+#[cfg(test)]
+#[cfg(any(target_os = "linux", target_os = "android"))]
+mod tests {
+    use super::*;
+
+    fn init_logger() {
+        // `env_logger` is a `cfg(target_os = "linux")` dev-dep; on
+        // Android this is a no-op so the pure tests that call it still
+        // compile and run.
+        #[cfg(target_os = "linux")]
+        {
+            let _ = env_logger::builder()
+                .is_test(true)
+                .filter_level(log::LevelFilter::Debug)
+                .try_init();
+        }
+    }
+
+    #[test]
+    fn test_label_file_new() {
+        init_logger();
+        if !std::path::Path::new("/etc/selinux/config").exists() {
+            log::warn!("SELinux not installed on this host, skipping");
+            return;
+        }
+        let label_file = LabelFile::open_default().unwrap();
+        // Different distros set different SELINUXTYPE values (Fedora =
+        // "targeted", refpolicy-based "default", etc.). Derive the
+        // expected path from the live config rather than hardcoding.
+        let Ok(selinux) = crate::init::Selinux::as_self() else {
+            return;
+        };
+        let expected = selinux.policy_root().join("contexts/files/file_contexts");
+        assert_eq!(label_file.paths(), [expected]);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn test_compare_with_libselinux_basic_paths() {
+        init_logger();
+
+        // Check if SELinux is available on this system
+        if !std::path::Path::new("/etc/selinux/config").exists() {
+            log::warn!("SELinux not available on this system, skipping comparison test");
+            return;
+        }
+
+        // Initialize our implementation
+        let label_file = match LabelFile::open_default() {
+            Ok(lf) => lf,
+            Err(e) => {
+                log::warn!("Failed to create LabelFile: {}, skipping test", e);
+                return;
+            }
+        };
+
+        // Initialize libselinux with File backend
+        let libselinux_handle =
+            match selinux::label::Labeler::<selinux::label::back_end::File>::restorecon_default(
+                false,
+            ) {
+                Ok(handle) => handle,
+                Err(e) => {
+                    log::warn!("Failed to create libselinux Labeler: {}, skipping test", e);
+                    return;
+                }
+            };
+
+        // Test common file paths
+        let test_paths = vec![
+            "/bin/bash",
+            "/etc/passwd",
+            "/home/user/file.txt",
+            "/usr/bin/ls",
+            "/var/log/messages",
+            "/tmp/test.tmp",
+            "/dev/null",
+            "/proc/self/status",
+        ];
+
+        let mut matches = 0;
+        let mut total_tests = 0;
+
+        for path in test_paths {
+            total_tests += 1;
+
+            // Get result from libselinux
+            let libselinux_result = libselinux_handle.look_up_by_path(path, None);
+
+            match libselinux_result {
+                Ok(libselinux_context) => {
+                    match libselinux_context.to_c_string() {
+                        Ok(Some(c_str)) => {
+                            let context_str = c_str.to_string_lossy();
+                            log::info!("Path: {}, libselinux context: {}", path, context_str);
+
+                            // Cross-check our lookup against libselinux.
+                            match label_file.lookup(path, 0) {
+                                Ok(record) if record.raw() == context_str => matches += 1,
+                                Ok(record) => log::warn!(
+                                    "Mismatch for {}: ours={}, libselinux={}",
+                                    path,
+                                    record.raw(),
+                                    context_str
+                                ),
+                                Err(e) => log::warn!("Our lookup failed for {}: {}", path, e),
+                            }
+                        }
+                        Ok(None) => {
+                            log::info!("Path: {}, libselinux context: (empty)", path);
+                        }
+                        Err(e) => {
+                            log::warn!("Failed to convert context to string for {}: {}", path, e);
+                        }
+                    }
+                }
+                Err(e) => {
+                    log::warn!("libselinux failed for {}: {}", path, e);
+                }
+            }
+        }
+
+        log::info!(
+            "Comparison test completed. {}/{} paths matched libselinux",
+            matches,
+            total_tests
+        );
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn test_file_contexts_loading_comparison() {
+        init_logger();
+
+        // Check if SELinux is available on this system
+        if !std::path::Path::new("/etc/selinux/config").exists() {
+            log::warn!("SELinux not available on this system, skipping test");
+            return;
+        }
+
+        // Test that our file_contexts loading produces reasonable results
+        let label_file = match LabelFile::open_default() {
+            Ok(lf) => lf,
+            Err(e) => {
+                log::warn!("Failed to create LabelFile: {}, skipping test", e);
+                return;
+            }
+        };
+
+        // Verify we loaded some specifications
+        assert!(
+            label_file.num_specs() > 0,
+            "Should have loaded some specifications"
+        );
+        log::info!("Loaded {} specifications", label_file.num_specs());
+
+        // Verify the root node has children (directory structure)
+        assert!(
+            !label_file.root.children.is_empty(),
+            "Root should have child nodes"
+        );
+        log::info!("Root has {} child nodes", label_file.root.children.len());
+
+        // Log some statistics about what we loaded
+        let mut total_regex_specs = 0;
+        let mut total_literal_specs = 0;
+
+        fn count_specs(node: &SpecNode, regex_count: &mut usize, literal_count: &mut usize) {
+            *regex_count += node.regex_specs.len();
+            *literal_count += node.literal_specs.len();
+
+            for child in &node.children {
+                count_specs(child, regex_count, literal_count);
+            }
+        }
+
+        count_specs(
+            &label_file.root,
+            &mut total_regex_specs,
+            &mut total_literal_specs,
+        );
+
+        log::info!("Total regex specs: {}", total_regex_specs);
+        log::info!("Total literal specs: {}", total_literal_specs);
+
+        assert_eq!(
+            total_regex_specs + total_literal_specs,
+            label_file.num_specs(),
+            "Spec counts should match"
+        );
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn test_regex_compilation() {
+        init_logger();
+
+        // Test some common regex patterns that should compile successfully
+        let test_patterns = vec![
+            r"/bin/.*",
+            r"/etc/passwd",
+            r"/home/[^/]+/.*",
+            r"/tmp/.*\.tmp",
+            r"/dev/(null|zero|random)",
+        ];
+
+        for pattern in test_patterns {
+            let regex_spec = RegexSpec {
+                regex_str: std::borrow::Cow::Owned(pattern.to_string()),
+                ..Default::default()
+            };
+
+            match regex_spec.regex() {
+                Ok(_) => {
+                    log::info!("✓ Successfully compiled regex: {}", pattern);
+                }
+                Err(e) => {
+                    log::error!("✗ Failed to compile regex {}: {}", pattern, e);
+                    panic!("Regex compilation should succeed for: {}", pattern);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_regex_has_meta_chars() {
+        let test_cases = vec![
+            ("/bin/bash", (9, false)),
+            (r"/bin/.*", (5, true)),
+            (r"/etc/pass\+wd", (12, false)), // \+ is escaped, so it's treated as literal +
+            ("/home/user/file.txt", (15, true)), // Contains . which is a meta character
+            ("/home/user/file_txt", (19, false)), // No meta characters
+            (r"/tmp/[a-z]+\.tmp", (5, true)),
+        ];
+
+        for (regex, expected) in test_cases {
+            let result = regex_has_meta_chars(regex, Path::new("test"), 1);
+            assert_eq!(result, expected, "Failed for regex: {}", regex);
+        }
+    }
+
+    /// An empty `LabelFile` that has not loaded anything, for tests that
+    /// drive the `process_*` loaders directly.
+    fn empty_label(validating: bool) -> LabelFile {
+        LabelFile::empty(Vec::new(), SubsTable::new(), SubsTable::new(), validating)
+    }
+
+    /// Load a text `file_contexts` buffer without touching the
+    /// filesystem, so the test runs on hosts without `/etc/selinux`.
+    fn label_from_text(buf: &str) -> LabelFile {
+        LabelFile::from_bytes(buf.as_bytes()).expect("load synthetic buffer")
+    }
+
+    // ---- validate(true): compat_validate ---------------------------------
+
+    /// One literal and one regex spec, both labeled `ctx`. The two
+    /// branches of `insert_spec` call `compat_validate` separately.
+    fn validate_fixture(ctx: &str) -> String {
+        format!("/vtest/lit\t{ctx}\n/vtest/re(/.*)?\t{ctx}\n")
+    }
+
+    /// Without SELinux the kernel cannot check a context, so a validating
+    /// load fails, as libselinux's does (`security_check_context` returns
+    /// ENOENT). The error is the SELinux-unavailable one passed through,
+    /// not a panic (the literal branch used to hit `unimplemented!`) and
+    /// not an `InvalidSpecContext` blaming the spec.
+    #[test]
+    fn validate_without_selinux_passes_through_init_error() {
+        if !crate::selinux_disabled_or_skip() {
+            return;
+        }
+        for line in [
+            "/vtest/lit\tsystem_u:object_r:etc_t:s0\n",
+            "/vtest/re(/.*)?\tsystem_u:object_r:etc_t:s0\n",
+        ] {
+            let mut lf = empty_label(true);
+            let err = lf
+                .process_text(line.as_bytes(), None, Path::new("<memory>"), 0)
+                .unwrap_err();
+            assert!(
+                !matches!(err, Error::InvalidSpecContext { .. }),
+                "{line:?}: got {err:?}"
+            );
+            assert!(lf.validated_contexts.is_empty());
+        }
+    }
+
+    /// `<<none>>` is never sent to the kernel, so a validating load of a
+    /// `<<none>>`-only file succeeds with or without SELinux.
+    #[test]
+    fn validate_skips_none_context() {
+        let mut lf = empty_label(true);
+        lf.process_text(
+            validate_fixture("<<none>>").as_bytes(),
+            None,
+            Path::new("<memory>"),
+            0,
+        )
+        .expect("<<none>> needs no kernel check");
+        assert_eq!(lf.num_specs(), 2);
+        assert!(lf.validated_contexts.is_empty());
+    }
+
+    /// A non-validating load never consults the kernel, so a context no
+    /// policy defines still loads.
+    #[test]
+    fn non_validating_load_does_not_check_context() {
+        let mut lf = empty_label(false);
+        lf.process_text(
+            validate_fixture("system_u:object_r:rsguard_no_such_t:s0").as_bytes(),
+            None,
+            Path::new("<memory>"),
+            0,
+        )
+        .expect("validate(false) must not check contexts");
+        assert_eq!(lf.num_specs(), 2);
+    }
+
+    /// A context the policy rejects fails the load, reporting the file
+    /// and 1-based line of the offending spec (comment lines count).
+    #[test]
+    fn validate_rejects_unknown_type_with_line() {
+        if !crate::selinux_enabled_or_skip() {
+            return;
+        }
+        let ctx = "system_u:object_r:rsguard_no_such_t:s0";
+        for spec in ["/vtest/lit", "/vtest/re(/.*)?"] {
+            let mut lf = empty_label(true);
+            let buf = format!("# header\n{spec}\t{ctx}\n");
+            let err = lf
+                .process_text(buf.as_bytes(), None, Path::new("<memory>"), 0)
+                .unwrap_err();
+            match err {
+                Error::InvalidSpecContext {
+                    path,
+                    lineno,
+                    context,
+                } => {
+                    assert_eq!(path, Path::new("<memory>"));
+                    assert_eq!(lineno, Some(2), "{spec}");
+                    assert_eq!(context, ctx);
+                }
+                other => panic!("{spec}: expected InvalidSpecContext, got {other:?}"),
+            }
+        }
+    }
+
+    /// A kernel-issued context validates, and repeated use of one
+    /// context costs a single kernel check.
+    #[test]
+    fn validate_accepts_current_context_once() {
+        if !crate::selinux_enabled_or_skip() {
+            return;
+        }
+        let Ok(me) = crate::SecurityContext::current() else {
+            return;
+        };
+        let mut lf = empty_label(true);
+        lf.process_text(
+            validate_fixture(me.raw()).as_bytes(),
+            None,
+            Path::new("<memory>"),
+            0,
+        )
+        .expect("kernel-issued context must validate");
+        assert_eq!(lf.num_specs(), 2);
+        assert_eq!(lf.validated_contexts.len(), 1);
+    }
+
+    /// v5 `.bin` specs go through `insert_spec`, so they are validated
+    /// like text, with the 1-based spec index standing in for the line.
+    /// The fixture's types (`reg_t`, `dir_t`, …) are made up, so the load
+    /// fails on every host — for a different reason on each.
+    #[test]
+    fn validate_v5_bin_rejects_fixture() {
+        let bin = include_bytes!("../tests/corpus/typed_kinds.v5.fc.bin");
+        let mut lf = empty_label(true);
+        let err = lf.process_binary_v5(bin, Path::new("<v5>"), 0).unwrap_err();
+        if crate::Selinux::is_enabled() {
+            assert!(
+                matches!(
+                    err,
+                    Error::InvalidSpecContext {
+                        lineno: Some(_),
+                        ..
+                    }
+                ),
+                "got {err:?}"
+            );
+        } else {
+            assert!(
+                !matches!(err, Error::InvalidSpecContext { .. }),
+                "got {err:?}"
+            );
+        }
+    }
+
+    /// v6 `.bin` contexts are checked before the tree is grafted, so a
+    /// rejected file adds no specs. Same made-up fixture types as the v5
+    /// test; v6 reports no line number.
+    #[test]
+    fn validate_v6_bin_rejects_fixture_before_graft() {
+        let bin = include_bytes!("../tests/corpus/typed_kinds.fc.bin");
+        let mut lf = empty_label(true);
+        let err = lf.process_binary(bin, Path::new("<v6>"), 0).unwrap_err();
+        if crate::Selinux::is_enabled() {
+            assert!(
+                matches!(err, Error::InvalidSpecContext { lineno: None, .. }),
+                "got {err:?}"
+            );
+        } else {
+            assert!(
+                !matches!(err, Error::InvalidSpecContext { .. }),
+                "got {err:?}"
+            );
+        }
+        assert_eq!(lf.num_specs(), 0, "rejected file must not be grafted");
+
+        let mut lf = empty_label(false);
+        lf.process_binary(bin, Path::new("<v6>"), 0)
+            .expect("validate(false) must not check contexts");
+        assert_eq!(lf.num_specs(), 8);
+    }
+
+    // ---- validate(true): duplicate specs ---------------------------------
+
+    fn duplicate_of(buf: &str) -> Option<(String, FileKind, String, String)> {
+        match label_from_text(buf).check_no_duplicate_specs(Path::new("<memory>")) {
+            Ok(()) => None,
+            Err(Error::DuplicateSpec {
+                spec,
+                file_kind,
+                first,
+                second,
+                ..
+            }) => Some((spec, file_kind, first, second)),
+            Err(other) => panic!("expected DuplicateSpec, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn duplicate_literal_same_kind_is_rejected() {
+        let dup = duplicate_of("/etc/a\t--\tu:r:a_t:s0\n/etc/a\t--\tu:r:b_t:s0\n");
+        assert_eq!(
+            dup,
+            Some((
+                "/etc/a".to_owned(),
+                FileKind::Regular,
+                "u:r:a_t:s0".to_owned(),
+                "u:r:b_t:s0".to_owned()
+            ))
+        );
+        // Same context twice is still a duplicate.
+        assert!(duplicate_of("/etc/a\tu:r:a_t:s0\n/etc/a\tu:r:a_t:s0\n").is_some());
+    }
+
+    #[test]
+    fn duplicate_literal_kind_overlap_rules() {
+        // Distinct kinds do not overlap.
+        assert_eq!(
+            duplicate_of("/etc/a\t-d\tu:r:a_t:s0\n/etc/a\t--\tu:r:b_t:s0\n"),
+            None
+        );
+        // An unrestricted spec overlaps every kind, in either order.
+        assert!(duplicate_of("/etc/a\t-d\tu:r:a_t:s0\n/etc/a\tu:r:b_t:s0\n").is_some());
+        assert!(duplicate_of("/etc/a\tu:r:b_t:s0\n/etc/a\t-d\tu:r:a_t:s0\n").is_some());
+        // Different paths never collide.
+        assert_eq!(
+            duplicate_of("/etc/a\tu:r:a_t:s0\n/etc/b\tu:r:a_t:s0\n"),
+            None
+        );
+    }
+
+    #[test]
+    fn duplicate_regex_rules() {
+        assert!(duplicate_of("/var/a(/.*)?\tu:r:a_t:s0\n/var/a(/.*)?\tu:r:b_t:s0\n").is_some());
+        assert_eq!(
+            duplicate_of("/var/a(/.*)?\t-d\tu:r:a_t:s0\n/var/a(/.*)?\t--\tu:r:b_t:s0\n"),
+            None
+        );
+        // Same match set, different spelling: libselinux compares the
+        // pattern string, not its language.
+        assert_eq!(
+            duplicate_of("/var/a(/.*)?\tu:r:a_t:s0\n/var/a(/.+)?\tu:r:b_t:s0\n"),
+            None
+        );
+    }
+
+    /// `representative.fc` lists `/var/log/.*` once as `-l` and once
+    /// unrestricted. libselinux 3.8 rejects that pair in a validating load
+    /// ("Multiple same specifications for symlink /var/log/.*", EINVAL),
+    /// so the corpus doubles as a regression fixture for the `All` rule.
+    #[test]
+    fn repository_corpora_duplicates() {
+        let dup = duplicate_of(include_str!("../tests/corpus/representative.fc"));
+        assert_eq!(
+            dup.map(|(spec, kind, ..)| (spec, kind)),
+            Some(("/var/log/.*".to_owned(), FileKind::Symlink))
+        );
+        assert_eq!(
+            duplicate_of(include_str!("../tests/corpus/typed_kinds.fc")),
+            None
+        );
+    }
+
+    #[test]
+    fn lookup_literal_match() {
+        let lf = label_from_text(
+            "/etc/passwd\tsystem_u:object_r:passwd_file_t:s0\n\
+             /etc/shadow\tsystem_u:object_r:shadow_t:s0\n",
+        );
+        let rec = lf.lookup("/etc/passwd", 0).unwrap();
+        assert_eq!(rec.raw(), "system_u:object_r:passwd_file_t:s0");
+    }
+
+    #[test]
+    fn lookup_regex_match() {
+        let lf = label_from_text(
+            "/bin/.*\tsystem_u:object_r:bin_t:s0\n\
+             /var/log/.*\tsystem_u:object_r:log_t:s0\n",
+        );
+        let rec = lf.lookup("/bin/bash", 0).unwrap();
+        assert_eq!(rec.raw(), "system_u:object_r:bin_t:s0");
+        let rec = lf.lookup("/var/log/messages", 0).unwrap();
+        assert_eq!(rec.raw(), "system_u:object_r:log_t:s0");
+    }
+
+    #[test]
+    fn lookup_longest_prefix_wins() {
+        let lf = label_from_text(
+            "/usr(/.*)?\tsystem_u:object_r:usr_t:s0\n\
+             /usr/bin(/.*)?\tsystem_u:object_r:bin_t:s0\n",
+        );
+        let rec = lf.lookup("/usr/bin/ls", 0).unwrap();
+        assert_eq!(rec.raw(), "system_u:object_r:bin_t:s0");
+    }
+
+    #[test]
+    fn lookup_literal_beats_regex_at_same_prefix() {
+        // The literal /etc/passwd should win over the broad /etc/.* even
+        // though the regex's textual position is later.
+        let lf = label_from_text(
+            "/etc/.*\tsystem_u:object_r:etc_t:s0\n\
+             /etc/passwd\tsystem_u:object_r:passwd_file_t:s0\n",
+        );
+        let rec = lf.lookup("/etc/passwd", 0).unwrap();
+        assert_eq!(rec.raw(), "system_u:object_r:passwd_file_t:s0");
+    }
+
+    #[test]
+    fn lookup_file_kind_filter() {
+        // The directory-specific rule should win over the catch-all when
+        // the caller's mode says we're labelling a directory.
+        let lf = label_from_text(
+            "/data(/.*)?\tsystem_u:object_r:data_t:s0\n\
+             /data\t-d\tsystem_u:object_r:data_dir_t:s0\n",
+        );
+        // Use the crate's own portable `u32` `S_IFDIR` constant rather
+        // than `libc::S_IFDIR`, whose width varies by target (`u16` on
+        // 32-bit Android, `u32` elsewhere) and would force a cast.
+        let rec = lf.lookup("/data", crate::stringrep::S_IFDIR).unwrap();
+        assert_eq!(rec.raw(), "system_u:object_r:data_dir_t:s0");
+    }
+
+    #[test]
+    fn lookup_none_returns_notfound() {
+        let lf = label_from_text(
+            "/never/.*\t<<none>>\n\
+             /never\t<<none>>\n",
+        );
+        let err = lf.lookup("/never/foo", 0).err();
+        assert!(err.is_some());
+    }
+
+    #[test]
+    fn lookup_unmatched_path() {
+        let lf = label_from_text("/bin/.*\tsystem_u:object_r:bin_t:s0\n");
+        assert!(lf.lookup("/nothing/matches", 0).is_err());
+    }
+
+    #[test]
+    fn partial_match_under_known_prefix() {
+        let lf = label_from_text(
+            "/var/log/messages\tsystem_u:object_r:log_t:s0\n\
+             /var/log/.*\tsystem_u:object_r:log_t:s0\n",
+        );
+        assert!(lf.partial_match("/var/log").unwrap());
+    }
+
+    #[test]
+    fn partial_match_unknown_prefix() {
+        let lf = label_from_text("/bin/.*\tsystem_u:object_r:bin_t:s0\n");
+        assert!(!lf.partial_match("/never/").unwrap());
+    }
+
+    #[test]
+    fn partial_match_divergent_prefix_inside_known_root() {
+        // A pattern under /var/log/ exists, but the queried prefix
+        // diverges at the second segment. The byte-by-byte DFA walk
+        // must reach a dead state and the tree descent must fail to
+        // find a child, jointly producing false.
+        let lf = label_from_text(
+            "/var/log/messages\tsystem_u:object_r:log_t:s0\n\
+             /var/log/.*\tsystem_u:object_r:log_t:s0\n",
+        );
+        assert!(!lf.partial_match("/var/spool").unwrap());
+    }
+
+    #[test]
+    fn partial_match_regex_dfa_rejects_incompatible_continuation() {
+        // Only literal-prefix-bound specs. Prefix "/usr/sbin/" cannot
+        // extend any of them; both the literal startswith check and
+        // the regex DFA walk should agree it's a miss.
+        let lf = label_from_text(
+            "/usr/bin/ls\tsystem_u:object_r:bin_t:s0\n\
+             /usr/bin/.*\tsystem_u:object_r:bin_t:s0\n",
+        );
+        assert!(!lf.partial_match("/usr/sbin/").unwrap());
+    }
+
+    #[test]
+    fn lookup_best_match_picks_longest_prefix_across_aliases() {
+        // `/usr/local(/.*)?` and `/opt(/.*)?` both regex specs. The
+        // alias on /usr/local should win over the canonical /opt
+        // because its fixed prefix is longer — and crucially the
+        // *line number* of /opt is greater, so a buggy implementation
+        // using lineno as the tiebreak would silently pick /opt.
+        let lf = label_from_text(
+            "/usr/local(/.*)?\tsystem_u:object_r:usrlocal_t:s0\n\
+             /opt(/.*)?\tsystem_u:object_r:opt_t:s0\n",
+        );
+        let rec = lf
+            .lookup_best_match("/opt/x", &["/usr/local/x"], 0)
+            .unwrap();
+        assert_eq!(rec.raw(), "system_u:object_r:usrlocal_t:s0");
+    }
+
+    #[test]
+    fn lookup_best_match_literal_short_circuits() {
+        // A literal match on any alias must beat a regex on the
+        // canonical key, regardless of prefix_len.
+        let lf = label_from_text(
+            "/usr/bin/ls\tsystem_u:object_r:bin_t:s0\n\
+             /var(/.*)?\tsystem_u:object_r:var_t:s0\n",
+        );
+        let rec = lf
+            .lookup_best_match("/var/anything", &["/usr/bin/ls"], 0)
+            .unwrap();
+        assert_eq!(rec.raw(), "system_u:object_r:bin_t:s0");
+        assert!(rec.is_literal);
+    }
+
+    #[test]
+    fn lookup_best_match_all_fail_returns_first_error() {
+        let lf = label_from_text("/bin/.*\tsystem_u:object_r:bin_t:s0\n");
+        let err = lf.lookup_best_match("/never", &["/also/never"], 0);
+        assert!(err.is_err());
+    }
+
+    /// Hand-crafted v6 binary buffer matching the `fcontext_bin`
+    /// test fixture. Two specs: literal `/etc/passwd` and regex `/bin/.*`.
+    fn synth_v6_bin() -> Vec<u8> {
+        const MAGIC: u32 = 0xf97c_ff8a;
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&MAGIC.to_be_bytes());
+        buf.extend_from_slice(&6u32.to_be_bytes()); // version
+        let rv = b"10.42 2024-01-01";
+        buf.extend_from_slice(&(rv.len() as u32).to_be_bytes());
+        buf.extend_from_slice(rv);
+        let ra = b"8-8-el";
+        buf.extend_from_slice(&(ra.len() as u32).to_be_bytes());
+        buf.extend_from_slice(ra);
+        buf.extend_from_slice(&2u64.to_be_bytes()); // num_specs
+
+        // sidtab: 2 contexts
+        buf.extend_from_slice(&2u32.to_be_bytes());
+        let c1 = b"system_u:object_r:passwd_file_t:s0";
+        buf.extend_from_slice(&(c1.len() as u16).to_be_bytes());
+        buf.extend_from_slice(c1);
+        let c2 = b"system_u:object_r:bin_t:s0";
+        buf.extend_from_slice(&(c2.len() as u16).to_be_bytes());
+        buf.extend_from_slice(c2);
+        // root spec_node
+        buf.extend_from_slice(&1u16.to_be_bytes());
+        buf.push(0);
+        // 1 literal
+        buf.extend_from_slice(&1u32.to_be_bytes());
+        buf.extend_from_slice(&1u32.to_be_bytes()); // ctx_id
+        let r1 = b"/etc/passwd\0";
+        buf.extend_from_slice(&(r1.len() as u16).to_be_bytes());
+        buf.extend_from_slice(r1);
+        buf.extend_from_slice(&(r1.len() as u16).to_be_bytes());
+        buf.extend_from_slice(r1);
+        buf.push(0); // file_kind = All
+
+        // 1 regex
+        buf.extend_from_slice(&1u32.to_be_bytes());
+        buf.extend_from_slice(&2u32.to_be_bytes()); // ctx_id
+        buf.extend_from_slice(&42u32.to_be_bytes()); // lineno
+        let rg = b"/bin/.*\0";
+        buf.extend_from_slice(&(rg.len() as u16).to_be_bytes());
+        buf.extend_from_slice(rg);
+        buf.extend_from_slice(&5u16.to_be_bytes()); // prefix_len
+        buf.push(0); // file_kind
+        buf.extend_from_slice(&0u32.to_be_bytes()); // pcre blob
+
+        // 0 children
+        buf.extend_from_slice(&0u32.to_be_bytes());
+        buf
+    }
+
+    #[test]
+    fn binary_lookup_round_trip() {
+        // Build a LabelFile in-memory by feeding a synthetic v6 buffer
+        // through process_binary, then exercise lookup. This is the
+        // end-to-end smoke test that proves the fcontext_bin → SpecNode
+        // graft + DFA recompile path works.
+        let mut lf = empty_label(false);
+        let bin = synth_v6_bin();
+        lf.process_binary(&bin, Path::new("<bin>"), 0)
+            .expect("process_binary on synthetic v6 buffer");
+
+        assert_eq!(lf.num_specs(), 2);
+
+        let rec = lf.lookup("/etc/passwd", 0).expect("literal hit");
+        assert_eq!(rec.raw(), "system_u:object_r:passwd_file_t:s0");
+        assert!(rec.is_literal);
+
+        let rec = lf.lookup("/bin/bash", 0).expect("regex hit");
+        assert_eq!(rec.raw(), "system_u:object_r:bin_t:s0");
+        assert!(!rec.is_literal);
+    }
+
+    #[test]
+    fn binary_pre_v6_returns_error() {
+        // process_file's fallback chain depends on process_binary
+        // returning Err on unsupported versions so it can try the
+        // sibling text file. Confirm that contract.
+        const MAGIC: u32 = 0xf97c_ff8a;
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&MAGIC.to_be_bytes());
+        buf.extend_from_slice(&5u32.to_be_bytes());
+        let mut lf = empty_label(false);
+        assert!(lf.process_binary(&buf, Path::new("<bin>"), 0).is_err());
+    }
+
+    #[test]
+    fn lookup_inputno_priority_local_over_base() {
+        // Two specs with the same regex but different inputno values.
+        // Higher inputno (e.g. local file) must win over base.
+        let mut lf = label_from_text("/foo\tsystem_u:object_r:base_t:s0\n");
+        // Manually append a second spec at inputno=2 (file_contexts.local)
+        // simulating what process_file would do.
+        lf.process_text(
+            b"/foo\tsystem_u:object_r:local_t:s0\n",
+            None,
+            Path::new("<memory.local>"),
+            2,
+        )
+        .unwrap();
+        let rec = lf.lookup("/foo", 0).unwrap();
+        assert_eq!(rec.raw(), "system_u:object_r:local_t:s0");
+    }
+
+    #[test]
+    fn subs_alias_rewrites_path() {
+        let mut lf = label_from_text("/var/log/.*\tsystem_u:object_r:log_t:s0\n");
+        lf.subs
+            .push((PathBuf::from("/logs"), PathBuf::from("/var/log")));
+        let rec = lf.lookup("/logs/messages", 0).unwrap();
+        assert_eq!(rec.raw(), "system_u:object_r:log_t:s0");
+    }
+
+    /// `.subs` lines read as libselinux 3.11 reads them.
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn subs_lines_parse_like_libselinux() {
+        let file = b"/a /b\n\
+            \t /c\x0b/d trailing # words\n\
+            # /commented /out\n\
+            /lonely\n\
+            /lonely-no-newline-before-nul\0 /x\n\
+            \n\
+            /l\xffgs /var/log\n\
+            /last /e";
+        let mut subs = Vec::new();
+        parse_subs(file, &mut subs);
+        let got: Vec<(&[u8], &[u8])> = subs
+            .iter()
+            .map(|(s, d)| (s.as_os_str().as_bytes(), d.as_os_str().as_bytes()))
+            .collect();
+        // Last line first, as libselinux stores them.
+        let want: [(&[u8], &[u8]); 4] = [
+            (b"/last", b"/e"),
+            (b"/l\xffgs", b"/var/log"),
+            (b"/c", b"/d"),
+            (b"/a", b"/b"),
+        ];
+        assert_eq!(got, want);
+    }
+
+    /// A regex matches the whole key, as `^(?:re)$` (libselinux 3.12):
+    /// a top-level `|` does not leave a branch unanchored, an escaped
+    /// `\$` still gets the end anchor, and a pattern that only parses
+    /// once wrapped is rejected.
+    #[test]
+    fn regex_matches_the_whole_key() {
+        let lf = label_from_text(
+            "/.*\tsystem_u:object_r:default_t:s0\n\
+             /a|/b\tsystem_u:object_r:alt_t:s0\n\
+             /foo.*\\$\tsystem_u:object_r:dollar_t:s0\n\
+             /p)|(/q\tsystem_u:object_r:bad_t:s0\n",
+        );
+        let raw = |key: &str| lf.lookup(key, 0).unwrap().raw().to_owned();
+        assert_eq!(raw("/a"), "system_u:object_r:alt_t:s0");
+        assert_eq!(raw("/b"), "system_u:object_r:alt_t:s0");
+        assert_eq!(raw("/abc"), "system_u:object_r:default_t:s0");
+        assert_eq!(raw("/x/b"), "system_u:object_r:default_t:s0");
+        assert_eq!(raw("/fooX$"), "system_u:object_r:dollar_t:s0");
+        assert_eq!(raw("/fooX$Y"), "system_u:object_r:default_t:s0");
+        assert_eq!(raw("/p"), "system_u:object_r:default_t:s0");
+        assert_eq!(raw("/q"), "system_u:object_r:default_t:s0");
+    }
+
+    /// `subs` then `subs_dist` on its result, and a `/` destination that
+    /// does not double the slash, as libselinux's `selabel_sub_key`.
+    #[test]
+    fn subs_chain_and_root_destination() {
+        let mut lf = label_from_text(
+            "/.*\tsystem_u:object_r:default_t:s0\n\
+             /etc/passwd\tsystem_u:object_r:passwd_t:s0\n\
+             /var/log(/.*)?\tsystem_u:object_r:log_t:s0\n",
+        );
+        lf.subs.push((PathBuf::from("/root"), PathBuf::from("/")));
+        lf.subs.push((PathBuf::from("/a"), PathBuf::from("/b")));
+        lf.dist_subs
+            .push((PathBuf::from("/b"), PathBuf::from("/var/log")));
+        let raw = |key: &str| lf.lookup(key, 0).unwrap().raw().to_owned();
+        assert_eq!(raw("/root/etc/passwd"), "system_u:object_r:passwd_t:s0");
+        assert_eq!(raw("/a/x"), "system_u:object_r:log_t:s0");
+        assert_eq!(raw("/b/x"), "system_u:object_r:log_t:s0");
+    }
+
+    /// Keys are matched as bytes: a path that is not valid UTF-8 goes
+    /// through tree descent, regex matching and partial matching like
+    /// any other path, as it does in libselinux.
+    #[test]
+    fn non_utf8_key_is_matched_as_bytes() {
+        use std::os::unix::ffi::OsStrExt;
+        let lf = label_from_text(
+            "/data(/.*)?\tsystem_u:object_r:data_t:s0\n\
+             /data/[^/]+/sub\tsystem_u:object_r:sub_t:s0\n",
+        );
+        let raw = |key: &[u8]| {
+            let rec = lf.lookup(OsStr::from_bytes(key), 0).unwrap();
+            rec.raw().to_owned()
+        };
+        assert_eq!(raw(b"/data/\xff\xfe"), "system_u:object_r:data_t:s0");
+        assert_eq!(raw(b"/data/\xff/sub"), "system_u:object_r:sub_t:s0");
+        assert!(lf.partial_match(OsStr::from_bytes(b"/data/\xff")).unwrap());
+        assert!(!lf.partial_match(OsStr::from_bytes(b"/\xff")).unwrap());
+        let (digest, _) = lf
+            .get_digests_all_partial_matches(OsStr::from_bytes(b"/data/\xff"))
+            .unwrap();
+        assert_eq!(digest.len(), 20);
+    }
+
+    #[test]
+    fn non_utf8_subs_entry_is_applied() {
+        use std::os::unix::ffi::OsStrExt;
+        let mut lf = label_from_text("/var/log/.*\tsystem_u:object_r:log_t:s0\n");
+        lf.subs.push((
+            PathBuf::from(OsStr::from_bytes(b"/l\xffgs")),
+            PathBuf::from("/var/log"),
+        ));
+        let rec = lf.lookup(OsStr::from_bytes(b"/l\xffgs/x"), 0).unwrap();
+        assert_eq!(rec.raw(), "system_u:object_r:log_t:s0");
+    }
+
+    #[test]
+    fn normalize_key_works_on_bytes() {
+        assert_eq!(
+            LabelFile::normalize_key(b"/etc//pa\xffss/").as_ref(),
+            b"/etc/pa\xffss"
+        );
+        assert!(matches!(
+            LabelFile::normalize_key(b"/etc/passwd"),
+            Cow::Borrowed(_)
+        ));
+        assert_eq!(LabelFile::normalize_key(b"/").as_ref(), b"/");
+    }
+
+    #[test]
+    fn lookup_accepts_paths() {
+        let lf = label_from_text("/etc/passwd\tsystem_u:object_r:passwd_t:s0\n");
+        let p = Path::new("/etc/passwd");
+        let want = "system_u:object_r:passwd_t:s0";
+        assert_eq!(lf.lookup(p, 0).unwrap().raw(), want);
+        let rec = lf.lookup_best_match(p, &[Path::new("/never")], 0).unwrap();
+        assert_eq!(rec.raw(), want);
+    }
+
+    #[test]
+    fn digest_for_known_input_matches_sha1() {
+        let body = "/bin/.*\tsystem_u:object_r:bin_t:s0\n";
+        let lf = label_from_text(body);
+        let (digest, specfiles) = lf
+            .get_digests_all_partial_matches("/bin/")
+            .expect("digest for matchable prefix");
+        assert_eq!(digest.len(), 20);
+        assert_eq!(
+            digest,
+            lf.partial_match_digest("/bin/", SehashFormat::default())
+                .unwrap()
+        );
+        // The per-path digest hashes, for every partially-matching spec,
+        // `regex_str + NUL`, the `file_kind` byte, then `ctx_raw + NUL`
+        // (libselinux's `hash_all_partial_matches`) — NOT the whole file.
+        let expected = sha1_of_specs(&[(
+            "/bin/.*",
+            Kind::Byte(FileKind::All),
+            "system_u:object_r:bin_t:s0",
+        )]);
+        assert_eq!(digest_of(&lf, "/bin/", SehashInput::V3_11), expected);
+        // An in-memory load names no spec file.
+        assert!(specfiles.is_empty());
+    }
+
+    // ---- sehash inputs of libselinux releases ----------------------------
+    //
+    // `diff_libselinux::partial_match_digests_match_libselinux` checks
+    // the same inputs against libselinux 3.7, 3.8, 3.10 and 3.11; these
+    // spell out the bytes each one hashes.
+
+    /// How a release encodes a spec's file kind in the digest.
+    enum Kind {
+        Byte(FileKind),
+        Mode(FileKind),
+        Mode16(FileKind),
+    }
+
+    fn sha1_of_specs(specs: &[(&str, Kind, &str)]) -> Vec<u8> {
+        use sha1::{Digest as _, Sha1};
+        let mut h = Sha1::new();
+        for (regex, kind, ctx) in specs {
+            h.update(regex.as_bytes());
+            h.update([0u8]);
+            match kind {
+                Kind::Byte(k) => h.update([u8::from(*k)]),
+                Kind::Mode(k) => h.update(file_kind_mode(*k).to_ne_bytes()),
+                Kind::Mode16(k) => h.update((file_kind_mode(*k) as u16).to_ne_bytes()),
+            }
+            h.update(ctx.as_bytes());
+            h.update([0u8]);
+        }
+        h.finalize().to_vec()
+    }
+
+    fn digest_of(lf: &LabelFile, key: &str, input: SehashInput) -> Vec<u8> {
+        lf.partial_match_digest(key, SehashFormat::new(input, SehashAlgorithm::Sha1))
+            .unwrap()
+    }
+
+    /// 3.0 to 3.7 hash a `mode_t`, of 32 bits or (32-bit Android) 16.
+    #[test]
+    fn flat_input_hashes_a_mode_t() {
+        let lf = label_from_text("/bin/.*\t--\tsystem_u:object_r:bin_t:s0\n");
+        let spec = |kind| [("/bin/.*", kind, "system_u:object_r:bin_t:s0")];
+        assert_eq!(
+            digest_of(&lf, "/bin", SehashInput::V3_0),
+            sha1_of_specs(&spec(Kind::Mode(FileKind::Regular)))
+        );
+        assert_eq!(
+            digest_of(&lf, "/bin", SehashInput::V3_0Mode16),
+            sha1_of_specs(&spec(Kind::Mode16(FileKind::Regular)))
+        );
+        assert_eq!(file_kind_mode(FileKind::Regular), 0o100000);
+        assert_eq!(file_kind_mode(FileKind::Fifo), 0o010000);
+        assert_eq!(file_kind_mode(FileKind::All), 0);
+    }
+
+    /// 3.7's array puts the specs with a metacharacter first and the
+    /// others after, each in load order, and is scanned from the end; the
+    /// scan stops at the first `<<none>>` spec.
+    #[test]
+    fn flat_input_scans_exact_specs_then_regexes_from_the_end() {
+        let lf = label_from_text(
+            "/d/.*\\.a\tsystem_u:object_r:a_t:s0\n\
+             /d/e\tsystem_u:object_r:e_t:s0\n\
+             /d/.*\\.b\tsystem_u:object_r:b_t:s0\n\
+             /d/f}g\tsystem_u:object_r:g_t:s0\n",
+        );
+        let want = sha1_of_specs(&[
+            (
+                "/d/f}g",
+                Kind::Mode(FileKind::All),
+                "system_u:object_r:g_t:s0",
+            ),
+            (
+                "/d/e",
+                Kind::Mode(FileKind::All),
+                "system_u:object_r:e_t:s0",
+            ),
+            (
+                "/d/.*\\.b",
+                Kind::Mode(FileKind::All),
+                "system_u:object_r:b_t:s0",
+            ),
+            (
+                "/d/.*\\.a",
+                Kind::Mode(FileKind::All),
+                "system_u:object_r:a_t:s0",
+            ),
+        ]);
+        assert_eq!(digest_of(&lf, "/d", SehashInput::V3_0), want);
+
+        let lf = label_from_text(
+            "/d/.*\\.a\tsystem_u:object_r:a_t:s0\n\
+             /d/n/.*\t<<none>>\n\
+             /d/.*\\.b\tsystem_u:object_r:b_t:s0\n",
+        );
+        let want = sha1_of_specs(&[(
+            "/d/.*\\.b",
+            Kind::Mode(FileKind::All),
+            "system_u:object_r:b_t:s0",
+        )]);
+        assert_eq!(digest_of(&lf, "/d", SehashInput::V3_0), want);
+        // The `<<none>>` spec comes first from the end: no digest, though
+        // the other spec matches too.
+        let lf = label_from_text(
+            "/d/.*\\.a\tsystem_u:object_r:a_t:s0\n\
+             /d/n/.*\t<<none>>\n",
+        );
+        assert!(digest_of(&lf, "/d/n", SehashInput::V3_0).is_empty());
+    }
+
+    /// 3.8 to 3.10 give no digest when a `<<none>>` spec could match;
+    /// 3.11 leaves it out.
+    #[test]
+    fn tree_inputs_differ_on_none_specs() {
+        let lf = label_from_text(
+            "/d/.*\\.a\tsystem_u:object_r:a_t:s0\n\
+             /d/.*\t<<none>>\n",
+        );
+        assert!(digest_of(&lf, "/d", SehashInput::V3_8).is_empty());
+        assert!(digest_of(&lf, "/d", SehashInput::V3_9).is_empty());
+        let want = sha1_of_specs(&[(
+            "/d/.*\\.a",
+            Kind::Byte(FileKind::All),
+            "system_u:object_r:a_t:s0",
+        )]);
+        assert_eq!(digest_of(&lf, "/d", SehashInput::V3_11), want);
+    }
+
+    /// 3.11 adds the subtrees of the child nodes that start with the
+    /// key's last component; 3.8 to 3.10 leave them out.
+    #[test]
+    fn only_3_11_takes_child_nodes() {
+        let lf = label_from_text("/a/b/c\tsystem_u:object_r:c_t:s0\n");
+        let want = sha1_of_specs(&[(
+            "/a/b/c",
+            Kind::Byte(FileKind::All),
+            "system_u:object_r:c_t:s0",
+        )]);
+        assert_eq!(digest_of(&lf, "/a", SehashInput::V3_11), want);
+        assert!(digest_of(&lf, "/a", SehashInput::V3_8).is_empty());
+        assert!(digest_of(&lf, "/a", SehashInput::V3_9).is_empty());
+        let flat = sha1_of_specs(&[(
+            "/a/b/c",
+            Kind::Mode(FileKind::All),
+            "system_u:object_r:c_t:s0",
+        )]);
+        assert_eq!(digest_of(&lf, "/a", SehashInput::V3_0), flat);
+    }
+
+    /// 3.8 orders equal literals by file kind, higher first; 3.9 by
+    /// input, later first, keeping the load order within one input.
+    #[test]
+    fn equal_literals_are_ordered_by_release() {
+        let lf = label_from_text(
+            "/d/e\t-d\tsystem_u:object_r:dir_t:s0\n\
+             /d/e\t--\tsystem_u:object_r:reg_t:s0\n",
+        );
+        let dir = ("/d/e", FileKind::Directory, "system_u:object_r:dir_t:s0");
+        let reg = ("/d/e", FileKind::Regular, "system_u:object_r:reg_t:s0");
+        let bytes = |specs: [(&'static str, FileKind, &'static str); 2]| {
+            sha1_of_specs(&specs.map(|(r, k, c)| (r, Kind::Byte(k), c)))
+        };
+        assert_eq!(digest_of(&lf, "/d/e", SehashInput::V3_8), bytes([reg, dir]));
+        assert_eq!(digest_of(&lf, "/d/e", SehashInput::V3_9), bytes([dir, reg]));
+        assert_eq!(
+            digest_of(&lf, "/d/e", SehashInput::V3_11),
+            bytes([dir, reg])
+        );
+    }
+
+    #[test]
+    fn flat_meta_chars_follow_libselinux_3_7() {
+        assert!(flat_has_meta_chars("/a/.*"));
+        assert!(flat_has_meta_chars("/a(/b)?"));
+        assert!(!flat_has_meta_chars("/a/b"));
+        assert!(!flat_has_meta_chars("/a/b\\.c"));
+        assert!(!flat_has_meta_chars("/a]b)c}"));
+        assert!(!flat_has_meta_chars("/a\\"));
+    }
+
+    #[test]
+    fn releases_map_to_inputs() {
+        use SehashInput::*;
+        let of = SehashInput::for_release_str;
+        assert_eq!(of("2.9"), None);
+        assert_eq!(of("3.0"), Some(V3_0));
+        assert_eq!(of("3.1"), Some(V3_0));
+        assert_eq!(of("3.7"), Some(V3_0));
+        assert_eq!(of("3.8.1"), Some(V3_8));
+        assert_eq!(of("3.9"), Some(V3_9));
+        assert_eq!(of("3.10"), Some(V3_9));
+        assert_eq!(of("3.11\n"), Some(V3_11));
+        assert_eq!(of("3.12"), None);
+        assert_eq!(of("x"), None);
+        if cfg!(target_os = "android") {
+            assert!(matches!(SehashInput::default(), V3_0 | V3_0Mode16));
+        } else {
+            assert_eq!(SehashInput::default(), V3_11);
+        }
+    }
+
+    #[test]
+    fn digest_for_nonmatch_is_empty() {
+        let lf = label_from_text("/bin/.*\tsystem_u:object_r:bin_t:s0\n");
+        let (digest, specfiles) = lf
+            .get_digests_all_partial_matches("/never/matches")
+            .unwrap();
+        assert!(digest.is_empty());
+        assert!(specfiles.is_empty());
+    }
+
+    // ---- winner order ----------------------------------------------------
+
+    /// The last matching regex wins even when an earlier one has a longer
+    /// fixed prefix; libselinux keeps scanning parent-node regexes after
+    /// a child-node match. `diff_libselinux::winner_order_matches_libselinux`
+    /// checks the same against libselinux itself.
+    #[test]
+    fn last_matching_regex_wins_over_a_longer_prefix() {
+        let raw = |fc: &str, key: &str| {
+            let lf = label_from_text(fc);
+            lf.lookup(key, 0).unwrap().raw().to_owned()
+        };
+        let (bin, usr) = ("system_u:object_r:bin_t:s0", "system_u:object_r:usr_t:s0");
+        let narrow_first = format!("/usr/bin(/.*)?\t{bin}\n/usr/.*\t{usr}\n");
+        assert_eq!(raw(&narrow_first, "/usr/bin/ls"), usr);
+        let narrow_last = format!("/usr/.*\t{usr}\n/usr/bin(/.*)?\t{bin}\n");
+        assert_eq!(raw(&narrow_last, "/usr/bin/ls"), bin);
+    }
+
+    #[test]
+    fn a_literal_beats_a_later_regex() {
+        let (lit, re) = ("system_u:object_r:lit_t:s0", "system_u:object_r:regex_t:s0");
+        let lf = label_from_text(&format!("/opt/x\t{lit}\n/opt/x(/.*)?\t{re}\n"));
+        assert_eq!(lf.lookup("/opt/x", 0).unwrap().raw(), lit);
+        assert_eq!(lf.lookup("/opt/x/y", 0).unwrap().raw(), re);
+    }
+
+    // ---- from_bytes ------------------------------------------------------
+
+    #[test]
+    fn from_bytes_empty_input_loads_no_specs() {
+        let lf = LabelFile::from_bytes(b"").unwrap();
+        assert_eq!(lf.num_specs(), 0);
+        assert!(lf.paths().is_empty());
+        assert!(lf.lookup("/etc/passwd", 0).is_err());
+        assert!(lf.stats().to_string().contains("path=<memory>"));
+    }
+
+    #[test]
+    fn from_bytes_digest_is_sha1_of_input() {
+        use sha1::{Digest as _, Sha1};
+        let body = b"/bin/.*\tsystem_u:object_r:bin_t:s0\n";
+        let lf = LabelFile::from_bytes(body).unwrap();
+        assert_eq!(lf.digest_bytes(), Sha1::digest(body).as_slice());
+        assert!(lf.digest_specfile_list().is_empty());
+    }
+
+    #[test]
+    fn from_bytes_applies_subset() {
+        let body = b"/etc/passwd\tsystem_u:object_r:passwd_t:s0\n\
+                     /bin/.*\tsystem_u:object_r:bin_t:s0\n";
+        let lf = LabelFile::builder()
+            .subset("/etc")
+            .build_from_bytes(body)
+            .unwrap();
+        assert_eq!(lf.num_specs(), 1);
+        assert!(lf.lookup("/etc/passwd", 0).is_ok());
+        assert!(lf.lookup("/bin/sh", 0).is_err());
+    }
+
+    /// libselinux's `read_spec_entry` rejects a field of `UINT16_MAX`
+    /// bytes or more; `insert_spec` relies on that to keep `prefix_len`
+    /// and stem lengths in `u16`.
+    #[test]
+    fn overlong_spec_entry_is_rejected_not_panicking() {
+        let long = "a".repeat(u16::MAX as usize);
+        for body in [
+            format!("/{long}\tsystem_u:object_r:etc_t:s0\n"),
+            format!("/x/{long}/.*\tsystem_u:object_r:etc_t:s0\n"),
+            format!("/x\tsystem_u:object_r:{long}:s0\n"),
+        ] {
+            let Err(err) = LabelFile::from_bytes(body.as_bytes()) else {
+                panic!("an entry of {} bytes must be rejected", u16::MAX);
+            };
+            assert!(err.to_string().contains("too long"), "got {err}");
+        }
+        // One byte under the limit still loads.
+        let ok = format!("/{}\tsystem_u:object_r:etc_t:s0\n", &long[2..]);
+        assert_eq!(LabelFile::from_bytes(ok.as_bytes()).unwrap().num_specs(), 1);
+    }
+
+    #[test]
+    fn from_bytes_dispatches_on_magic() {
+        // A v6 magic with a bad version reaches the v6 reader, and a v5
+        // magic reaches the v5 reader; neither falls back to text.
+        let magic = SELINUX_MAGIC_COMPILED_FCONTEXT;
+        let mut v6 = magic.to_be_bytes().to_vec();
+        v6.extend_from_slice(&99u32.to_be_bytes());
+        let mut v5 = magic.to_le_bytes().to_vec();
+        v5.extend_from_slice(&99u32.to_le_bytes());
+        for (buf, reader) in [(v6, "fcontext_bin: "), (v5, "fcontext_bin_v5: ")] {
+            let Err(err) = LabelFile::from_bytes(&buf) else {
+                panic!("{reader}bad version must be rejected");
+            };
+            assert!(
+                err.to_string().contains(reader),
+                "expected an error from {reader}got {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn non_ascii_literal_path_does_not_panic() {
+        // A literal (no-meta) path containing a multi-byte UTF-8 char
+        // used to panic in release builds: `regex_has_meta_chars` counted
+        // `char`s while the `assert!` compared against the *byte* length
+        // of the de-escaped literal. Now both are byte counts.
+        let lf = label_from_text("/caf\u{e9}/bin\tsystem_u:object_r:bin_t:s0\n");
+        assert!(lf.lookup("/caf\u{e9}/bin", 0).is_ok());
+    }
+
+    #[test]
+    fn non_ascii_meta_pattern_does_not_panic() {
+        // A meta pattern whose stem walk would slice `regex_str[1..]` on a
+        // non-char-boundary used to panic. The leading-'/' guard plus
+        // byte-safe walk must load (or cleanly drop) it without crashing.
+        let _ = label_from_text("/caf\u{e9}/.*\tsystem_u:object_r:bin_t:s0\n");
+        // A pattern that does not start with '/' must hit the guard and
+        // not slice into a multi-byte char either.
+        let _ = label_from_text("caf\u{e9}.*\tsystem_u:object_r:bin_t:s0\n");
+    }
+
+    #[test]
+    fn regex_has_meta_chars_counts_bytes() {
+        let p = Path::new("<test>");
+        // De-escaped literal "/café" is 6 bytes (é = 2), not 5 chars.
+        assert_eq!(regex_has_meta_chars("/caf\u{e9}", p, 0), (6, false));
+        // Escapes count the de-escaped char's byte length: "\." -> "." = 1.
+        assert_eq!(regex_has_meta_chars(r"/a\.", p, 0), (3, false));
+        // A meta char stops the scan and reports has_meta = true.
+        assert!(regex_has_meta_chars("/a.*", p, 0).1);
+    }
+
+    #[test]
+    fn file_kind_byte_matches_libselinux_and_roundtrips() {
+        // libselinux `LABEL_FILE_KIND_*` numbering (label_file.h), stored
+        // verbatim in the v6 file_contexts.bin format. One pair of impls
+        // serves both directions and both binary formats, so to/from
+        // can no longer drift apart.
+        let cases = [
+            (FileKind::All, 0u8),
+            (FileKind::Directory, 1),
+            (FileKind::CharDevice, 2),
+            (FileKind::BlockDevice, 3),
+            (FileKind::Socket, 4),
+            (FileKind::Fifo, 5),
+            (FileKind::Symlink, 6),
+            (FileKind::Regular, 7),
+        ];
+        for (kind, byte) in cases {
+            assert_eq!(u8::from(kind), byte, "{kind:?} -> byte");
+            assert_eq!(
+                FileKind::try_from(byte).unwrap(),
+                kind,
+                "byte {byte} -> kind"
+            );
+        }
+        // libselinux 3.11 rejects any other byte.
+        assert!(FileKind::try_from(8u8).is_err());
+        assert!(FileKind::try_from(255u8).is_err());
+    }
+
+    #[test]
+    fn compare_self_is_equal() {
+        let lf = label_from_text("/bin/.*\tsystem_u:object_r:bin_t:s0\n");
+        let other = label_from_text("/bin/.*\tsystem_u:object_r:bin_t:s0\n");
+        assert_eq!(lf.partial_cmp(&other), Some(std::cmp::Ordering::Equal));
+        assert!(lf == other);
+    }
+
+    #[test]
+    fn compare_disjoint_is_incomparable() {
+        let lf = label_from_text("/bin/.*\tsystem_u:object_r:bin_t:s0\n");
+        let other = label_from_text("/etc/passwd\tsystem_u:object_r:etc_t:s0\n");
+        assert_eq!(lf.partial_cmp(&other), None);
+        assert!(lf != other);
+    }
+
+    #[test]
+    fn compare_subset_superset() {
+        // `sub` holds one spec; `sup` holds that spec plus another, so
+        // sub ⊂ sup ⇒ Less, and the reverse ⇒ Greater.
+        let sub = label_from_text("/bin/.*\tsystem_u:object_r:bin_t:s0\n");
+        let sup = label_from_text(
+            "/bin/.*\tsystem_u:object_r:bin_t:s0\n\
+             /etc/passwd\tsystem_u:object_r:etc_t:s0\n",
+        );
+        assert_eq!(sub.partial_cmp(&sup), Some(std::cmp::Ordering::Less));
+        assert_eq!(sup.partial_cmp(&sub), Some(std::cmp::Ordering::Greater));
+        assert!(sub != sup);
+    }
+
+    #[test]
+    fn test_regex_simplify() {
+        let test_cases = vec![
+            ("/bin/bash", Some("/bin/bash".to_string())),
+            (r"/bin/\+plus", Some("/bin/+plus".to_string())),
+            (r"/etc/\-dash", Some("/etc/-dash".to_string())),
+            (r"/bin/.*", None),     // Contains meta chars
+            (r"/tmp/[a-z]+", None), // Contains meta chars
+        ];
+
+        for (regex, expected) in test_cases {
+            let result = regex_simplify(regex, Path::new("test"), 1);
+            assert_eq!(result, expected, "Failed for regex: {}", regex);
+        }
+    }
+}

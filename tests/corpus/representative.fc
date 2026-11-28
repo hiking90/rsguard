@@ -1,0 +1,55 @@
+# Representative file_contexts corpus for rsguard differential testing.
+#
+# Hand-distilled from Fedora targeted policy + Android sepolicy +
+# refpolicy. Covers the common pattern shapes:
+#   - exact literal paths
+#   - longest-prefix wins
+#   - file_kind discriminators (-d, --, etc.)
+#   - regex with character classes, alternation, anchored prefixes
+#   - <<none>> negative matches
+#   - .* tails vs (/.*)? for "this subtree" semantics
+#
+# The corresponding expected lookup results live alongside in
+# representative.expected (one per non-blank input path).
+
+# --- literals ---
+/etc/passwd		--	system_u:object_r:passwd_file_t:s0
+/etc/shadow		--	system_u:object_r:shadow_t:s0
+/etc/group		--	system_u:object_r:passwd_file_t:s0
+
+# --- standard system trees ---
+/bin(/.*)?			system_u:object_r:bin_t:s0
+/usr/bin(/.*)?			system_u:object_r:bin_t:s0
+/sbin(/.*)?			system_u:object_r:bin_t:s0
+/usr/sbin(/.*)?			system_u:object_r:bin_t:s0
+/lib(/.*)?			system_u:object_r:lib_t:s0
+/usr/lib(/.*)?			system_u:object_r:lib_t:s0
+
+# --- longest-prefix wins ---
+/usr(/.*)?			system_u:object_r:usr_t:s0
+/usr/local(/.*)?		system_u:object_r:usrlocal_t:s0
+/usr/local/bin(/.*)?		system_u:object_r:bin_t:s0
+
+# --- file_kind discriminator: directory vs regular ---
+/var/log		-d	system_u:object_r:var_log_t:s0
+/var/log/.*		-l	system_u:object_r:var_log_t:s0
+/var/log/.*			system_u:object_r:var_log_t:s0
+/var/log/messages		system_u:object_r:syslogd_var_run_t:s0
+
+# --- regex with alternation ---
+/dev/(null|zero|random|urandom)		system_u:object_r:null_device_t:s0
+
+# --- regex with character class ---
+/home/[^/]+/\.bashrc		system_u:object_r:bash_history_t:s0
+
+# --- negative match (<<none>> = leave kernel default) ---
+/proc/.*			<<none>>
+/sys/.*				<<none>>
+
+# --- subtree wildcards ---
+/tmp(/.*)?			system_u:object_r:tmp_t:s0
+/var/tmp(/.*)?			system_u:object_r:tmp_t:s0
+/var/spool/mail(/.*)?		system_u:object_r:mail_spool_t:s0
+
+# --- escaped meta characters ---
+/etc/cron\.daily(/.*)?		system_u:object_r:cron_t:s0

@@ -1,0 +1,228 @@
+# rsguard
+
+A pure-Rust reimplementation of the parts of libselinux that applications
+use to *read* SELinux state and to label files: context lookup, permission
+checks, the access vector cache, `file_contexts` labeling and restorecon.
+There is no C dependency: regexes go through `regex-automata` instead of
+PCRE2, syscalls through `rustix`.
+
+- Platforms: Linux and Android only (any other target is a compile error).
+- MSRV: Rust 1.85.
+- No Cargo features; everything is built in.
+
+For the full libselinux API, including policy management, use the
+[`selinux`](https://crates.io/crates/selinux) crate, which binds the C
+library.
+
+## Coverage
+
+| rsguard | libselinux counterpart |
+|---|---|
+| `Selinux` (`init`) | `is_selinux_enabled`, selinuxfs discovery, `security_compute_av_flags`, `security_compute_create`, `security_compute_create_name`, `security_getenforce`, `security_setenforce`, `security_load_policy` |
+| `SecurityContext` | `getcon`, `selinux_check_access`, `get_ordered_context_list` / `get_default_context` (with the `failsafe_context` fallback), `security_compute_create_name` |
+| `Avc` | `avc.c` (cache, audit decisions, callbacks); `NetlinkListener` for `SETENFORCE` / `POLICYLOAD` |
+| `Status` | `selinux_status_*` (kernel status page) |
+| `LabelFile` | `selabel_open(SELABEL_CTX_FILE)`, `selabel_lookup`, `selabel_lookup_best_match`, `selabel_partial_match`, digests |
+| `restorecon` | `selinux_restorecon`, `selinux_restorecon_parallel` (with hard-link tracking, progress, and skipping filesystems without `seclabel`), `selinux_restorecon_xattr` |
+| `android_contexts` | AOSP's per-partition context handles: service, hwservice, vndservice, tee_service and keystore2_key contexts; `property_contexts` as `init` resolves it |
+| `object_contexts` | `selabel_open(SELABEL_CTX_X)` (`x_contexts`) and `selabel_open(SELABEL_CTX_DB)` (`sepgsql_contexts`) with `selabel_lookup_raw` |
+| `xattr` | `getfilecon` / `lgetfilecon` / `fgetfilecon` and the `set*` variants |
+| `procattr` | `ProcAttr::get`/`set` for the `get*con`/`set*con` family (exec, fscreate, keycreate, sockcreate, …), `getpidcon`, `getprevcon`, `getpidprevcon`, `setexecfilecon` |
+| `getpeercon` | `getpeercon` |
+| `check` | `security_check_context`, `security_canonicalize_context` |
+| `booleans` | `security_get_boolean_*`, `security_set_boolean*`, `security_commit_booleans` |
+| `stringrep` | `string_to_security_class`, `security_av_string` and friends |
+| `trans` | `setrans_client.c` (`mcstransd` translation and colors) |
+| `seusers` | `getseuserbyname` (with `%group` lines and `REQUIRESEUSERS`), `getseuser` |
+| `policy_files` | `is_context_customizable`, `selinux_check_securetty_context`, `get_default_type`, `matchmediacon` |
+
+`LabelFile` reads text `file_contexts` with its `.local` / `.homedirs`
+overlays and `.subs` tables, compiled `file_contexts.bin` (v5 and v6;
+the embedded PCRE2 blobs are skipped and the regexes recompiled), and
+rsguard's own `.bin.ra` archive. Several files can be loaded in order,
+as Android does with one file per partition.
+
+## Examples
+
+Look up the label the policy prescribes for a path:
+
+```rust,no_run
+use rsguard::LabelFile;
+
+let label = LabelFile::open_default()?;
+let rec = label.lookup("/etc/passwd", 0)?;
+println!("policy says /etc/passwd should be {}", rec.raw());
+# Ok::<(), rsguard::Error>(())
+```
+
+Check a permission:
+
+```rust,no_run
+use rsguard::SecurityContext;
+
+let me = SecurityContext::current()?;
+let allowed = me.check_access(&me, "process", "ptrace")?;
+# Ok::<(), rsguard::Error>(())
+```
+
+Relabel a tree, dry run, with one worker per CPU:
+
+```rust,no_run
+use rsguard::LabelFile;
+
+let label = LabelFile::open_default()?;
+let stats = label.restorecon(["/etc"]).dry_run(true).threads(0).run()?;
+println!("{stats:?}");
+# Ok::<(), rsguard::Error>(())
+```
+
+On Android, look up a binder service and a property:
+
+```rust,no_run
+use rsguard::android_contexts::{ContextKind, PropertyContexts, ServiceContexts};
+
+let services = ServiceContexts::open_default(ContextKind::Service)?;
+let props = PropertyContexts::open_default()?;
+println!("{:?}", services.lookup("activity"));
+println!("{:?}", props.lookup("ro.build.fingerprint"));
+# Ok::<(), rsguard::Error>(())
+```
+
+## Tools
+
+`cargo install rsguard` installs three binaries:
+
+- `rsrestorecon`, a `restorecon(8)`-like front end (`-R`, `-n`, `-v`,
+  `-F`, `-e`, `-T <threads>`, `-p`, `-m`, …; `--hardlinks` and `-E`
+  as in setfiles; `-j` to leave files with several hard links alone, as
+  libselinux 3.11's `SKIP_MULTILINK`; `--sehash-libselinux X.Y` and `--sehash-sha256` to
+  share `security.sehash` with the system's libselinux);
+- `rsrestorecon_xattr`, which lists and removes `security.sehash`
+  with the options and output of `restorecon_xattr(8)`;
+- `rsfcontext_compile`, which writes the `.bin.ra` archive that
+  `LabelFile` loads before the text or `.bin` form. Only rsguard reads
+  this format, so image builds that want it run this tool.
+
+They log to stderr through `RUST_LOG` (a level, or `target=level`
+items separated by commas).
+
+## Deliberate differences from libselinux
+
+- restorecon walks by file descriptor (`O_PATH | O_NOFOLLOW` relative to
+  the parent) and never follows symlinks. A starting path is opened one
+  component at a time, so a symlink among its directories fails it, as
+  in libselinux 3.11 (earlier releases let the kernel follow it);
+  `RestoreconRun::realpath`, which `rsrestorecon` turns on as
+  restorecon(8) does, resolves such a path first.
+- A parallel restorecon writes a directory's `security.sehash` only after
+  every entry under it has been relabeled; libselinux writes it when
+  `readdir` ends.
+- restorecon recognises a filesystem without `seclabel` by the
+  `st_dev` of each entry, against `/proc/self/mountinfo` read on every
+  run. libselinux excludes mount point paths read once per process, so
+  it also skips a labeled filesystem mounted below an unlabeled one.
+- Hard-link tracking keys inodes by `(st_dev, st_ino)` over all the
+  paths of one run; libselinux uses `st_ino` per starting path.
+- `security.sehash` is read whether it holds a SHA-1 (upstream
+  libselinux, 20 bytes) or a SHA-256 (Fedora's libselinux, 32 bytes);
+  each libselinux build reads only its own length. The hashed input
+  differs between libselinux releases (3.0 to 3.7, 3.8, 3.9 and 3.10,
+  3.11), so a value matches only the digest of the release that wrote
+  it. restorecon computes and writes the input of one release
+  (`SehashFormat`, `rsrestorecon --sehash-libselinux X.Y`): 3.11 on
+  Linux, and on Android the one the device's init uses (AOSP's 3.7).
+- When the newest of `file_contexts` / `file_contexts.bin` fails to parse
+  and the other one loads, the failed attempt's specs are dropped;
+  libselinux keeps them.
+- Behavior that libselinux 3.11 changed follows 3.11 on every target:
+  `REQUIRESEUSERS=true` turns the setting on and `false` turns it off
+  (3.10 and earlier read the two words the other way round; `0` and
+  `1` read the same everywhere), and a compiled `file_contexts.bin`
+  whose file kind byte is above 7 fails to load.
+- A `.subs` line is read whole; libselinux reads it in 1024-byte
+  pieces, so it splits a longer line into several.
+- Some fixes from libselinux 3.12 are taken ahead of its release:
+  - a `file_contexts` regex matches the whole path as `^(?:re)$`
+    (3.11 and earlier compiled `^re$`, so `/a|/b` also matched `/abc`
+    and `/x/b`);
+  - any number of input files may be loaded (3.11 and earlier failed
+    past eight when a digest was requested; rsguard always keeps one);
+  - `getseuser` skips the `logins/` file for a user name that starts
+    with `.` or contains `/`;
+  - restorecon leaves a directory alone with a warning when it meets it
+    again below itself (a bind mount of an ancestor); 3.11 and earlier
+    stop the whole walk with `ELOOP`;
+  - a starting path with a symlinked directory fails with `ELOOP`
+    rather than 3.11's `ENOTDIR`;
+  - `check_access` fails when selinuxfs is mounted but the AVC cannot
+    be set up, instead of allowing;
+  - with a requested level, `default_for_se_user_with_role_level`
+    applies it to the failsafe context too.
+- `Selinux::is_enabled` means that `Selinux::as_self` succeeds, which
+  also needs the status page; libselinux's `is_selinux_enabled` looks
+  only at the selinuxfs mount and `/etc/selinux/config`.
+- `ordered_contexts_for_se_user` also skips the per-user file for such
+  a name, which libselinux does not.
+- `set_class_mapping` fails for a class with more than 32 permissions;
+  libselinux 3.12 drops the extra ones, and earlier releases write
+  past the end of their table.
+- A thread answers `check_access` cache hits from its own copies of the
+  AVC's decisions and SIDs (up to 512 decisions and 1024 SIDs per
+  thread) and of the class names, reading only a shared generation
+  number, so threads do not wait on each other. libselinux has one
+  shared cache behind the caller's lock. A permissive denial still
+  updates the shared entry, so it is reported once per process.
+- `file_contexts.rctx`, a name earlier rsguard versions read, is a third
+  candidate beside `file_contexts` and `file_contexts.bin`.
+- `PropertyContexts` follows `init`'s property_info rules (`exact` entries
+  match whole names only) rather than libselinux's prefix-only property
+  backend.
+- An `XContexts` or `DbContexts` line whose context is not UTF-8 is
+  skipped; libselinux returns its bytes. Patterns are matched by the C
+  library's `fnmatch`, as libselinux does, so they match as they do for
+  libselinux on the same system.
+- The `android_contexts` and `object_contexts` handles return raw
+  contexts. They neither translate them through mcstrans nor check them
+  against the policy as `selabel_lookup` with `SELABEL_OPT_VALIDATE`
+  does; use `raw_to_trans_context` and `check_context_raw` on the
+  result.
+
+## Not implemented yet
+
+- `selinux_mkload_policy` and `selinux_init_load_policy`, which find
+  the policy file and keep local boolean settings through libsepol.
+  `Selinux::set_enforcing` and `Selinux::load_policy` (an image given
+  as bytes) are provided.
+
+## Testing
+
+- `cargo test` runs everywhere; tests that need SELinux print `SKIP` on
+  a host without it.
+- `scripts/fedora-vm/test.sh` runs the whole suite in a Fedora guest with
+  SELinux enforcing, where the tests that compare against libselinux run,
+  then reruns the `_as_root` tests with sudo.
+- `tests/diff_libselinux.rs` compares `security.sehash` digests with the
+  installed libselinux, or with another release built from source and
+  loaded through `LD_LIBRARY_PATH`, named in
+  `RSGUARD_LIBSELINUX_VERSION`.
+- `scripts/android/test.sh` runs it on an Android emulator or device
+  through a cargo target runner, built for API level 21. There
+  `tests/android_device.rs` checks property contexts against
+  `getprop -Z`, file contexts against the device's `restorecon`, and
+  `security.sehash` values against those init wrote.
+- In CI, `selinux-vm.yml` runs the Fedora script and
+  `android-emulator.yml` runs the Android one on API 34 x86_64 and
+  API 29 x86 emulators, for pull requests that touch the code, nightly
+  and on demand.
+- `fuzz/` holds cargo-fuzz targets for the text, v5, v6 and `.bin.ra`
+  readers; see `fuzz/README.md`.
+
+## License
+
+Apache-2.0. See `LICENSE-APACHE`.
+
+Parts of `src/errors.rs` come from the
+[`selinux`](https://crates.io/crates/selinux) crate (Koutheir Attouchi,
+MIT); the file carries that notice and is `Apache-2.0 AND MIT`. The
+behavior reimplemented here follows libselinux, which is public domain.
+`tests/corpus/README.md` lists where the test fixtures come from.

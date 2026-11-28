@@ -1,0 +1,404 @@
+// Copyright 2022 Jeff Kim <hiking90@gmail.com>
+// SPDX-License-Identifier: Apache-2.0
+
+//! SELinux kernel status page interface.
+//!
+//! This module provides access to the SELinux kernel status page at `/selinux/status`.
+//! It allows monitoring SELinux enforcing mode, policy reload events, and other status
+//! information without making system calls for each query.
+
+use std::fs::File;
+use std::path::Path;
+use std::ptr::NonNull;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::thread;
+
+use crate::errors::*;
+use crate::init::Selinux;
+
+/// Mirror of the SELinux status page in kernel memory, matching the
+/// kernel's C `selinux_status_t`.
+// Fields are read as `AtomicU32` rather than plain `u32`: the kernel
+// mutates this mapping concurrently, and in Rust a plain (non-atomic)
+// load racing with a foreign writer is undefined behavior. `AtomicU32`
+// has the same layout as `u32`, so the kernel's plain stores remain
+// layout-compatible, while `load(Relaxed)` gives us well-defined reads.
+// `repr(C)` (not `packed`): every field is a `u32` already at its
+// natural 4-byte offset, so the layout is identical to the kernel's
+// `selinux_status_t`, and we avoid forming references to packed fields
+// (which `AtomicU32::load` requires).
+#[repr(C)]
+struct SelinuxStatusPage {
+    /// Version number of this structure
+    version: AtomicU32,
+    /// Sequence number for seqlock logic
+    sequence: AtomicU32,
+    /// Current setting of enforcing mode
+    enforcing: AtomicU32,
+    /// Number of times policy was reloaded
+    policyload: AtomicU32,
+    /// Current setting of deny_unknown
+    deny_unknown: AtomicU32,
+}
+
+/// Owning wrapper around the read-only mmap of the kernel status page.
+///
+/// Concentrates every raw-pointer access into a single `read` method so
+/// the rest of the module can stay in safe code.
+struct StatusMap {
+    ptr: NonNull<SelinuxStatusPage>,
+    len: usize,
+}
+
+// The mapping is read-only and the kernel guarantees the pages live for
+// the lifetime of the mapping, so concurrent reads from multiple threads
+// are sound.
+unsafe impl Send for StatusMap {}
+unsafe impl Sync for StatusMap {}
+
+impl StatusMap {
+    fn new(file: &File, len: usize) -> Result<Self> {
+        // SAFETY: rustix::mm::mmap requires a valid fd and length; both
+        // come from the caller after opening /selinux/status.
+        let raw = unsafe {
+            rustix::mm::mmap(
+                std::ptr::null_mut(),
+                len,
+                rustix::mm::ProtFlags::READ,
+                rustix::mm::MapFlags::SHARED,
+                file,
+                0,
+            )
+            .map_err(|e| Error::from_errno("mmap", e))?
+        };
+
+        let ptr = NonNull::new(raw.cast::<SelinuxStatusPage>())
+            .ok_or_else(|| Error::invalid_data("mmap returned null"))?;
+
+        Ok(Self { ptr, len })
+    }
+
+    /// Run `f` against an immutable view of the status page. The mapping
+    /// is read-only and kernel-backed, so concurrent invocations are
+    /// safe — `f` must not retain references past the call.
+    #[inline]
+    fn read<F, T>(&self, f: F) -> T
+    where
+        F: FnOnce(&SelinuxStatusPage) -> T,
+    {
+        // SAFETY: ptr is a valid mapping of a SelinuxStatusPage for the
+        // lifetime of `self`; no aliasing &mut exists.
+        unsafe { f(self.ptr.as_ref()) }
+    }
+}
+
+impl Drop for StatusMap {
+    fn drop(&mut self) {
+        // SAFETY: ptr / len come from a successful mmap call. munmap
+        // can fail (EINVAL on a mangled handle), but that requires
+        // external state corruption; log rather than panic so a drop
+        // failure doesn't abort the process.
+        unsafe {
+            if let Err(e) =
+                rustix::mm::munmap(self.ptr.as_ptr().cast::<std::ffi::c_void>(), self.len)
+            {
+                log::error!("StatusMap::drop: munmap failed: {}", e);
+            }
+        }
+    }
+}
+
+/// SELinux status monitor that provides access to kernel status information.
+///
+/// This struct maps the SELinux kernel status page and provides methods to
+/// read the current enforcing mode, policy load count, and other status
+/// information efficiently.
+pub struct Status {
+    map: StatusMap,
+    /// Last seen sequence number for change detection (odd = uninitialized).
+    last_seqno: AtomicU32,
+    /// Last seen policy load count.
+    last_policyload: AtomicU32,
+}
+
+impl Status {
+    /// Opens and maps the SELinux kernel status page.
+    ///
+    /// This function attempts to open `/selinux/status` and map it into memory.
+    /// The status page provides efficient access to SELinux state without
+    /// requiring system calls for each query.
+    ///
+    /// # Returns
+    ///
+    /// Returns `Ok(Status)` on success, or an error if the status page
+    /// cannot be opened or mapped.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    /// - SELinux is not enabled or mounted
+    /// - The status file cannot be opened
+    /// - Memory mapping fails
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// use rsguard::status::Status;
+    ///
+    /// let status = Status::new()?;
+    /// println!("SELinux enforcing: {}", status.is_enforcing());
+    /// # Ok::<(), rsguard::Error>(())
+    /// ```
+    pub fn new() -> Result<Self> {
+        let selinux = Selinux::as_self().map_err(|_| Error::SelinuxNotEnabled)?;
+        Self::from_mount(selinux.mount_path(), selinux.page_size())
+    }
+
+    /// Construct from an explicit mount path + page size. Used by
+    /// [`Selinux::as_self`]'s init closure to break the recursive
+    /// `as_self → Avc::new → Status::new → as_self` cycle that would
+    /// otherwise deadlock on the shared `OnceLock`. External callers
+    /// should use [`Status::new`].
+    pub(crate) fn from_mount(mount_path: &Path, page_size: usize) -> Result<Self> {
+        let status_path = mount_path.join("status");
+
+        let file = File::open(&status_path)
+            .map_err(|err| Error::from_io_path("open", &status_path, err))?;
+
+        let map = StatusMap::new(&file, page_size)?;
+
+        let status = Self {
+            map,
+            last_seqno: AtomicU32::new(u32::MAX), // odd → "no prior reading"
+            last_policyload: AtomicU32::new(0),
+        };
+
+        // Prime last_policyload with a seqlock-consistent read.
+        let initial = status.read_with_seqlock(|p| p.policyload.load(Ordering::Relaxed));
+        status.last_policyload.store(initial, Ordering::SeqCst);
+
+        Ok(status)
+    }
+
+    /// Read the sequence number, spinning while an update is in flight.
+    ///
+    /// The kernel increments `sequence` to an odd value before updating
+    /// the page and back to even when done; an even reading is therefore
+    /// a stable snapshot point.
+    fn read_sequence(&self) -> u32 {
+        loop {
+            let seqno = self.map.read(|p| p.sequence.load(Ordering::Relaxed));
+            std::sync::atomic::fence(Ordering::SeqCst);
+
+            if seqno & 1 == 0 {
+                return seqno;
+            }
+
+            thread::yield_now();
+        }
+    }
+
+    /// Read a value from the status page with seqlock protection.
+    fn read_with_seqlock<F, T>(&self, reader: F) -> T
+    where
+        F: Fn(&SelinuxStatusPage) -> T,
+    {
+        loop {
+            let seqno1 = self.read_sequence();
+            let value = self.map.read(&reader);
+            // Fence so the data loads above cannot be reordered after the
+            // trailing sequence load — otherwise a torn update could slip
+            // past the `seqno1 == seqno2` check on a weakly-ordered CPU.
+            std::sync::atomic::fence(Ordering::SeqCst);
+            let seqno2 = self.map.read(|p| p.sequence.load(Ordering::Relaxed));
+
+            if seqno1 == seqno2 {
+                return value;
+            }
+        }
+    }
+
+    /// Checks if SELinux status has been updated since the last call.
+    ///
+    /// This function returns `true` if either the enforcing mode has changed
+    /// or a policy reload has occurred since the last call to this function
+    /// or since the Status was created.
+    ///
+    /// # Returns
+    ///
+    /// - `true` if status has been updated
+    /// - `false` if no changes detected
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// use rsguard::status::Status;
+    ///
+    /// let status = Status::new()?;
+    ///
+    /// // First call returns false (no change since creation)
+    /// assert_eq!(status.updated(), false);
+    ///
+    /// // After a policy change, this would return true
+    /// if status.updated() {
+    ///     println!("SELinux status changed!");
+    /// }
+    /// # Ok::<(), rsguard::Error>(())
+    /// ```
+    pub fn updated(&self) -> bool {
+        let mut curr_seqno = self.read_sequence();
+        let last_seqno = self.last_seqno.load(Ordering::SeqCst);
+
+        // First call: last_seqno is the odd sentinel — record the
+        // current reading and report "no change" so we only flag
+        // transitions observed *since* the previous invocation.
+        if last_seqno & 1 == 1 {
+            self.last_seqno.store(curr_seqno, Ordering::SeqCst);
+            return false;
+        }
+
+        if last_seqno == curr_seqno {
+            return false;
+        }
+
+        // Seqlock loop: re-read the snapshot until two consecutive
+        // sequence checks agree.
+        let (enforcing, policyload) = loop {
+            let enforcing = self.map.read(|p| p.enforcing.load(Ordering::Relaxed)) != 0;
+            let policyload = self.map.read(|p| p.policyload.load(Ordering::Relaxed));
+            let tmp_seqno = curr_seqno;
+            // Order the data loads before the trailing sequence read.
+            std::sync::atomic::fence(Ordering::SeqCst);
+            curr_seqno = self.read_sequence();
+
+            if tmp_seqno == curr_seqno {
+                break (enforcing, policyload);
+            }
+        };
+
+        let selinux = match Selinux::as_self() {
+            Ok(s) => s,
+            Err(e) => {
+                log::error!("Failed to get SELinux instance: {}", e);
+                return false;
+            }
+        };
+
+        let avc = selinux.avc();
+        if avc.enforcing() != enforcing {
+            if let Err(e) = avc.process_set_enforcing(enforcing) {
+                log::error!("Failed to set enforcing mode: {}", e);
+            }
+        }
+
+        let last_policyload = self.last_policyload.load(Ordering::SeqCst);
+        if last_policyload != policyload {
+            // Pass the kernel-issued policyload counter, not the
+            // seqlock sequence. `ss_reset` stores this as
+            // `latest_notif` and the AVC compares it against the
+            // seqno returned by `compute_av_flags_raw` (also the
+            // policyload counter). Mixing the two values would
+            // cause `latest_notif` to outrun future `avd.seqno`
+            // and reject every `Avc::insert` as outdated.
+            if let Err(e) = avc.process_policyload(policyload) {
+                log::error!("Failed to process policy load: {}", e);
+            }
+            self.last_policyload.store(policyload, Ordering::SeqCst);
+        }
+
+        self.last_seqno.store(curr_seqno, Ordering::SeqCst);
+
+        true
+    }
+
+    /// Returns the current SELinux enforcing mode.
+    ///
+    /// Infallible: the read is a seqlock loop over the kernel-mapped
+    /// status page, which cannot fail. Only [`Status::new`] (the mmap)
+    /// can return an error.
+    ///
+    /// ```no_run
+    /// use rsguard::status::Status;
+    ///
+    /// let status = Status::new()?;
+    /// if status.is_enforcing() {
+    ///     println!("SELinux is enforcing");
+    /// } else {
+    ///     println!("SELinux is permissive");
+    /// }
+    /// # Ok::<(), rsguard::Error>(())
+    /// ```
+    pub fn is_enforcing(&self) -> bool {
+        self.read_with_seqlock(|p| p.enforcing.load(Ordering::Relaxed)) != 0
+    }
+
+    /// Returns the number of times the SELinux policy has been reloaded.
+    ///
+    /// This value is incremented each time the SELinux policy is reloaded.
+    /// It can be used to detect policy changes by comparing with a previously
+    /// stored value.
+    ///
+    /// ```no_run
+    /// use rsguard::status::Status;
+    ///
+    /// let status = Status::new()?;
+    /// let load_count = status.policy_load_count();
+    /// println!("Policy has been loaded {} times", load_count);
+    /// # Ok::<(), rsguard::Error>(())
+    /// ```
+    pub fn policy_load_count(&self) -> u32 {
+        self.read_with_seqlock(|p| p.policyload.load(Ordering::Relaxed))
+    }
+
+    /// Returns the current deny_unknown setting.
+    ///
+    /// This indicates how SELinux handles undefined object classes or permissions:
+    /// - `true`: queries on undefined items are denied
+    /// - `false`: queries on undefined items are allowed
+    ///
+    /// ```no_run
+    /// use rsguard::status::Status;
+    ///
+    /// let status = Status::new()?;
+    /// if status.deny_unknown() {
+    ///     println!("Undefined classes/permissions are denied");
+    /// } else {
+    ///     println!("Undefined classes/permissions are allowed");
+    /// }
+    /// # Ok::<(), rsguard::Error>(())
+    /// ```
+    pub fn deny_unknown(&self) -> bool {
+        self.read_with_seqlock(|p| p.deny_unknown.load(Ordering::Relaxed)) != 0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_status_open() {
+        // This test will only work on systems with SELinux enabled
+        if let Ok(status) = Status::new() {
+            println!("SELinux status opened successfully");
+            println!("Enforcing: {}", status.is_enforcing());
+            println!("Policy load count: {}", status.policy_load_count());
+            println!("Deny unknown: {}", status.deny_unknown());
+        } else {
+            println!("SELinux not available or status page not accessible");
+        }
+    }
+
+    #[test]
+    fn test_status_updated() {
+        if let Ok(status) = Status::new() {
+            // First call should return false (no change since creation)
+            let updated = status.updated();
+            assert!(!updated);
+
+            // Second call should also return false (no change)
+            let updated = status.updated();
+            assert!(!updated);
+        }
+    }
+}

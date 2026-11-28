@@ -1,0 +1,122 @@
+name: Android emulator
+
+# ci.yml builds and links the Android test binaries but cannot run
+# them. This workflow boots an emulator on a KVM-enabled Ubuntu runner
+# and runs the whole suite there through scripts/android/test.sh, the
+# script used locally: tests/android_device.rs then compares rsguard
+# with the device's getprop -Z, restorecon and init-written
+# security.sehash values.
+#
+# The images are the two the suite is checked on locally: API 34 x86_64
+# and API 29 x86 (the only 32-bit x86 image), both the `default` tag,
+# whose userdebug builds allow `adb root`. ARM targets would need
+# software emulation on these runners; ci.yml keeps linking them.
+#
+# Booting and downloading the system image take minutes, so this runs
+# on pull requests that touch the library, its tests or the Android
+# scripts, nightly, and on demand.
+
+on:
+  pull_request:
+    paths:
+      - "src/**"
+      - "tests/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "build.rs"
+      - "scripts/android/**"
+      - ".github/workflows/android-emulator.yml"
+  workflow_dispatch:
+  schedule:
+    # 04:47 UTC daily, half an hour after the SELinux VM run.
+    - cron: "47 4 * * *"
+
+concurrency:
+  group: android-emulator-${{ github.ref }}
+  cancel-in-progress: true
+
+# Read-only token: no job writes to the repository.
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  emulator:
+    name: emulator (API ${{ matrix.api-level }}, ${{ matrix.target }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - api-level: 34
+            arch: x86_64
+            target: x86_64-linux-android
+          - api-level: 29
+            arch: x86
+            target: i686-linux-android
+    steps:
+      - uses: actions/checkout@v4
+
+      # The emulator needs 1.2 times the AVD's 6 GiB data partition free
+      # (7372.80 MB); after the build and the SDK install the runner had
+      # 4.9 to 6.0 GB left. Drop preinstalled toolchains this job does
+      # not use rather than shrink the partition the suite is checked
+      # with locally.
+      - name: Free disk space
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup \
+            /usr/local/share/boost /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Set up Android NDK
+        id: ndk
+        uses: nttld/setup-ndk@v1
+        with:
+          ndk-version: r27c
+          add-to-path: false
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: android-emulator-${{ matrix.target }}
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-ndk
+
+      # The same cargo command test.sh runs, without running anything,
+      # so the emulator does not sit idle through the build; test.sh
+      # then finds every test binary up to date.
+      - name: Build Android tests
+        env:
+          ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
+        run: >-
+          cargo ndk -t ${{ matrix.target }} --platform 21
+          test --lib --bins --tests --no-run
+
+      # The action boots the emulator, runs the script with the device
+      # attached (so test.sh does not boot one itself) and kills it
+      # afterwards. test.sh switches adbd to root, copies tests/corpus
+      # and runs each test binary on the device.
+      - name: Run tests on the emulator
+        uses: reactivecircus/android-emulator-runner@v2
+        env:
+          ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
+          TARGET: ${{ matrix.target }}
+        with:
+          api-level: ${{ matrix.api-level }}
+          arch: ${{ matrix.arch }}
+          target: default
+          script: scripts/android/test.sh

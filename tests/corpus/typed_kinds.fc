@@ -1,0 +1,8 @@
+/test/reg	--	system_u:object_r:reg_t:s0
+/test/dir	-d	system_u:object_r:dir_t:s0
+/test/chr	-c	system_u:object_r:chr_t:s0
+/test/blk	-b	system_u:object_r:blk_t:s0
+/test/sock	-s	system_u:object_r:sock_t:s0
+/test/fifo	-p	system_u:object_r:fifo_t:s0
+/test/lnk	-l	system_u:object_r:lnk_t:s0
+/test/any	system_u:object_r:any_t:s0

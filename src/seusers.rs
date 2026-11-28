@@ -1,0 +1,548 @@
+// Copyright 2022 Jeff Kim <hiking90@gmail.com>
+// SPDX-License-Identifier: Apache-2.0
+
+//! Linux user → SELinux user mapping via `/etc/selinux/<type>/seusers`.
+//!
+//! libselinux's `getseuserbyname` answers "what SELinux user (and
+//! optional MLS level) does the policy assign to this Linux user
+//! name?" — the lookup that login-adjacent tools (su, runuser, login
+//! flow) consult before deciding what `setexeccon` value to use for
+//! a child process. `getseuser` first consults a per-user, per-service
+//! file under `<policy_root>/logins/`.
+//!
+//! Both follow libselinux's `seusers.c`:
+//!
+//! - A line is `<luser>:<seuser>[:<level>]`. The level is read only
+//!   when the policy is MLS (`Selinux::is_mls_enabled`), and a line with
+//!   an empty seuser, or an empty level on an MLS system, is skipped.
+//! - The first line naming the user wins; otherwise the first `%group`
+//!   line for a group the user belongs to; otherwise the first
+//!   `__default__` line; otherwise the user maps to itself without a
+//!   level, unless `REQUIRESEUSERS` is set in `/etc/selinux/config`.
+//! - Group membership comes from the system's NSS (`getpwnam_r`,
+//!   `getgrnam_r`, `getgrouplist`), as in libselinux, so users and
+//!   groups from sssd or LDAP count too.
+
+use std::ffi::CString;
+use std::fs::File;
+use std::io::{BufRead, BufReader};
+use std::path::Path;
+
+use crate::config::{Config, FilePathIndex};
+use crate::errors::*;
+
+/// SELinux user mapping returned by [`getseuserbyname`] and
+/// [`getseuser`].
+///
+/// `level` is `None` when the entry has no MLS field, when the policy
+/// is not MLS, and for the identity fallback.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SeUserEntry {
+    pub seuser: String,
+    pub level: Option<String>,
+}
+
+/// Look up the SELinux user that the loaded policy maps `linux_user`
+/// to. Parses `/etc/selinux/<type>/seusers`. Equivalent to libselinux's
+/// `getseuserbyname`; see the [module docs](self) for the rules.
+///
+/// Fails only when no line applies (or the file is missing) and
+/// `REQUIRESEUSERS` is set.
+///
+/// ```no_run
+/// # fn run() -> rsguard::Result<()> {
+/// let mapping = rsguard::getseuserbyname("alice")?;
+/// println!("alice → {} (level {:?})", mapping.seuser, mapping.level);
+/// # Ok(()) }
+/// ```
+pub fn getseuserbyname(linux_user: &str) -> Result<SeUserEntry> {
+    // Resolving the seusers path requires the SELinux config. If
+    // SELinux isn't configured at all, libselinux returns the
+    // identity fallback — match that.
+    let cfg = match Config::as_self() {
+        Ok(c) => c,
+        Err(_) => return Ok(identity(linux_user)),
+    };
+    let mls = crate::init::Selinux::is_mls_enabled();
+    let gid = nss::primary_gid(linux_user);
+    let in_group = |group: &str| nss::in_group(group, linux_user, gid);
+    let found = lookup_in_file(cfg.path(FilePathIndex::Seusers), linux_user, mls, in_group)?;
+    resolve(found, linux_user, cfg.require_seusers())
+}
+
+/// [`getseuserbyname`] refined by service: reads
+/// `<policy_root>/logins/<linux_user>`, whose lines are
+/// `<service>:<seuser>:<level>`, with `*` matching any service.
+/// Equivalent to libselinux's `getseuser`.
+///
+/// The line for `service` wins; otherwise the last `*` line. With no
+/// such file or line, or a line without both a seuser and a level, the
+/// answer is [`getseuserbyname`]'s.
+///
+/// A name that starts with `.` or contains `/` skips the logins file,
+/// as in libselinux 3.12 (1f8db318): such a name, which NSS can return
+/// from LDAP, would otherwise name a file outside `logins/`.
+pub fn getseuser(linux_user: &str, service: Option<&str>) -> Result<SeUserEntry> {
+    if let Ok(cfg) = Config::as_self() {
+        if is_file_name(linux_user) {
+            let path = cfg.policy_root().join("logins").join(linux_user);
+            if let Ok(data) = std::fs::read(&path) {
+                if let Some(entry) = login_entry(&data, service) {
+                    return Ok(entry);
+                }
+            }
+        }
+    }
+    getseuserbyname(linux_user)
+}
+
+/// `true` when `name` can be joined to a directory as one file name of
+/// that directory: not empty, no `/`, and not starting with `.` (which
+/// also rules out `.` and `..`). libselinux 3.12 applies the same test
+/// to the logins file.
+pub(crate) fn is_file_name(name: &str) -> bool {
+    !name.is_empty() && !name.starts_with('.') && !name.contains('/')
+}
+
+fn resolve(found: Option<SeUserEntry>, linux_user: &str, require: bool) -> Result<SeUserEntry> {
+    match found {
+        Some(entry) => Ok(entry),
+        None if require => Err(Error::operation_failed(
+            "getseuserbyname: no seusers entry applies and REQUIRESEUSERS is set",
+        )),
+        None => Ok(identity(linux_user)),
+    }
+}
+
+/// Scan a seusers file for `linux_user`; `None` when nothing applies
+/// (the file missing included). `in_group(group)` answers whether the
+/// user belongs to `group`; it is asked only until a group line
+/// matches.
+fn lookup_in_file(
+    seusers_path: &Path,
+    linux_user: &str,
+    mls: bool,
+    mut in_group: impl FnMut(&str) -> bool,
+) -> Result<Option<SeUserEntry>> {
+    let file = match File::open(seusers_path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(Error::from_io_path("open", seusers_path, e)),
+    };
+
+    let mut group: Option<SeUserEntry> = None;
+    let mut default: Option<SeUserEntry> = None;
+    for (lineno, line) in BufReader::new(file).lines().enumerate() {
+        let line = line.map_err(|e| Error::from_io_path("read", seusers_path, e))?;
+        let (luser, entry) = match parse_seusers_line(&line, mls) {
+            ParsedLine::Entry { luser, entry } => (luser, entry),
+            ParsedLine::Skip => continue,
+            ParsedLine::Malformed => {
+                log::error!(
+                    "{}: error on line {}, skipping",
+                    seusers_path.display(),
+                    lineno + 1
+                );
+                continue;
+            }
+        };
+
+        if luser == linux_user {
+            return Ok(Some(entry));
+        }
+        if let Some(name) = luser.strip_prefix('%') {
+            if group.is_none() && in_group(name) {
+                group = Some(entry);
+            }
+        } else if luser == "__default__" && default.is_none() {
+            default = Some(entry);
+        }
+    }
+
+    Ok(group.or(default))
+}
+
+fn identity(linux_user: &str) -> SeUserEntry {
+    SeUserEntry {
+        seuser: linux_user.to_owned(),
+        level: None,
+    }
+}
+
+/// Outcome of parsing one seusers line.
+enum ParsedLine<'a> {
+    Entry { luser: &'a str, entry: SeUserEntry },
+    Skip,
+    Malformed,
+}
+
+/// libselinux's `process_seusers`. The luser runs from the first
+/// non-blank character to the first `:`, untrimmed and possibly empty.
+/// The seuser runs to the next `:`, or without one to the first blank,
+/// and must not be empty. With `mls` and that `:`, the level runs to the
+/// next blank and must not be empty; otherwise there is no level.
+fn parse_seusers_line(line: &str, mls: bool) -> ParsedLine<'_> {
+    let start = line.trim_start();
+    if start.is_empty() || start.starts_with('#') {
+        return ParsedLine::Skip;
+    }
+
+    let Some((luser, rest)) = start.split_once(':') else {
+        return ParsedLine::Malformed;
+    };
+
+    let (seuser, level_part) = match rest.split_once(':') {
+        Some((seuser, after)) => (seuser, Some(after)),
+        None => {
+            let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+            (&rest[..end], None)
+        }
+    };
+    if seuser.is_empty() {
+        return ParsedLine::Malformed;
+    }
+
+    let level = match level_part {
+        Some(after) if mls => {
+            let end = after.find(char::is_whitespace).unwrap_or(after.len());
+            let level = &after[..end];
+            if level.is_empty() {
+                return ParsedLine::Malformed;
+            }
+            Some(level.to_owned())
+        }
+        _ => None,
+    };
+
+    ParsedLine::Entry {
+        luser,
+        entry: SeUserEntry {
+            seuser: seuser.to_owned(),
+            level,
+        },
+    }
+}
+
+/// The entry a `logins/<user>` file gives for `service`, as libselinux's
+/// `getseuser` picks it: the first line starting `<service>:`, else the
+/// last line starting `*:`. The line is `<key>:<seuser>:<level>`; the
+/// level loses one trailing newline. `None` when no line applies or the
+/// chosen one lacks a second `:`.
+fn login_entry(data: &[u8], service: Option<&str>) -> Option<SeUserEntry> {
+    let mut chosen: Option<&[u8]> = None;
+    for line in data.split_inclusive(|&b| b == b'\n') {
+        if line.starts_with(b"*:") {
+            chosen = Some(line);
+            continue;
+        }
+        let Some(service) = service else { continue };
+        if line.starts_with(service.as_bytes()) && line.get(service.len()) == Some(&b':') {
+            chosen = Some(line);
+            break;
+        }
+    }
+    let line = std::str::from_utf8(chosen?).ok()?;
+    let (_, rest) = line.split_once(':')?;
+    let (seuser, level) = rest.split_once(':')?;
+    let level = level.strip_suffix('\n').unwrap_or(level);
+    Some(SeUserEntry {
+        seuser: seuser.to_owned(),
+        level: Some(level.to_owned()),
+    })
+}
+
+/// NSS lookups for `%group` lines, as libselinux's `get_default_gid`
+/// and `check_group` make them.
+mod nss {
+    use super::CString;
+
+    /// Buffer size the `_r` functions start from.
+    fn initial_buflen(name: libc::c_int) -> usize {
+        // SAFETY: sysconf has no memory-safety preconditions.
+        let n = unsafe { libc::sysconf(name) };
+        if n > 0 {
+            n as usize
+        } else {
+            1024
+        }
+    }
+
+    /// The user's primary gid, `gid_t::MAX` (`(gid_t)-1`) when unknown.
+    pub(super) fn primary_gid(user: &str) -> libc::gid_t {
+        let Ok(user) = CString::new(user) else {
+            return libc::gid_t::MAX;
+        };
+        let mut buf = vec![0u8; initial_buflen(libc::_SC_GETPW_R_SIZE_MAX)];
+        loop {
+            // SAFETY: zeroed is a valid `passwd` (pointers null); the
+            // call fills it with pointers into `buf`, which outlives the
+            // read of `pw_gid` below.
+            let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
+            let mut result: *mut libc::passwd = std::ptr::null_mut();
+            let rc = unsafe {
+                libc::getpwnam_r(
+                    user.as_ptr(),
+                    &mut pwd,
+                    buf.as_mut_ptr().cast(),
+                    buf.len(),
+                    &mut result,
+                )
+            };
+            if rc == libc::ERANGE && buf.len() < usize::MAX / 4 {
+                buf.resize(buf.len() * 2, 0);
+                continue;
+            }
+            return if rc == 0 && !result.is_null() {
+                pwd.pw_gid
+            } else {
+                libc::gid_t::MAX
+            };
+        }
+    }
+
+    /// Whether `user`, with primary gid `gid`, belongs to `group`.
+    pub(super) fn in_group(group: &str, user: &str, gid: libc::gid_t) -> bool {
+        let (Ok(group), Ok(user)) = (CString::new(group), CString::new(user)) else {
+            return false;
+        };
+        let Some(group_gid) = group_gid(&group) else {
+            return false;
+        };
+
+        // First call sizes the list; libselinux treats a first call that
+        // succeeds (no groups at all) as no match.
+        let mut ng: libc::c_int = 0;
+        // SAFETY: with `*ngroups == 0` and a null buffer, getgrouplist
+        // writes only the needed count to `ng`.
+        let rc = unsafe { libc::getgrouplist(user.as_ptr(), gid, std::ptr::null_mut(), &mut ng) };
+        if rc >= 0 || ng <= 0 {
+            return false;
+        }
+        let mut groups: Vec<libc::gid_t> = vec![0; ng as usize];
+        // SAFETY: `groups` holds `ng` elements, as `ng` tells the call.
+        let rc = unsafe { libc::getgrouplist(user.as_ptr(), gid, groups.as_mut_ptr(), &mut ng) };
+        if rc < 0 {
+            return false;
+        }
+        groups.truncate(ng.max(0) as usize);
+        groups.contains(&group_gid)
+    }
+
+    /// bionic adds `getgrnam_r` only at API level 24, below the NDK's
+    /// minimum of 21 that rsguard builds for, so the link fails there.
+    /// bionic's `getgrnam` returns a pointer into a buffer of the calling
+    /// thread (`__get_bionic_tls().group`), so it is safe across threads;
+    /// the gid is copied out before anything else runs on this thread.
+    #[cfg(target_os = "android")]
+    fn group_gid(group: &std::ffi::CStr) -> Option<libc::gid_t> {
+        // SAFETY: `group` is NUL-terminated; the result is null or points
+        // into this thread's buffer, read once right away.
+        let grp = unsafe { libc::getgrnam(group.as_ptr()) };
+        // SAFETY: non-null `grp` points to a valid `group` until the next
+        // group lookup on this thread.
+        (!grp.is_null()).then(|| unsafe { (*grp).gr_gid })
+    }
+
+    #[cfg(not(target_os = "android"))]
+    fn group_gid(group: &std::ffi::CStr) -> Option<libc::gid_t> {
+        let mut buf = vec![0u8; initial_buflen(libc::_SC_GETGR_R_SIZE_MAX)];
+        loop {
+            // SAFETY: as for `getpwnam_r` above.
+            let mut grp: libc::group = unsafe { std::mem::zeroed() };
+            let mut result: *mut libc::group = std::ptr::null_mut();
+            let rc = unsafe {
+                libc::getgrnam_r(
+                    group.as_ptr(),
+                    &mut grp,
+                    buf.as_mut_ptr().cast(),
+                    buf.len(),
+                    &mut result,
+                )
+            };
+            if rc == libc::ERANGE && buf.len() < usize::MAX / 4 {
+                buf.resize(buf.len() * 2, 0);
+                continue;
+            }
+            return (rc == 0 && !result.is_null()).then_some(grp.gr_gid);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Fixture(std::path::PathBuf);
+
+    impl Fixture {
+        fn new(contents: &str) -> Self {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static N: AtomicU64 = AtomicU64::new(0);
+            let dir = std::env::var_os("CARGO_TARGET_TMPDIR")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(std::env::temp_dir);
+            let path = dir.join(format!(
+                "rsguard-seusers-{}-{}.fixture",
+                std::process::id(),
+                N.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::write(&path, contents).expect("write fixture");
+            Fixture(path)
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    /// Names that would leave `logins/` are not file names.
+    #[test]
+    fn file_names_stay_in_their_directory() {
+        for ok in ["alice", "a.b", "user@example.com", "x-1"] {
+            assert!(is_file_name(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            ".",
+            "..",
+            ".hidden",
+            "../../etc/x",
+            "/etc/passwd",
+            "a/b",
+        ] {
+            assert!(!is_file_name(bad), "{bad}");
+        }
+    }
+
+    fn entry(line: &str, mls: bool) -> Option<(String, String, Option<String>)> {
+        match parse_seusers_line(line, mls) {
+            ParsedLine::Entry { luser, entry } => {
+                Some((luser.to_owned(), entry.seuser, entry.level))
+            }
+            ParsedLine::Skip => None,
+            ParsedLine::Malformed => Some(("!".into(), "!".into(), None)),
+        }
+    }
+
+    fn some(l: &str, s: &str, lvl: Option<&str>) -> Option<(String, String, Option<String>)> {
+        Some((l.into(), s.into(), lvl.map(Into::into)))
+    }
+
+    const SKIPPED: Option<(String, String, Option<String>)> = None;
+
+    #[test]
+    fn lines_parse_as_libselinux_does() {
+        let bad = Some(("!".to_owned(), "!".to_owned(), None));
+        assert_eq!(entry("alice:staff_u", true), some("alice", "staff_u", None));
+        // MLS levels contain ':'; the level runs to the first blank.
+        assert_eq!(
+            entry("alice:staff_u:s0-s0:c0.c1023 # c", true),
+            some("alice", "staff_u", Some("s0-s0:c0.c1023"))
+        );
+        // Without MLS the level is not read at all.
+        assert_eq!(
+            entry("alice:staff_u:s0", false),
+            some("alice", "staff_u", None)
+        );
+        // The seuser ends at a blank when no ':' follows.
+        assert_eq!(
+            entry("  alice:staff_u trailing", true),
+            some("alice", "staff_u", None)
+        );
+        // The luser is not trimmed and may be empty.
+        assert_eq!(
+            entry("alice :staff_u", true),
+            some("alice ", "staff_u", None)
+        );
+        assert_eq!(entry(":staff_u", true), some("", "staff_u", None));
+        // Empty seuser, or empty level on MLS, is an error.
+        assert_eq!(entry("alice:", true), bad);
+        assert_eq!(entry("alice::s0", true), bad);
+        assert_eq!(entry("alice:staff_u:", true), bad);
+        assert_eq!(
+            entry("alice:staff_u:", false),
+            some("alice", "staff_u", None)
+        );
+        assert_eq!(entry("alice", true), bad);
+        for s in ["", "   ", "# c", "  # c", "\t"] {
+            assert_eq!(entry(s, true), SKIPPED, "{s:?}");
+        }
+    }
+
+    fn lookup(body: &str, user: &str, groups: &[&str]) -> Option<SeUserEntry> {
+        let f = Fixture::new(body);
+        lookup_in_file(&f.0, user, true, |g| groups.contains(&g)).expect("lookup")
+    }
+
+    fn su(seuser: &str, level: &str) -> Option<SeUserEntry> {
+        Some(SeUserEntry {
+            seuser: seuser.into(),
+            level: Some(level.into()),
+        })
+    }
+
+    #[test]
+    fn user_line_then_group_line_then_default() {
+        let body = "__default__:user_u:s0\n\
+                    %wheel:sysadm_u:s0\n\
+                    %staff:staff_u:s0\n\
+                    alice:unconfined_u:s0\n";
+        assert_eq!(lookup(body, "alice", &["wheel"]), su("unconfined_u", "s0"));
+        // The first group line the user belongs to wins.
+        assert_eq!(
+            lookup(body, "bob", &["staff", "wheel"]),
+            su("sysadm_u", "s0")
+        );
+        assert_eq!(lookup(body, "bob", &["staff"]), su("staff_u", "s0"));
+        assert_eq!(lookup(body, "bob", &[]), su("user_u", "s0"));
+        assert_eq!(lookup("%wheel:sysadm_u:s0\n", "bob", &[]), None);
+    }
+
+    #[test]
+    fn malformed_lines_are_skipped() {
+        let body = "this_is_garbage\nalice:\nalice:staff_u:s0\n";
+        assert_eq!(lookup(body, "alice", &[]), su("staff_u", "s0"));
+    }
+
+    #[test]
+    fn a_missing_file_is_no_match_and_require_turns_it_into_an_error() {
+        let missing = Path::new("/nonexistent/rsguard/seusers");
+        let found = lookup_in_file(missing, "alice", true, |_| false).unwrap();
+        assert_eq!(found, None);
+        assert_eq!(
+            resolve(None, "alice", false).unwrap(),
+            SeUserEntry {
+                seuser: "alice".into(),
+                level: None
+            }
+        );
+        assert!(resolve(None, "alice", true).is_err());
+    }
+
+    #[test]
+    fn login_files_pick_the_service_then_the_last_wildcard() {
+        let data = b"*:user_u:s0\nsshd:staff_u:s0-s0:c0.c1023\n*:guest_u:s0\n";
+        assert_eq!(
+            login_entry(data, Some("sshd")),
+            su("staff_u", "s0-s0:c0.c1023")
+        );
+        // `sshd` stops the scan, so the later `*` line is not reached.
+        assert_eq!(login_entry(data, Some("login")), su("guest_u", "s0"));
+        assert_eq!(login_entry(data, None), su("guest_u", "s0"));
+        // A service is matched as a whole word before ':'.
+        assert_eq!(login_entry(b"sshd2:x_u:s0\n", Some("sshd")), None);
+        // Without a level the line does not count.
+        assert_eq!(login_entry(b"*:user_u\n", None), None);
+        assert_eq!(login_entry(b"", Some("sshd")), None);
+    }
+
+    #[test]
+    fn nss_knows_root() {
+        // root exists with gid 0 on Linux and Android hosts alike.
+        assert_eq!(nss::primary_gid("root"), 0);
+        assert_eq!(nss::primary_gid("rsguard-no-such-user"), libc::gid_t::MAX);
+        assert!(!nss::in_group("rsguard-no-such-group", "root", 0));
+    }
+}

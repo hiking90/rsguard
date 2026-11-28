@@ -1,0 +1,456 @@
+// Copyright 2024 Jeff Kim <hiking90@gmail.com>
+// SPDX-License-Identifier: Apache-2.0
+
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+use strum_macros::FromRepr;
+
+use crate::errors::*;
+
+pub(crate) const NEL: usize = 30;
+pub(crate) const SELINUXDIR: &str = "/etc/selinux";
+pub(crate) const SELINUXCONFIG: &str = "/etc/selinux/config";
+
+#[derive(FromRepr, Debug, Clone, Copy, PartialEq)]
+#[repr(usize)]
+pub(crate) enum FilePathIndex {
+    Binpolicy = 0,
+    ContextsDir = 1,
+    FileContexts = 2,
+    HomedirContexts = 3,
+    DefaultContexts = 4,
+    UserContexts = 5,
+    FailsafeContext = 6,
+    DefaultType = 7,
+    MediaContexts = 8,
+    RemovableContext = 9,
+    CustomizableTypes = 10,
+    Seusers = 11,
+    Translations = 12,
+    NetfilterContexts = 13,
+    FileContextsHomedir = 14,
+    FileContextsLocal = 15,
+    SecurettyTypes = 16,
+    XContexts = 17,
+    Colors = 18,
+    VirtualDomain = 19,
+    VirtualImage = 20,
+    FileContextSubs = 21,
+    SepgsqlContexts = 22,
+    FileContextSubsDist = 23,
+    LxcContexts = 24,
+    BooleanSubs = 25,
+    OpensshContexts = 26,
+    SystemdContexts = 27,
+    SnapperdContexts = 28,
+    OpenrcContexts = 29,
+}
+
+#[derive(Debug)]
+pub struct Config {
+    /// `[setype]` line from `/etc/selinux/config`, or
+    /// `DEFAULT_POLICY_TYPE` ("targeted") when the file is absent.
+    policy_type: String,
+    /// `[enforce_mode]` line from `/etc/selinux/config`.
+    enforce_mode: String,
+    /// `[policy_root]` (typically `/etc/selinux/<setype>`).
+    policy_root: PathBuf,
+    /// Resolved policy-relative paths indexed by `FilePathIndex`.
+    file_paths: Vec<PathBuf>,
+    /// `REQUIRESEUSERS=` from `/etc/selinux/config`; see
+    /// [`parse_require_seusers`].
+    require_seusers: bool,
+}
+
+/// libselinux's reading of a `REQUIRESEUSERS=` value (already past the
+/// leading whitespace), `None` when it leaves the setting alone.
+///
+/// A value starting with a digit is `atoi`'d. Otherwise a value that
+/// starts with `true` gives 1 and one that starts with `false` gives 0,
+/// ignoring case; any other word leaves the setting alone.
+///
+/// This is libselinux 3.11 (b9299353). Up to 3.10 the two `strncasecmp`
+/// tests were inverted, so `true` gave 0 and every other word, `false`
+/// included, gave 1. rsguard follows 3.11 on every target; the digits,
+/// which the man page documents, read the same in every release.
+fn parse_require_seusers(value: &str) -> Option<bool> {
+    let digits = value.bytes().take_while(u8::is_ascii_digit).count();
+    if digits > 0 {
+        return Some(value[..digits].bytes().any(|b| b != b'0'));
+    }
+    let starts_with =
+        |word: &str| value.len() >= word.len() && value[..word.len()].eq_ignore_ascii_case(word);
+    if starts_with("true") {
+        Some(true)
+    } else if starts_with("false") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// The settings read from `/etc/selinux/config`; empty strings and
+/// `false` where the file says nothing.
+#[derive(Debug, Default, PartialEq)]
+struct Settings {
+    policy_type: String,
+    enforce_mode: String,
+    require_seusers: bool,
+}
+
+impl Settings {
+    /// Read the lines of a config file. Lines are split as bytes, so
+    /// one that is not UTF-8 does not stop the reading.
+    fn parse(data: &[u8]) -> Settings {
+        let mut out = Settings::default();
+        for line in data.split(|&b| b == b'\n') {
+            let line = String::from_utf8_lossy(line);
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            // Split on the first '='. `key` is intentionally NOT
+            // trimmed: libselinux matches the literal tag including
+            // the '=' (`strncasecmp(buf_p, "SELINUXTYPE=", …)`), so
+            // a space before '=' (`SELINUXTYPE =x`) must NOT match.
+            let Some((key, value)) = line.split_once('=') else {
+                continue;
+            };
+            if key.eq_ignore_ascii_case("SELINUXTYPE") {
+                // Skip leading whitespace after '=', keep the rest
+                // (trailing whitespace already gone via line.trim()).
+                // Mirrors the case-insensitive tag match upstream.
+                out.policy_type = value.trim_start().to_string();
+            } else if key == "SELINUX" {
+                // libselinux's enforce reader matches the value as a
+                // case-insensitive *prefix* (so any inline comment
+                // after it is ignored) and the tag itself is
+                // case-sensitive. Normalize to the canonical token.
+                let v = value.trim_start().to_ascii_lowercase();
+                out.enforce_mode = if v.starts_with("enforcing") {
+                    "enforcing"
+                } else if v.starts_with("permissive") {
+                    "permissive"
+                } else if v.starts_with("disabled") {
+                    "disabled"
+                } else {
+                    ""
+                }
+                .to_string();
+            } else if key == "REQUIRESEUSERS" {
+                // Case-sensitive tag, as libselinux's `strncmp`.
+                if let Some(v) = parse_require_seusers(value.trim_start()) {
+                    out.require_seusers = v;
+                }
+            }
+        }
+        out
+    }
+}
+
+impl Config {
+    pub fn path(&self, idx: FilePathIndex) -> &Path {
+        self.file_paths[idx as usize].as_path()
+    }
+
+    /// `SELINUXTYPE` from `/etc/selinux/config`, or
+    /// `DEFAULT_POLICY_TYPE` ("targeted") when the file is absent.
+    pub fn policy_type(&self) -> &str {
+        &self.policy_type
+    }
+
+    /// `SELINUX` mode word from `/etc/selinux/config`
+    /// (`"enforcing"`, `"permissive"`, `"disabled"`), or an empty
+    /// string when the file is absent.
+    pub fn enforce_mode(&self) -> &str {
+        &self.enforce_mode
+    }
+
+    /// `/etc/selinux/<setype>` — the on-disk root of the loaded policy.
+    pub fn policy_root(&self) -> &Path {
+        self.policy_root.as_path()
+    }
+
+    /// `REQUIRESEUSERS` from `/etc/selinux/config`: whether
+    /// [`getseuserbyname`](crate::getseuserbyname) fails instead of
+    /// mapping a user to itself when no seusers line applies. Off when
+    /// the file or the key is absent.
+    pub fn require_seusers(&self) -> bool {
+        self.require_seusers
+    }
+
+    /// libselinux's compile-time fallback when `SELINUXTYPE` is
+    /// absent. Used so `path::*` getters return the same default
+    /// paths libselinux does even on hosts without an
+    /// `/etc/selinux/config` — the paths themselves don't require a
+    /// running policy.
+    const DEFAULT_POLICY_TYPE: &'static str = "targeted";
+
+    /// Load `/etc/selinux/config` and derive every policy-relative
+    /// path. Missing config / missing `SELINUXTYPE` no longer panic:
+    /// they fall back to `DEFAULT_POLICY_TYPE` so downstream `path::*`
+    /// callers receive well-known paths (matching libselinux's
+    /// `selinux_*_path()` family), even when SELinux isn't actually
+    /// installed. Actual policy presence is gated separately by
+    /// `Selinux::as_self`.
+    ///
+    /// Result is cached process-wide via `OnceLock<Result<...>>`.
+    pub fn as_self() -> Result<&'static Self> {
+        static INSTANCE: OnceLock<Result<Config>> = OnceLock::new();
+        INSTANCE
+            .get_or_init(Self::load)
+            .as_ref()
+            .map_err(Clone::clone)
+    }
+
+    fn load() -> Result<Config> {
+        // As in libselinux, a config that cannot be opened or read leaves
+        // the defaults: `init_selinux_config` ignores a failed `fopen`,
+        // and a `getline` error only ends its loop.
+        let settings = match std::fs::read(SELINUXCONFIG) {
+            Ok(data) => Settings::parse(&data),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                log::debug!(
+                    "Config: {} missing, using DEFAULT_POLICY_TYPE",
+                    SELINUXCONFIG
+                );
+                Settings::default()
+            }
+            Err(e) => {
+                log::warn!("Config: cannot read {SELINUXCONFIG} ({e}), using the defaults");
+                Settings::default()
+            }
+        };
+        let Settings {
+            mut policy_type,
+            enforce_mode,
+            require_seusers,
+        } = settings;
+
+        if policy_type.is_empty() {
+            policy_type = Self::DEFAULT_POLICY_TYPE.to_owned();
+        }
+
+        let policy_root = PathBuf::from(format!("{}/{}", SELINUXDIR, policy_type));
+
+        // Each row: (index, path components relative to policy_root). The
+        // table mirrors libselinux's `selinux_*_path()` family one-to-one
+        // — adding a new path-kind here means adding one row, not another
+        // match arm. Row order must match the `FilePathIndex` numeric
+        // values because we index `file_paths` by `FilePathIndex as usize`.
+        const TABLE: &[(FilePathIndex, &[&str])] = &[
+            (FilePathIndex::Binpolicy, &["policy", "policy"]),
+            (FilePathIndex::ContextsDir, &["contexts"]),
+            (
+                FilePathIndex::FileContexts,
+                &["contexts", "files", "file_contexts"],
+            ),
+            (
+                FilePathIndex::HomedirContexts,
+                &["contexts", "files", "homedir_template"],
+            ),
+            (
+                FilePathIndex::DefaultContexts,
+                &["contexts", "default_contexts"],
+            ),
+            (FilePathIndex::UserContexts, &["contexts", "users"]),
+            (
+                FilePathIndex::FailsafeContext,
+                &["contexts", "failsafe_context"],
+            ),
+            (FilePathIndex::DefaultType, &["contexts", "default_type"]),
+            (
+                FilePathIndex::MediaContexts,
+                &["contexts", "files", "media"],
+            ),
+            (
+                FilePathIndex::RemovableContext,
+                &["contexts", "removable_context"],
+            ),
+            (
+                FilePathIndex::CustomizableTypes,
+                &["contexts", "customizable_types"],
+            ),
+            (FilePathIndex::Seusers, &["seusers"]),
+            (FilePathIndex::Translations, &["setrans.conf"]),
+            (
+                FilePathIndex::NetfilterContexts,
+                &["contexts", "netfilter_contexts"],
+            ),
+            (
+                FilePathIndex::FileContextsHomedir,
+                &["contexts", "files", "file_contexts.homedirs"],
+            ),
+            (
+                FilePathIndex::FileContextsLocal,
+                &["contexts", "files", "file_contexts.local"],
+            ),
+            (
+                FilePathIndex::SecurettyTypes,
+                &["contexts", "securetty_types"],
+            ),
+            (FilePathIndex::XContexts, &["contexts", "x_contexts"]),
+            (FilePathIndex::Colors, &["secolor.conf"]),
+            (
+                FilePathIndex::VirtualDomain,
+                &["contexts", "virtual_domain_context"],
+            ),
+            (
+                FilePathIndex::VirtualImage,
+                &["contexts", "virtual_image_context"],
+            ),
+            (
+                FilePathIndex::FileContextSubs,
+                &["contexts", "files", "file_contexts.subs"],
+            ),
+            (
+                FilePathIndex::SepgsqlContexts,
+                &["contexts", "sepgsql_contexts"],
+            ),
+            (
+                FilePathIndex::FileContextSubsDist,
+                &["contexts", "files", "file_contexts.subs_dist"],
+            ),
+            (FilePathIndex::LxcContexts, &["contexts", "lxc_contexts"]),
+            (FilePathIndex::BooleanSubs, &["booleans.subs_dist"]),
+            (
+                FilePathIndex::OpensshContexts,
+                &["contexts", "openssh_contexts"],
+            ),
+            (
+                FilePathIndex::SystemdContexts,
+                &["contexts", "systemd_contexts"],
+            ),
+            (
+                FilePathIndex::SnapperdContexts,
+                &["contexts", "snapperd_contexts"],
+            ),
+            (
+                FilePathIndex::OpenrcContexts,
+                &["contexts", "openrc_contexts"],
+            ),
+        ];
+
+        if TABLE.len() != NEL {
+            return Err(Error::invalid_data(
+                "Config: FilePathIndex table size mismatch",
+            ));
+        }
+
+        let mut file_paths = vec![PathBuf::new(); NEL];
+        for &(idx, segments) in TABLE.iter() {
+            let mut p = policy_root.clone();
+            for seg in segments {
+                p.push(seg);
+            }
+            file_paths[idx as usize] = p;
+        }
+
+        Ok(Self {
+            policy_type,
+            enforce_mode,
+            policy_root,
+            file_paths,
+            require_seusers,
+        })
+    }
+}
+
+#[cfg(test)]
+mod require_seusers_tests {
+    use super::parse_require_seusers;
+
+    /// A line that is not UTF-8 is skipped as a line, not as the file.
+    #[test]
+    fn a_line_that_is_not_utf8_leaves_the_others() {
+        let s = super::Settings::parse(
+            b"# \xff\xfe comment\nSELINUX=permissive\nX=\xff\nSELINUXTYPE=mls\r\nREQUIRESEUSERS=1",
+        );
+        assert_eq!(s.policy_type, "mls");
+        assert_eq!(s.enforce_mode, "permissive");
+        assert!(s.require_seusers);
+    }
+
+    /// The values as libselinux 3.11's `selinux_config.c` reads them.
+    #[test]
+    fn values_read_as_libselinux_3_11_does() {
+        assert_eq!(parse_require_seusers("1"), Some(true));
+        assert_eq!(parse_require_seusers("0"), Some(false));
+        assert_eq!(parse_require_seusers("10 # on"), Some(true));
+        assert_eq!(parse_require_seusers("true"), Some(true));
+        assert_eq!(parse_require_seusers("TRUE"), Some(true));
+        // `strncasecmp` with the word's length: a prefix is enough.
+        assert_eq!(parse_require_seusers("truex"), Some(true));
+        assert_eq!(parse_require_seusers("False"), Some(false));
+        assert_eq!(parse_require_seusers("yes"), None);
+        assert_eq!(parse_require_seusers("-1"), None);
+        assert_eq!(parse_require_seusers(""), None);
+    }
+}
+
+// libselinux parity tests: compare against the `selinux` dev-dep, which
+// is a `cfg(target_os = "linux")` dependency, so this module can only
+// compile on Linux (not Android — there is no `selinux` crate there).
+#[cfg(test)]
+#[cfg(target_os = "linux")]
+mod tests {
+    use super::*;
+
+    /// True when `/etc/selinux/config` carries a `SELINUXTYPE=` line,
+    /// using the same tag match as `Config::load`.
+    fn config_file_sets_policy_type() -> bool {
+        let Ok(content) = std::fs::read_to_string(SELINUXCONFIG) else {
+            return false;
+        };
+        content.lines().any(|line| {
+            line.trim()
+                .split_once('=')
+                .is_some_and(|(key, _)| key.eq_ignore_ascii_case("SELINUXTYPE"))
+        })
+    }
+
+    #[test]
+    fn test_config() {
+        let Ok(config) = Config::as_self() else {
+            return;
+        };
+
+        // Without a `SELINUXTYPE=` line both sides fall back to a
+        // compile-time default, and that default is distro-specific:
+        // upstream libselinux uses "targeted", Debian/Ubuntu patch
+        // `SELINUXDEFAULT` to "default". Nothing host-independent to
+        // compare, so the test is vacuously satisfied.
+        if !config_file_sets_policy_type() {
+            return;
+        }
+
+        let Ok(their_policy_type) = selinux::policy::policy_type() else {
+            return;
+        };
+        assert_eq!(
+            config.policy_type(),
+            their_policy_type
+                .as_c_str()
+                .to_str()
+                .expect("to_str failed")
+        );
+
+        // No kernel SELinux — can't compare modes.
+        let Ok(boot_mode) = selinux::boot_mode() else {
+            return;
+        };
+
+        match config.enforce_mode() {
+            "disabled" => assert_eq!(boot_mode, selinux::SELinuxMode::NotRunning),
+            "permissive" => assert_eq!(boot_mode, selinux::SELinuxMode::Permissive),
+            "enforcing" => assert_eq!(boot_mode, selinux::SELinuxMode::Enforcing),
+            _ => panic!("invalid enforce_mode"),
+        }
+
+        assert_eq!(
+            config.policy_root(),
+            selinux::policy::root_path().expect("root_path failed")
+        );
+    }
+}

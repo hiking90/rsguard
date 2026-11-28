@@ -1,0 +1,8 @@
+/target
+CLAUDE.md
+plans
+.claude
+
+# Environment-specific remote dev configuration (per-developer, do not commit)
+REMOTE_LINUX
+REMOTE_ANDROID

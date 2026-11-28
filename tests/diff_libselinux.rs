@@ -1,0 +1,2085 @@
+// Copyright 2022 Jeff Kim <hiking90@gmail.com>
+// SPDX-License-Identifier: Apache-2.0
+
+//! Differential test: rsguard's `Label::lookup` vs libselinux's
+//! `selabel_lookup`, both bound to the **host's system policy**.
+//!
+//! This harness only runs on hosts where SELinux is installed
+//! (`/etc/selinux/config` exists, the dev-dep `selinux` crate can
+//! initialize a Labeler). On every other environment it's a clean
+//! no-op so CI on non-SELinux runners stays green.
+//!
+//! The harness loads the same `file_contexts` from disk with both
+//! implementations, sweeps a representative path corpus, and asserts
+//! both engines return byte-identical raw contexts. Mismatches dump
+//! `(path, mode, expected, actual)` for every failure so triage can
+//! work from a single test output.
+//!
+//! If you change the regex compatibility layer, the SpecNode tree
+//! shape, or the winner-selection algorithm, this is the test that
+//! catches subtle drift from upstream semantics.
+
+#![cfg(target_os = "linux")]
+
+use std::path::Path;
+
+/// Paths exercised against both engines. Picked to cover the rule
+/// shapes most policies share: literals, longest-prefix winners,
+/// subtree wildcards, regex-only matches, `<<none>>` negatives,
+/// device files, and a few intentionally unmatched paths.
+const PATH_CORPUS: &[(&str, u32)] = &[
+    // Common literal-matched paths
+    ("/etc/passwd", 0),
+    ("/etc/shadow", 0),
+    ("/etc/group", 0),
+    ("/etc/hostname", 0),
+    // Standard tree winners
+    ("/bin/bash", 0),
+    ("/bin/sh", 0),
+    ("/usr/bin/ls", 0),
+    ("/usr/bin/sudo", 0),
+    ("/usr/sbin/sshd", 0),
+    ("/sbin/init", 0),
+    ("/lib/libc.so.6", 0),
+    ("/usr/lib/systemd/systemd", 0),
+    // Longest-prefix
+    ("/usr/share/doc", 0),
+    ("/usr/local/bin/somecmd", 0),
+    ("/usr/local/share/x", 0),
+    // var / log / spool
+    ("/var/log/messages", 0),
+    ("/var/log/secure", 0),
+    ("/var/log/some.log", 0),
+    ("/var/spool/mail/jeff", 0),
+    ("/var/cache/man", 0),
+    // /home regex
+    ("/home/jeff", 0),
+    ("/home/jeff/.bashrc", 0),
+    // tmp + var/tmp
+    ("/tmp/x", 0),
+    ("/var/tmp/y", 0),
+    // /dev devices
+    ("/dev/null", 0),
+    ("/dev/zero", 0),
+    ("/dev/random", 0),
+    ("/dev/sda1", 0),
+    // <<none>> trees
+    ("/proc/self/status", 0),
+    ("/sys/fs/selinux/enforce", 0),
+    // Edge: deep nesting / unmatched
+    ("/usr/lib/firefox/firefox", 0),
+    ("/etc/systemd/system/multi-user.target", 0),
+    // File-kind-discriminated rules. `libc::S_IF*` is `u32` on Linux
+    // (this whole file is `cfg(target_os = "linux")`-gated), which
+    // matches `PATH_CORPUS`'s `u32` mode column directly.
+    ("/var/log", libc::S_IFDIR),
+    ("/var/log/messages", libc::S_IFREG),
+    ("/tmp", libc::S_IFDIR),
+    // Intentionally unmatched (most policies leave these to defaults)
+    ("/nonexistent/path/that/no/policy/covers", 0),
+];
+
+/// Find the active file_contexts. SELinux policy ships per-distro;
+/// rather than hard-code, walk `/etc/selinux/<policy>/contexts/files/`.
+fn find_system_file_contexts() -> Option<std::path::PathBuf> {
+    let cfg = std::fs::read_to_string("/etc/selinux/config").ok()?;
+    let policy = cfg
+        .lines()
+        .filter_map(|l| {
+            let l = l.trim();
+            l.strip_prefix("SELINUXTYPE=")
+        })
+        .next()?
+        .trim()
+        .to_owned();
+    let p = std::path::PathBuf::from(format!(
+        "/etc/selinux/{}/contexts/files/file_contexts",
+        policy
+    ));
+    if p.exists() {
+        Some(p)
+    } else {
+        None
+    }
+}
+
+#[derive(Default, Debug)]
+struct Stats {
+    total: u32,
+    match_: u32,
+    rsguard_only_err: u32,
+    libselinux_only_err: u32,
+    both_err: u32,
+    mismatch: Vec<String>,
+}
+
+#[test]
+fn host_file_contexts_lookup_matches_libselinux() {
+    let _ = env_logger::builder()
+        .is_test(true)
+        .filter_level(log::LevelFilter::Info)
+        .try_init();
+
+    let fc_path = match find_system_file_contexts() {
+        Some(p) => p,
+        None => {
+            log::warn!("no system file_contexts found; skipping diff harness");
+            return;
+        }
+    };
+    log::info!("comparing against {}", fc_path.display());
+
+    let ours = match rsguard::LabelFile::open(fc_path.clone()) {
+        Ok(l) => l,
+        Err(e) => {
+            log::warn!(
+                "rsguard could not load {}: {}; skipping",
+                fc_path.display(),
+                e
+            );
+            return;
+        }
+    };
+
+    // libselinux uses the *default* handle (loads from its own config
+    // lookup chain). We could call `Labeler::new(&[(SELABEL_OPT_PATH,
+    // path)])` for parity but selinux-0.6 exposes that only as a raw
+    // pointer dance. restorecon_default reads from the same policy
+    // we discovered above, so results align.
+    let theirs = match selinux::label::Labeler::<selinux::label::back_end::File>::restorecon_default(
+        /* raw_format = */ true,
+    ) {
+        Ok(l) => l,
+        Err(e) => {
+            log::warn!("libselinux Labeler init failed: {}; skipping", e);
+            return;
+        }
+    };
+
+    // Text load follows the full default chain (homedirs/.local), so
+    // include every corpus entry.
+    let stats = run_corpus_diff(&ours, &theirs, /* skip_chain_only = */ false);
+    finish_diff(stats, "host text file_contexts");
+}
+
+/// Differential probe of `PATH_CORPUS` between an rsguard label store and
+/// libselinux's default labeler. Shared by the text-fc test and the v6
+/// `.bin` test so both exercise the identical comparison logic.
+fn run_corpus_diff(
+    ours: &rsguard::LabelFile,
+    theirs: &selinux::label::Labeler<selinux::label::back_end::File>,
+    skip_chain_only: bool,
+) -> Stats {
+    let mut stats = Stats::default();
+    for &(path, mode) in PATH_CORPUS {
+        // A single compiled `file_contexts.bin` carries only the base
+        // specs; libselinux additionally merges `file_contexts.homedirs`
+        // (genhomedircon output) and `.local`. `/home/*` resolves from
+        // homedirs, so skip those when comparing a base-only `.bin`.
+        if skip_chain_only && path.starts_with("/home") {
+            continue;
+        }
+        stats.total += 1;
+        let our_res = ours.lookup(path, mode);
+        let mode_opt = if mode == 0 {
+            None
+        } else {
+            // libc::mode_t == selinux_sys::mode_t on Linux (both `u32`),
+            // and `PATH_CORPUS` is already `u32`, so this matches both
+            // signatures without a sign-lossy cast or a selinux_sys
+            // direct-dependency.
+            selinux::FileAccessMode::new(mode)
+        };
+        let their_res = theirs.look_up_by_path(Path::new(path), mode_opt);
+
+        match (our_res, their_res) {
+            (Ok(our_rec), Ok(their_ctx)) => {
+                let their_bytes = their_ctx.as_bytes();
+                // libselinux strips trailing NUL inside `as_bytes`;
+                // rsguard already trims trailing NUL on parse. Compare
+                // directly.
+                if their_bytes == our_rec.raw().as_bytes() {
+                    stats.match_ += 1;
+                } else {
+                    stats.mismatch.push(format!(
+                        "MISMATCH {} (mode={}):\n  rsguard:    {:?}\n  libselinux: {:?}",
+                        path,
+                        mode,
+                        our_rec.raw(),
+                        String::from_utf8_lossy(their_bytes),
+                    ));
+                }
+            }
+            (Err(_), Err(_)) => {
+                stats.both_err += 1;
+            }
+            (Ok(our_rec), Err(_)) => {
+                stats.rsguard_only_err += 1;
+                stats.mismatch.push(format!(
+                    "RSGUARD-EXTRA {} (mode={}): rsguard returned {:?}, libselinux returned Err",
+                    path,
+                    mode,
+                    our_rec.raw()
+                ));
+            }
+            (Err(e), Ok(their_ctx)) => {
+                stats.libselinux_only_err += 1;
+                stats.mismatch.push(format!(
+                    "RSGUARD-MISS {} (mode={}): rsguard Err({}), libselinux returned {:?}",
+                    path,
+                    mode,
+                    e,
+                    String::from_utf8_lossy(their_ctx.as_bytes()),
+                ));
+            }
+        }
+    }
+
+    stats
+}
+
+/// Log the diff summary and, under `RSGUARD_DIFF_STRICT=1`, promote any
+/// mismatch to a hard failure.
+fn finish_diff(stats: Stats, what: &str) {
+    log::info!(
+        "diff harness [{}]: total={} match={} both_err={} rsguard_only_err={} libselinux_only_err={} mismatch={}",
+        what,
+        stats.total,
+        stats.match_,
+        stats.both_err,
+        stats.rsguard_only_err,
+        stats.libselinux_only_err,
+        stats.mismatch.len(),
+    );
+
+    if !stats.mismatch.is_empty() {
+        for m in &stats.mismatch {
+            eprintln!("{}", m);
+        }
+        // Strict mode promotes any mismatch into a hard test failure.
+        // Opt in by setting `RSGUARD_DIFF_STRICT=1` in CI on hosts
+        // where the diff against libselinux is expected to be empty.
+        // On other hosts the warn-only path stays the default so the
+        // synthetic corpus remains the single hard regression guard.
+        if std::env::var("RSGUARD_DIFF_STRICT").as_deref() == Ok("1") {
+            panic!(
+                "RSGUARD_DIFF_STRICT=1: {} mismatches against host policy [{}]",
+                stats.mismatch.len(),
+                what,
+            );
+        }
+        log::warn!(
+            "{} mismatches against host policy [{}] — see eprintln output for triage \
+             (set RSGUARD_DIFF_STRICT=1 to promote to a hard failure)",
+            stats.mismatch.len(),
+            what,
+        );
+    }
+}
+
+/// Differential test of rsguard's **v6 `file_contexts.bin` reader**
+/// against libselinux, using the host's *real installed* policy.
+///
+/// Skipped unless `RSGUARD_V6_BIN` points at a v6 (TREE_LAYOUT,
+/// big-endian) compiled binary. The SELinux VM harness sets this to a v6
+/// recompilation of the host's own `file_contexts`, so this exercises
+/// the `.bin`/`file_kind` decode path on real-world data and the real
+/// libselinux — a path the text-fc diff and the `.bin.ra` round-trip
+/// never reach. The SELinux VM harness recompiles the host's own
+/// `file_contexts` to v6 with a v6-capable `sefcontext_compile` and
+/// points `RSGUARD_V6_BIN`/`RSGUARD_V5_BIN` at it.
+fn run_env_bin_diff(env_var: &str, what: &str) {
+    let _ = env_logger::builder()
+        .is_test(true)
+        .filter_level(log::LevelFilter::Info)
+        .try_init();
+
+    let Ok(bin) = std::env::var(env_var) else {
+        log::warn!("{env_var} unset; skipping {what} diff");
+        return;
+    };
+
+    let ours = match rsguard::LabelFile::open(std::path::PathBuf::from(&bin)) {
+        Ok(l) => l,
+        Err(e) => panic!("rsguard could not load {what} {bin}: {e}"),
+    };
+    let theirs = match selinux::label::Labeler::<selinux::label::back_end::File>::restorecon_default(
+        /* raw_format = */ true,
+    ) {
+        Ok(l) => l,
+        Err(e) => {
+            log::warn!("libselinux Labeler init failed: {}; skipping", e);
+            return;
+        }
+    };
+
+    // A single `.bin` is base-only; skip homedirs-resolved paths.
+    let stats = run_corpus_diff(&ours, &theirs, /* skip_chain_only = */ true);
+    finish_diff(stats, what);
+}
+
+#[test]
+fn host_v6_bin_lookup_matches_libselinux() {
+    run_env_bin_diff("RSGUARD_V6_BIN", "host v6 file_contexts.bin");
+}
+
+#[test]
+fn host_v5_bin_lookup_matches_libselinux() {
+    run_env_bin_diff("RSGUARD_V5_BIN", "host v5 file_contexts.bin");
+}
+
+/// Phase 1a — simple text-file parsers (`customizable_types`,
+/// `securetty_types`, `default_type`, `media_context`). On hosts
+/// without SELinux the dev-dep returns `Err`; we just confirm rsguard
+/// agrees the file is absent (returns the "no match" variant).
+#[test]
+fn phase1a_simple_parsers_match_libselinux() {
+    let _ = env_logger::builder()
+        .is_test(true)
+        .filter_level(log::LevelFilter::Info)
+        .try_init();
+
+    // is_customizable / check_securetty: feed the current process's
+    // own context (always a valid 4-tuple on SELinux hosts).
+    if rsguard::Selinux::is_enabled() {
+        if let (Ok(ours), Ok(theirs)) = (
+            rsguard::SecurityContext::current(),
+            selinux::SecurityContext::current(/* raw = */ true),
+        ) {
+            // is_customizable — both `Result<bool>`; treat IO failure
+            // on either side as "skip this assertion".
+            match (ours.is_customizable(), theirs.is_customizable()) {
+                (Ok(a), Ok(b)) => {
+                    assert_eq!(a, b, "is_customizable disagreement for {}", ours.raw())
+                }
+                (Err(_), Err(_)) => {}
+                (a, b) => log::warn!(
+                    "is_customizable diverged: rsguard={:?} selinux={:?}",
+                    a,
+                    b.map_err(|e| e.to_string())
+                ),
+            }
+            // check_securetty — rsguard returns Result<bool>, selinux
+            // crate returns bool. Treat rsguard Err as "skip".
+            if let Ok(a) = ours.check_securetty() {
+                let b = theirs.check_securetty_context();
+                assert_eq!(a, b, "check_securetty disagreement for {}", ours.raw());
+            }
+        }
+    }
+
+    // default_type_for_role — sweep a handful of well-known role names.
+    // libselinux returns Err for "not in file", rsguard returns Ok(None).
+    for role in &["user_r", "staff_r", "sysadm_r", "system_r", "object_r"] {
+        let ours = rsguard::default_type_for_role(role);
+        let theirs = selinux::default_type_for_role(role);
+        match (&ours, &theirs) {
+            (Ok(Some(a)), Ok(b)) => {
+                let b = b.as_ptr();
+                // CAllocatedBlock<c_char> derefs to a C string.
+                let theirs_str = unsafe { std::ffi::CStr::from_ptr(b) }
+                    .to_string_lossy()
+                    .into_owned();
+                assert_eq!(
+                    a.as_str(),
+                    theirs_str,
+                    "default_type_for_role({role}) disagreement"
+                );
+            }
+            (Ok(None), Err(_)) => { /* both say "no match" — fine */ }
+            (Ok(Some(a)), Err(e)) => {
+                log::warn!(
+                    "default_type_for_role({role}): rsguard says Some({a:?}) but libselinux Err({e})"
+                );
+            }
+            (Ok(None), Ok(_)) => {
+                log::warn!(
+                    "default_type_for_role({role}): rsguard says None but libselinux says some"
+                );
+            }
+            (Err(e), _) => log::warn!("default_type_for_role({role}): rsguard Err({e}) — skipping"),
+        }
+    }
+
+    // context_for_media — libselinux exposes this as
+    // `SecurityContext::of_media_type(name)`. Hosts that ship a
+    // populated media_context typically have entries for these.
+    for media in &["cdrom", "floppy", "disk", "usb"] {
+        let ours = rsguard::context_for_media(media);
+        let theirs = selinux::SecurityContext::of_media_type(media);
+        match (&ours, &theirs) {
+            (Ok(Some(a)), Ok(b)) => {
+                let theirs_bytes = b.as_bytes();
+                // rsguard's media context is raw; libselinux returns
+                // the trans form. Compare the trans forms.
+                let ours_trans = a.trans();
+                if ours_trans.as_bytes() != theirs_bytes {
+                    log::warn!(
+                        "context_for_media({media}) trans-form diverged: \
+                         rsguard={:?} libselinux={:?}",
+                        ours_trans,
+                        String::from_utf8_lossy(theirs_bytes),
+                    );
+                }
+            }
+            (Ok(None), Err(_)) => {}
+            (Ok(Some(a)), Err(e)) => {
+                log::warn!(
+                    "context_for_media({media}): rsguard Some({:?}) but libselinux Err({e})",
+                    a.raw()
+                );
+            }
+            (Ok(None), Ok(_)) => {
+                log::warn!("context_for_media({media}): rsguard None but libselinux some");
+            }
+            (Err(e), _) => log::warn!("context_for_media({media}): rsguard Err({e})"),
+        }
+    }
+}
+
+// ---- SELABEL_OPT_VALIDATE ------------------------------------------------
+//
+// rsguard's `validate(true)` against libselinux's `SELABEL_OPT_VALIDATE`
+// on the same file. Only success/failure is compared: the two report
+// different error values by design.
+//
+// Most fixtures use `<<none>>`, which neither implementation sends to the
+// kernel, so they reach the duplicate-spec check on every host — SELinux
+// enabled or not. Those always run and always assert.
+
+/// `selinux_opt` type values from `<selinux/label.h>`.
+const SELABEL_OPT_VALIDATE: std::ffi::c_int = 1;
+const SELABEL_OPT_BASEONLY: std::ffi::c_int = 2;
+const SELABEL_OPT_PATH: std::ffi::c_int = 3;
+
+// ---- winner order ----------------------------------------------------------
+//
+// A policy whose specs are *not* in `fc_sort` order, so the rule that
+// picks among several matching specs decides the result: the last
+// matching regex wins whatever its prefix length, and a literal beats
+// every regex. Distribution policies are sorted, which hides a wrong
+// rule from the corpus diffs above.
+
+#[test]
+fn winner_order_matches_libselinux() {
+    use std::ffi::{c_void, CString};
+    use std::os::unix::ffi::OsStrExt;
+
+    const FC: &str = "\
+/usr/bin(/.*)?\tsystem_u:object_r:bin_t:s0
+/usr/.*\tsystem_u:object_r:usr_t:s0
+/usr/lib/.*\tsystem_u:object_r:lib_t:s0
+/opt/x\tsystem_u:object_r:lit_t:s0
+/opt/x(/.*)?\tsystem_u:object_r:regex_t:s0
+/var/a\t-d\tsystem_u:object_r:dir_t:s0
+/var/a(/.*)?\tsystem_u:object_r:any_t:s0
+/srv/(.*/)?log(/.*)?\tsystem_u:object_r:log_t:s0
+/srv/data(/.*)?\tsystem_u:object_r:data_t:s0
+/home/[^/]+\tsystem_u:object_r:home_t:s0
+/home/u\t--\tsystem_u:object_r:file_t:s0
+";
+    const S_IFREG: u32 = 0o100000;
+    const S_IFDIR: u32 = 0o040000;
+    let keys: &[(&str, u32)] = &[
+        ("/usr/bin/ls", 0),
+        ("/usr/lib/libc.so", 0),
+        ("/usr/share/x", 0),
+        ("/opt/x", 0),
+        ("/opt/x/y", 0),
+        ("/var/a", S_IFDIR),
+        ("/var/a", S_IFREG),
+        ("/var/a/b", 0),
+        ("/srv/data/log/x", 0),
+        ("/srv/a/log/x", 0),
+        ("/home/u", S_IFREG),
+        ("/home/u", S_IFDIR),
+    ];
+
+    let dir =
+        Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("winner_order-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("create scratch dir");
+    let fc = dir.join("file_contexts");
+    std::fs::write(&fc, FC).expect("write file_contexts");
+
+    static ON: u8 = 1;
+    let on = std::ptr::from_ref(&ON).cast::<c_void>();
+    let cpath = CString::new(fc.as_os_str().as_bytes()).expect("path without NUL");
+    let opts = [
+        (SELABEL_OPT_PATH, cpath.as_ptr().cast()),
+        (SELABEL_OPT_BASEONLY, on),
+    ];
+    let theirs = selinux::label::Labeler::<selinux::label::back_end::File>::new(&opts, true);
+    let ours = rsguard::LabelFile::from_bytes(FC.as_bytes()).expect("rsguard load");
+    let _ = std::fs::remove_dir_all(&dir);
+    let theirs = match theirs {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("SKIP winner_order_matches_libselinux: selabel_open failed: {e}");
+            return;
+        }
+    };
+
+    let mut diverged = Vec::new();
+    for &(key, mode) in keys {
+        let our = ours.lookup(key, mode).ok().map(|r| r.raw().to_owned());
+        let mode_opt = if mode == 0 {
+            None
+        } else {
+            selinux::FileAccessMode::new(mode)
+        };
+        let their = theirs
+            .look_up_by_path(Path::new(key), mode_opt)
+            .ok()
+            .map(|c| String::from_utf8_lossy(c.as_bytes()).into_owned());
+        eprintln!("{key} mode={mode:#o}: rsguard={our:?} libselinux={their:?}");
+        if our != their {
+            diverged.push(key);
+        }
+    }
+    assert!(diverged.is_empty(), "winner differs for {diverged:?}");
+}
+
+fn libselinux_validating_open(path: &Path, base_only: bool) -> bool {
+    use std::ffi::{c_void, CString};
+    use std::os::unix::ffi::OsStrExt;
+
+    // libselinux reads boolean options as "value is non-NULL".
+    static ON: u8 = 1;
+    let on = std::ptr::from_ref(&ON).cast::<c_void>();
+    let cpath = CString::new(path.as_os_str().as_bytes()).expect("path without NUL");
+    let mut opts = vec![
+        (SELABEL_OPT_VALIDATE, on),
+        (SELABEL_OPT_PATH, cpath.as_ptr().cast()),
+    ];
+    if base_only {
+        opts.push((SELABEL_OPT_BASEONLY, on));
+    }
+    selinux::label::Labeler::<selinux::label::back_end::File>::new(&opts, true).is_ok()
+}
+
+fn rsguard_validating_open(path: &Path, base_only: bool) -> bool {
+    rsguard::LabelFile::builder()
+        .path(path)
+        .base_only(base_only)
+        .validate(true)
+        .build()
+        .is_ok()
+}
+
+/// Write `contents` as a lone `file_contexts` in a fresh directory, run
+/// both validating loads on it, and return `(rsguard_ok, libselinux_ok)`.
+fn validate_both(name: &str, contents: &[u8]) -> (bool, bool) {
+    let dir = std::env::temp_dir().join(format!(
+        "rsguard-diff-validate-{}-{}",
+        name,
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let fc = dir.join("file_contexts");
+    std::fs::write(&fc, contents).expect("write fixture");
+    let result = (
+        rsguard_validating_open(&fc, true),
+        libselinux_validating_open(&fc, true),
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    result
+}
+
+#[test]
+fn validate_duplicate_rules_match_libselinux() {
+    let _ = env_logger::builder()
+        .is_test(true)
+        .filter_level(log::LevelFilter::Info)
+        .try_init();
+
+    // (name, expected success, file_contexts lines)
+    let cases: &[(&str, bool, &[&str])] = &[
+        ("none_only", true, &["/a <<none>>", "/b(/.*)? <<none>>"]),
+        ("literal_dup", false, &["/a <<none>>", "/a <<none>>"]),
+        (
+            "lit_kinds_distinct",
+            true,
+            &["/a -d <<none>>", "/a -- <<none>>"],
+        ),
+        (
+            "lit_all_after_kind",
+            false,
+            &["/a -d <<none>>", "/a <<none>>"],
+        ),
+        (
+            "lit_all_before_kind",
+            false,
+            &["/a <<none>>", "/a -d <<none>>"],
+        ),
+        (
+            "regex_dup",
+            false,
+            &["/r(/.*)? <<none>>", "/r(/.*)? <<none>>"],
+        ),
+        (
+            "re_kinds_distinct",
+            true,
+            &["/r(/.*)? -d <<none>>", "/r(/.*)? -- <<none>>"],
+        ),
+        (
+            "re_symlink_and_all",
+            false,
+            &["/r/.* -l <<none>>", "/r/.* <<none>>"],
+        ),
+        (
+            "re_respelled",
+            true,
+            &["/r(/.*)? <<none>>", "/r(/.+)? <<none>>"],
+        ),
+    ];
+    let mut failures = Vec::new();
+    for &(name, expected, lines) in cases {
+        let fc = lines.join("\n") + "\n";
+        let (ours, theirs) = validate_both(name, fc.as_bytes());
+        if (ours, theirs) != (expected, expected) {
+            failures.push(format!(
+                "{name}: rsguard ok={ours} libselinux ok={theirs} expected ok={expected}"
+            ));
+        }
+    }
+    let report = failures.join("\n");
+    assert!(failures.is_empty(), "validate diverged:\n{report}");
+}
+
+/// Real contexts. Without SELinux both fail (libselinux with ENOENT); with
+/// SELinux the fixture's made-up types fail and the host's own policy
+/// file must pass.
+#[test]
+fn validate_contexts_match_libselinux() {
+    let _ = env_logger::builder()
+        .is_test(true)
+        .filter_level(log::LevelFilter::Info)
+        .try_init();
+
+    let (ours, theirs) = validate_both("typed_kinds", include_bytes!("corpus/typed_kinds.fc"));
+    assert_eq!((ours, theirs), (false, false), "typed_kinds.fc");
+
+    let Some(fc_path) = find_system_file_contexts() else {
+        log::warn!("no system file_contexts found; skipping host validate diff");
+        return;
+    };
+    // Full chain, overlays included: libselinux validates them too.
+    let ours = rsguard_validating_open(&fc_path, false);
+    let theirs = libselinux_validating_open(&fc_path, false);
+    log::info!(
+        "validate {}: rsguard ok={ours} libselinux ok={theirs}",
+        fc_path.display()
+    );
+    assert_eq!(ours, theirs, "validate diverged on {}", fc_path.display());
+    if rsguard::Selinux::is_enabled() {
+        assert!(ours, "host policy file_contexts must validate");
+    }
+}
+
+/// `check_access` against libselinux's `selinux_check_access`, with the
+/// current context as source and target. The unknown class and unknown
+/// permission cases follow the policy's `deny_unknown`. libselinux
+/// reports denial and error alike as `false`, so an rsguard `Err` counts
+/// as `false`.
+#[test]
+fn check_access_matches_libselinux() {
+    if !rsguard::Selinux::is_enabled() {
+        return;
+    }
+    let ours_ctx = rsguard::SecurityContext::current().expect("current context");
+    let theirs_ctx = selinux::SecurityContext::current(/* raw = */ true).expect("current context");
+
+    // check_access reads deny_unknown from the status page, libselinux
+    // from selinuxfs; the two must agree.
+    let selinux = rsguard::Selinux::as_self().unwrap();
+    let (_, deny_from_file) = selinux.undefined_handling().expect("undefined_handling");
+    let deny_from_status = rsguard::Status::new().expect("status page").deny_unknown();
+    assert_eq!(
+        deny_from_status, deny_from_file,
+        "deny_unknown sources disagree"
+    );
+
+    let cases = [
+        ("process", "getattr"),
+        ("process", "rsguard_no_such_perm"),
+        ("rsguard_no_such_class", "read"),
+        ("file", "read"),
+        ("file", "rsguard_no_such_perm"),
+    ];
+    for (class, perm) in cases {
+        let ours = ours_ctx.check_access(&ours_ctx, class, perm);
+        let theirs = theirs_ctx
+            .check_access(&theirs_ctx, class, perm, std::ptr::null_mut())
+            .expect("selinux_check_access");
+        eprintln!("check_access({class}, {perm}): rsguard={ours:?} libselinux={theirs}");
+        assert_eq!(
+            ours.unwrap_or(false),
+            theirs,
+            "check_access({class}, {perm}) diverged (deny_unknown={deny_from_file})"
+        );
+    }
+}
+
+// libselinux's seuser lookups, declared here because the selinux crate
+// turns a NULL level (the identity fallback) into an error. libselinux
+// is linked through the selinux crate.
+extern "C" {
+    fn getseuserbyname(
+        name: *const std::ffi::c_char,
+        seuser: *mut *mut std::ffi::c_char,
+        level: *mut *mut std::ffi::c_char,
+    ) -> std::ffi::c_int;
+    fn getseuser(
+        name: *const std::ffi::c_char,
+        service: *const std::ffi::c_char,
+        seuser: *mut *mut std::ffi::c_char,
+        level: *mut *mut std::ffi::c_char,
+    ) -> std::ffi::c_int;
+}
+
+/// `(seuser, level)` from libselinux, `None` on failure.
+fn libselinux_seuser(name: &str, service: Option<&str>) -> Option<(String, Option<String>)> {
+    use std::ffi::{CStr, CString};
+    let c_name = CString::new(name).ok()?;
+    let c_service = service.map(|s| CString::new(s).unwrap());
+    let mut seuser = std::ptr::null_mut();
+    let mut level = std::ptr::null_mut();
+    // SAFETY: valid C strings and out-pointers; libselinux mallocs the
+    // results, freed below.
+    let rc = unsafe {
+        match &c_service {
+            Some(s) => getseuser(c_name.as_ptr(), s.as_ptr(), &mut seuser, &mut level),
+            None => getseuserbyname(c_name.as_ptr(), &mut seuser, &mut level),
+        }
+    };
+    if rc != 0 {
+        return None;
+    }
+    let take = |p: *mut std::ffi::c_char| {
+        (!p.is_null()).then(|| {
+            // SAFETY: a NUL-terminated string libselinux allocated.
+            let s = unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned();
+            unsafe { libc::free(p.cast()) };
+            s
+        })
+    };
+    Some((take(seuser)?, take(level)))
+}
+
+/// `getseuserbyname` / `getseuser` against libselinux for a few names
+/// and services. With the stock Fedora seusers this covers exact names,
+/// `__default__` and missing users; the VM probe in
+/// plans/2026-11-24-phase13-seusers.md reruns it with `%group` lines and
+/// a `logins/` file added.
+#[test]
+fn seuser_lookups_match_libselinux() {
+    if !rsguard::Selinux::is_enabled() {
+        return;
+    }
+    let me = std::env::var("USER").unwrap_or_else(|_| "root".into());
+    // `rsgtest` exists only while the VM probe runs, as a member of a
+    // group named in a `%group` line.
+    let names = [
+        "root",
+        me.as_str(),
+        "nobody",
+        "rsgtest",
+        "rsguard-no-such-user",
+        "",
+    ];
+    for name in names {
+        for service in [None, Some("sshd"), Some("login")] {
+            let ours = match service {
+                Some(s) => rsguard::getseuser(name, Some(s)),
+                None => rsguard::getseuserbyname(name),
+            }
+            .ok()
+            .map(|e| (e.seuser, e.level));
+            let theirs = libselinux_seuser(name, service);
+            eprintln!("{name:?} {service:?}: rsguard={ours:?} libselinux={theirs:?}");
+            assert_eq!(ours, theirs, "{name:?} {service:?}");
+        }
+    }
+}
+
+/// `compute_create_with_name` against libselinux's
+/// `security_compute_create_name` (the selinux crate's
+/// `of_labeling_decision`): a directory created by the test process in
+/// a home directory, under names a name-based `type_transition` may
+/// match and names that need encoding.
+#[test]
+fn compute_create_name_matches_libselinux() {
+    if !rsguard::Selinux::is_enabled() {
+        return;
+    }
+    let ours_s = rsguard::SecurityContext::current().expect("current context");
+    let theirs_s = selinux::SecurityContext::current(true).expect("current context");
+    let tcon = "unconfined_u:object_r:user_home_dir_t:s0";
+    let ours_t = rsguard::SecurityContext::parse(tcon).expect("parse tcon");
+    let c_tcon = std::ffi::CString::new(tcon).unwrap();
+    let theirs_t = selinux::SecurityContext::from_c_str(&c_tcon, true);
+    let ours_class = rsguard::string_to_security_class("dir").expect("dir class");
+    let theirs_class = selinux::SecurityClass::from_name("dir").expect("dir class");
+
+    let unnamed = ours_s
+        .compute_create(&ours_t, ours_class)
+        .expect("compute_create");
+    eprintln!("unnamed: {}", unnamed.raw());
+    let mut renamed = 0;
+    for name in [".ssh", ".cache", ".local", "plain", "a b", "x/y%"] {
+        let ours = ours_s
+            .compute_create_with_name(&ours_t, ours_class, name)
+            .expect("compute_create_with_name");
+        let theirs = theirs_s
+            .of_labeling_decision(&theirs_t, theirs_class, name)
+            .expect("of_labeling_decision");
+        let theirs = String::from_utf8_lossy(theirs.as_bytes()).into_owned();
+        eprintln!("{name:?}: rsguard={} libselinux={theirs}", ours.raw());
+        assert_eq!(ours.raw(), theirs, "create for {name:?} diverged");
+        if ours.raw() != unnamed.raw() {
+            renamed += 1;
+        }
+    }
+    eprintln!("{renamed} name(s) changed the result");
+}
+
+/// `default_for_se_user` against libselinux's `get_default_context`,
+/// including the failsafe fallback: `etc_t` matches no
+/// `default_contexts` line, so libselinux answers with `<user>:` + the
+/// `failsafe_context` file. (A malformed starting context, the other
+/// way into the fallback, cannot be built through the public API.)
+#[test]
+fn default_context_and_failsafe_match_libselinux() {
+    if !rsguard::Selinux::is_enabled() {
+        return;
+    }
+    let current = rsguard::SecurityContext::current().expect("current context");
+    let froms = [
+        current.raw().to_owned(),
+        "system_u:object_r:etc_t:s0".to_owned(),
+    ];
+    for user in ["unconfined_u", "staff_u", "user_u"] {
+        for from in &froms {
+            let ours = rsguard::SecurityContext::parse_raw(from)
+                .and_then(|c| c.default_for_se_user(user))
+                .map(|c| c.raw().to_owned());
+            let c_from = std::ffi::CString::new(from.as_str()).unwrap();
+            let theirs_from = selinux::SecurityContext::from_c_str(&c_from, true);
+            let theirs = selinux::SecurityContext::default_for_se_user(
+                user,
+                None,
+                None,
+                Some(&theirs_from),
+                true,
+            )
+            .map(|c| String::from_utf8_lossy(c.as_bytes()).into_owned());
+            eprintln!("{user} from {from}: rsguard={ours:?} libselinux={theirs:?}");
+            match (&ours, &theirs) {
+                (Ok(a), Ok(b)) => assert_eq!(a, b, "{user} from {from}"),
+                (Err(_), Err(_)) => {}
+                _ => panic!("{user} from {from}: one side failed: {ours:?} vs {theirs:?}"),
+            }
+        }
+    }
+}
+
+/// Every entry under `root` (root included) with its raw label, read
+/// without following symlinks.
+fn labels_under(root: &Path) -> Vec<(std::path::PathBuf, String)> {
+    use rsguard::xattr::{SelinuxXattr, Symlink};
+    let mut out = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(p) = stack.pop() {
+        let label = Symlink(&p).get_label().expect("read label");
+        out.push((p.clone(), label.raw().to_owned()));
+        if std::fs::symlink_metadata(&p).unwrap().is_dir() {
+            for e in std::fs::read_dir(&p).unwrap() {
+                stack.push(e.unwrap().path());
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// Give every entry under `root` the type `etc_t`, keeping user, role
+/// and range. Returns `false` when the policy refuses the relabel.
+fn mislabel_under(root: &Path) -> bool {
+    use rsguard::xattr::{SelinuxXattr, Symlink};
+    for (p, raw) in labels_under(root) {
+        let ctx = rsguard::SecurityContext::parse(&raw)
+            .and_then(|c| c.with_type("etc_t"))
+            .expect("build etc_t context");
+        if let Err(e) = Symlink(&p).set_label(&ctx) {
+            eprintln!("skip: cannot relabel {} to etc_t: {e}", p.display());
+            return false;
+        }
+    }
+    true
+}
+
+/// rsguard's restorecon and libselinux's `selinux_restorecon` give the
+/// same labels on a tree with a non-UTF-8 name, a symlink pointing out
+/// of the tree, and a FIFO. Both run with the default portion rule
+/// (type only) and without the sehash cache.
+#[test]
+fn restorecon_matches_libselinux() {
+    use rsguard::xattr::{SelinuxXattr, Symlink};
+    use std::os::unix::ffi::OsStrExt;
+
+    if !rsguard::Selinux::is_enabled() {
+        return;
+    }
+    let base = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("restorecon_diff-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let root = base.join("root");
+    let outside = base.join("outside");
+    std::fs::create_dir_all(root.join("sub")).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("target"), b"").unwrap();
+    std::fs::write(root.join("a"), b"").unwrap();
+    std::fs::write(root.join(std::ffi::OsStr::from_bytes(b"n\xffu")), b"").unwrap();
+    std::fs::write(root.join("sub/b"), b"").unwrap();
+    std::os::unix::fs::symlink(outside.join("target"), root.join("link")).unwrap();
+    rustix::fs::mknodat(
+        rustix::fs::CWD,
+        root.join("fifo"),
+        rustix::fs::FileType::Fifo,
+        rustix::fs::Mode::from_raw_mode(0o600),
+        0,
+    )
+    .unwrap();
+
+    let target_label = || {
+        Symlink(&outside.join("target"))
+            .get_label()
+            .unwrap()
+            .raw()
+            .to_owned()
+    };
+    let target_before = target_label();
+    let target_kept = |who: &str| {
+        let now = target_label();
+        assert_eq!(now, target_before, "{who} followed the symlink");
+    };
+
+    if !mislabel_under(&root) {
+        let _ = std::fs::remove_dir_all(&base);
+        return;
+    }
+    let label = rsguard::LabelFile::open_default().expect("open file_contexts");
+    let stats = label
+        .restorecon([&root])
+        .use_digest(false)
+        .write_digest(false)
+        .run()
+        .expect("rsguard restorecon");
+    let ours = labels_under(&root);
+    eprintln!("rsguard: {stats:?}");
+    assert_eq!(stats.errors, 0);
+    target_kept("rsguard");
+
+    // A parallel walk writes the same labels.
+    assert!(mislabel_under(&root));
+    let parallel = label
+        .restorecon([&root])
+        .use_digest(false)
+        .write_digest(false)
+        .threads(4)
+        .run()
+        .expect("rsguard restorecon, 4 threads");
+    assert_eq!(parallel.changed, stats.changed, "{parallel:?}");
+    assert_eq!(parallel.errors, 0);
+    assert_eq!(labels_under(&root), ours, "4 threads diverged from 1");
+    target_kept("rsguard, 4 threads");
+
+    assert!(mislabel_under(&root));
+    let flags = selinux::context_restore::RestoreFlags::RECURSE
+        | selinux::context_restore::RestoreFlags::SKIP_DIGEST
+        | selinux::context_restore::RestoreFlags::IGNORE_DIGEST;
+    let mut labeler =
+        selinux::label::Labeler::<selinux::label::back_end::File>::restorecon_default(true)
+            .expect("selabel_open for restorecon");
+    selinux::context_restore::ContextRestore::with_labeler(&mut labeler)
+        .restore_context_of_file_system_entry(&root, 1, flags)
+        .expect("selinux_restorecon");
+    let theirs = labels_under(&root);
+    target_kept("libselinux");
+
+    let _ = std::fs::remove_dir_all(&base);
+    for ((p, o), (_, t)) in ours.iter().zip(&theirs) {
+        eprintln!("{}: rsguard={o} libselinux={t}", p.display());
+    }
+    assert_eq!(ours, theirs, "restorecon results diverged");
+    assert!(
+        ours.iter().all(|(_, raw)| !raw.contains(":etc_t:")),
+        "some entry was not relabeled"
+    );
+}
+
+/// A policycoreutils tool by name. The tests below run libselinux
+/// through these tools rather than through the `selinux` crate:
+/// `selinux_restorecon_set_sehandle` closes the handle set before it,
+/// which a `Labeler` of another test may still own.
+fn tool(name: &str) -> Option<std::path::PathBuf> {
+    ["/usr/sbin", "/usr/bin", "/sbin"]
+        .iter()
+        .map(|d| Path::new(d).join(name))
+        .find(|p| p.exists())
+}
+
+/// rsguard skips `/proc`, which is mounted without `seclabel`, unless
+/// told not to, as libselinux does without `IGNORE_MOUNTS`.
+#[test]
+fn restorecon_skips_filesystems_without_seclabel() {
+    if !rsguard::Selinux::is_enabled() {
+        return;
+    }
+    let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").expect("read mountinfo");
+    let proc_unlabeled = mountinfo.lines().any(|l| {
+        l.split(' ').nth(4) == Some("/proc") && !l.split([' ', ',']).any(|o| o == "seclabel")
+    });
+    if !proc_unlabeled {
+        eprintln!("SKIP restorecon_skips_filesystems_without_seclabel: /proc has seclabel");
+        return;
+    }
+    let label = rsguard::LabelFile::open_default().expect("open file_contexts");
+    let run = |skip| {
+        label
+            .restorecon(["/proc"])
+            .recursive(false)
+            .dry_run(true)
+            .use_digest(false)
+            .write_digest(false)
+            .skip_non_seclabel(skip)
+            .run()
+            .expect("walk")
+    };
+    let skipped = run(true);
+    assert_eq!((skipped.examined, skipped.skipped), (0, 1), "{skipped:?}");
+    let walked = run(false);
+    assert_eq!(walked.examined, 1, "{walked:?}");
+}
+
+/// With hard-link tracking, rsguard gives each inode the same label as
+/// `setfiles` (which tracks them by default), and `conflict_error`
+/// fails where `setfiles -E` does. `x1` is a link of `x0` with its own
+/// spec; `y1` is a link of `y0` with the same spec.
+#[test]
+fn hardlink_conflicts_match_setfiles() {
+    if !rsguard::Selinux::is_enabled() {
+        return;
+    }
+    let Some(setfiles) = tool("setfiles") else {
+        eprintln!("SKIP hardlink_conflicts_match_setfiles: setfiles is not installed");
+        return;
+    };
+    let base = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("hardlink_diff-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let root = base.join("root");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("x0"), b"").unwrap();
+    std::fs::hard_link(root.join("x0"), root.join("x1")).unwrap();
+    std::fs::write(root.join("y0"), b"").unwrap();
+    std::fs::hard_link(root.join("y0"), root.join("y1")).unwrap();
+    let fc = base.join("file_contexts");
+    std::fs::write(
+        &fc,
+        format!(
+            "/.*\tsystem_u:object_r:user_tmp_t:s0\n{}/x1\tsystem_u:object_r:bin_t:s0\n",
+            root.display()
+        ),
+    )
+    .unwrap();
+    let label = rsguard::LabelFile::open(&fc).expect("load file_contexts");
+
+    let ours_run = |conflict_error| {
+        label
+            .restorecon([&root])
+            .use_digest(false)
+            .write_digest(false)
+            .track_hardlinks(true)
+            .conflict_error(conflict_error)
+            .run()
+            .expect("rsguard restorecon")
+    };
+    let theirs_run = |extra: &[&str]| {
+        let out = std::process::Command::new(&setfiles)
+            .args(extra)
+            .arg(&fc)
+            .arg(&root)
+            .output()
+            .expect("run setfiles");
+        eprintln!(
+            "setfiles {extra:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out.status.success()
+    };
+
+    for conflict_error in [false, true] {
+        if !mislabel_under(&root) {
+            let _ = std::fs::remove_dir_all(&base);
+            return;
+        }
+        let stats = ours_run(conflict_error);
+        eprintln!("rsguard conflict_error={conflict_error}: {stats:?}");
+        assert_eq!(stats.hardlink_conflicts, 1);
+        assert_eq!(stats.errors, u64::from(conflict_error));
+        let ours = labels_under(&root);
+
+        assert!(mislabel_under(&root));
+        let ok = theirs_run(if conflict_error { &["-E"] } else { &[] });
+        assert_eq!(ok, !conflict_error, "setfiles exit status");
+        let theirs = labels_under(&root);
+        for ((p, o), (_, t)) in ours.iter().zip(&theirs) {
+            eprintln!("{}: rsguard={o} setfiles={t}", p.display());
+        }
+        assert_eq!(ours, theirs, "conflict_error={conflict_error}");
+    }
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// `(directory, digest hex, matches)` for every `security.sehash` under
+/// `root`, sorted.
+fn rsguard_sehash(
+    label: &rsguard::LabelFile,
+    root: &Path,
+    input: rsguard::restorecon::SehashInput,
+) -> Vec<(std::path::PathBuf, String, bool)> {
+    let mut v: Vec<_> = label
+        .sehash_entries(root)
+        .recursive(true)
+        .sehash_input(input)
+        .run()
+        .expect("rsguard sehash scan")
+        .into_iter()
+        .map(|e| (e.path.clone(), e.digest_hex(), e.matches))
+        .collect();
+    v.sort();
+    v
+}
+
+/// The same list from `restorecon_xattr -r`.
+fn libselinux_sehash(tool: &Path, root: &Path) -> Vec<(std::path::PathBuf, String, bool)> {
+    let out = std::process::Command::new(tool)
+        .arg("-r")
+        .arg(root)
+        .output()
+        .expect("run restorecon_xattr");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let mut v: Vec<_> = String::from_utf8(out.stdout)
+        .expect("UTF-8 output")
+        .lines()
+        .map(|line| {
+            let (dir, rest) = line.split_once(" Digest: ").expect("Digest: field");
+            let (hex, result) = rest.split_once(' ').expect("result field");
+            (dir.into(), hex.to_owned(), result == "Match")
+        })
+        .collect();
+    v.sort();
+    v
+}
+
+/// The installed libselinux as `(major, minor)`, from pkg-config.
+fn libselinux_version() -> Option<(u32, u32)> {
+    let out = std::process::Command::new("pkg-config")
+        .args(["--modversion", "libselinux"])
+        .output()
+        .ok()?;
+    let text = String::from_utf8(out.stdout).ok()?;
+    let mut parts = text.trim().split('.');
+    Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
+}
+
+/// The release of the libselinux this test loads: the
+/// `RSGUARD_LIBSELINUX_VERSION` variable (`X.Y[.Z]`), which names a
+/// build loaded through `LD_LIBRARY_PATH`, else pkg-config's.
+fn loaded_libselinux_release() -> Option<(u32, u32)> {
+    match std::env::var("RSGUARD_LIBSELINUX_VERSION") {
+        Ok(v) => {
+            let mut parts = v.trim().split('.');
+            Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
+        }
+        Err(_) => libselinux_version(),
+    }
+}
+
+/// libselinux's `selabel_open` on `fc` alone (`BASEONLY`).
+fn file_labeler(name: &str, fc: &[u8]) -> selinux::label::Labeler<selinux::label::back_end::File> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("labeler-{name}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("create scratch dir");
+    let path = dir.join("file_contexts");
+    std::fs::write(&path, fc).expect("write file_contexts");
+    static ON: u8 = 1;
+    let on = std::ptr::from_ref(&ON).cast::<c_void>();
+    let cpath = CString::new(path.as_os_str().as_bytes()).expect("path without NUL");
+    let opts = [
+        (SELABEL_OPT_PATH, cpath.as_ptr().cast()),
+        (SELABEL_OPT_BASEONLY, on),
+    ];
+    let labeler = selinux::label::Labeler::<selinux::label::back_end::File>::new(&opts, true);
+    let _ = std::fs::remove_dir_all(&dir);
+    labeler.expect("selabel_open")
+}
+
+/// libselinux's `selabel_open` on `fc`, with `siblings` as
+/// `file_contexts.<suffix>` (`local`, `subs`, ...).
+fn file_labeler_with(
+    name: &str,
+    fc: &[u8],
+    siblings: &[(&str, &[u8])],
+) -> selinux::label::Labeler<selinux::label::back_end::File> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("labeler-{name}-{}", std::process::id()));
+    let path = write_with_siblings(&dir, fc, siblings);
+    let cpath = CString::new(path.as_os_str().as_bytes()).expect("path without NUL");
+    let opts = [(SELABEL_OPT_PATH, cpath.as_ptr().cast())];
+    let labeler = selinux::label::Labeler::<selinux::label::back_end::File>::new(&opts, true);
+    let _ = std::fs::remove_dir_all(&dir);
+    labeler.expect("selabel_open")
+}
+
+/// Write `fc` as `dir/file_contexts` and each sibling as
+/// `dir/file_contexts.<suffix>`; returns the `file_contexts` path.
+fn write_with_siblings(dir: &Path, fc: &[u8], siblings: &[(&str, &[u8])]) -> std::path::PathBuf {
+    std::fs::create_dir_all(dir).expect("create scratch dir");
+    let path = dir.join("file_contexts");
+    std::fs::write(&path, fc).expect("write file_contexts");
+    for (suffix, data) in siblings {
+        std::fs::write(dir.join(format!("file_contexts.{suffix}")), data)
+            .unwrap_or_else(|e| panic!("write file_contexts.{suffix}: {e}"));
+    }
+    path
+}
+
+/// rsguard's load of `fc` with `siblings` as `file_contexts.<suffix>`.
+fn rsguard_with(name: &str, fc: &[u8], siblings: &[(&str, &[u8])]) -> rsguard::LabelFile {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("rsguard-{name}-{}", std::process::id()));
+    let path = write_with_siblings(&dir, fc, siblings);
+    let label = rsguard::LabelFile::builder()
+        .path(&path)
+        .build()
+        .expect("rsguard load");
+    let _ = std::fs::remove_dir_all(&dir);
+    label
+}
+
+/// The [`SehashInput`](rsguard::restorecon::SehashInput) of the loaded
+/// libselinux. The release comes from `RSGUARD_LIBSELINUX_VERSION` when
+/// it is set, for a build loaded through `LD_LIBRARY_PATH` that
+/// pkg-config does not see, and from pkg-config otherwise. `None` when
+/// neither names a release rsguard knows.
+///
+/// Panics when the loaded library contradicts the release: 3.8 to 3.10
+/// are the only releases whose partial lookup of `/a` misses the spec
+/// of `/a/b/c` (33930961 added it in 3.11).
+fn libselinux_sehash_input() -> Option<rsguard::restorecon::SehashInput> {
+    use rsguard::restorecon::SehashInput;
+    let (major, minor) = loaded_libselinux_release()?;
+    let release = format!("{major}.{minor}");
+    let input = SehashInput::for_release(major, minor)?;
+    let probe = file_labeler("probe", b"/a/b/c\tsystem_u:object_r:etc_t:s0\n");
+    let misses_children = libselinux_partial_digest(&probe, "/a").is_empty();
+    assert_eq!(
+        misses_children,
+        matches!(input, SehashInput::V3_8 | SehashInput::V3_9),
+        "the loaded libselinux does not behave like {release}; \
+         set RSGUARD_LIBSELINUX_VERSION to the release LD_LIBRARY_PATH loads"
+    );
+    Some(input)
+}
+
+extern "C" {
+    fn selabel_get_digests_all_partial_matches(
+        rec: *const c_void,
+        key: *const std::ffi::c_char,
+        calculated_digest: *mut *mut u8,
+        xattr_digest: *mut *mut u8,
+        digest_len: *mut usize,
+    ) -> bool;
+}
+
+use std::ffi::c_void;
+
+/// libselinux's partial-match digest of `key`; empty when no spec can
+/// match below it. Called directly because the `selinux` crate's
+/// wrapper fails on the `errno` that reading the key's xattr leaves.
+fn libselinux_partial_digest(
+    labeler: &selinux::label::Labeler<selinux::label::back_end::File>,
+    key: &str,
+) -> Vec<u8> {
+    let ckey = std::ffi::CString::new(key).expect("key without NUL");
+    let mut calculated: *mut u8 = std::ptr::null_mut();
+    let mut stored: *mut u8 = std::ptr::null_mut();
+    let mut len = 0usize;
+    // SAFETY: the handle is live for the call; the two buffers are
+    // allocated by libselinux with `len` bytes each, or left null.
+    unsafe {
+        selabel_get_digests_all_partial_matches(
+            labeler.as_ptr().cast(),
+            ckey.as_ptr(),
+            &mut calculated,
+            &mut stored,
+            &mut len,
+        );
+        let out = if calculated.is_null() {
+            Vec::new()
+        } else {
+            std::slice::from_raw_parts(calculated, len).to_vec()
+        };
+        libc::free(calculated.cast());
+        libc::free(stored.cast());
+        out
+    }
+}
+
+/// rsguard reads a `file_contexts.subs` the way libselinux does: extra
+/// tokens after the alias are ignored, `\v` separates tokens, a line
+/// stops at a NUL, a one-token line and a comment are skipped, and a
+/// path that is not UTF-8 is kept as bytes. It applies them the same
+/// way too: the later of two lines with one source wins, `subs_dist`
+/// rewrites the result of `subs`, and a `/` destination does not double
+/// the following slash.
+///
+/// Up to 3.10, libselinux read on past a NUL that ended the first
+/// token, so `/nul\0 /srv/data` still gave an alias; 3.11 (e3c562f6)
+/// and rsguard skip that line.
+#[test]
+fn subs_aliases_match_libselinux() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let fc = b"/.*\tsystem_u:object_r:default_t:s0\n\
+               /var/log(/.*)?\tsystem_u:object_r:var_log_t:s0\n\
+               /srv/data(/.*)?\tsystem_u:object_r:etc_t:s0\n";
+    let subs: &[u8] = b"/a /var/log\n\
+        \t /b\t/srv/data # a comment after the alias\n\
+        /c\x0b/var/log more tokens\n\
+        # /d /var/log\n\
+        /e\n\
+        /l\xffgs /var/log\n\
+        /nul\0 /srv/data\n\
+        /root /\n\
+        /dup /var/log\n\
+        /dup /srv/data\n\
+        /chain /x\n\
+        /last /srv/data";
+    // `subs_dist` applies to the result of `subs`.
+    let subs_dist: &[u8] = b"/x /var/log\n";
+    let siblings = [("subs", subs), ("subs_dist", subs_dist)];
+    let theirs = file_labeler_with("subs", fc, &siblings);
+    let ours = rsguard_with("subs", fc, &siblings);
+
+    let mut diverged = Vec::new();
+    for key in [
+        &b"/a/x"[..],
+        b"/b/x",
+        b"/c/x",
+        b"/d/x",
+        b"/e/x",
+        b"/l\xffgs/x",
+        b"/nul/x",
+        b"/root/var/log/m",
+        b"/dup/x",
+        b"/chain/x",
+        b"/x/y",
+        b"/last/x",
+    ] {
+        let path = Path::new(OsStr::from_bytes(key));
+        let our = ours.lookup(path, 0).ok().map(|r| r.raw().to_owned());
+        let their = theirs
+            .look_up_by_path(path, None)
+            .ok()
+            .map(|c| String::from_utf8_lossy(c.as_bytes()).into_owned());
+        // libselinux 3.8 alone stored a file's aliases in file order
+        // (4d436e4b); 3.9 restored the last-line-first order
+        // (b1802386) that earlier releases and rsguard use.
+        if key == b"/dup/x" && loaded_libselinux_release() == Some((3, 8)) {
+            assert_eq!(our.as_deref(), Some("system_u:object_r:etc_t:s0"));
+            assert_eq!(their.as_deref(), Some("system_u:object_r:var_log_t:s0"));
+            continue;
+        }
+        if key == b"/nul/x" {
+            let Some(release) = loaded_libselinux_release() else {
+                continue;
+            };
+            assert_eq!(our.as_deref(), Some("system_u:object_r:default_t:s0"));
+            if release < (3, 11) {
+                assert_eq!(their.as_deref(), Some("system_u:object_r:etc_t:s0"));
+                continue;
+            }
+        }
+        if our != their {
+            diverged.push((String::from_utf8_lossy(key).into_owned(), our, their));
+        }
+    }
+    assert!(diverged.is_empty(), "{diverged:?}");
+}
+
+/// A regex matches the whole key as `^(?:re)$`, libselinux 3.12's
+/// anchoring (c42116d3). Up to 3.11 libselinux compiled `^re$`, so the
+/// branches of a top-level `|` were anchored at one end only: `/abc`
+/// and `/x/b` matched `/a|/b` there. An escaped `\$` ends the key in
+/// every release.
+#[test]
+fn regex_anchoring_matches_libselinux_3_12() {
+    let fc = b"/.*\tsystem_u:object_r:default_t:s0\n\
+               /a|/b\tsystem_u:object_r:etc_t:s0\n\
+               /foo.*\\$\tsystem_u:object_r:var_log_t:s0\n";
+    let theirs = file_labeler("anchoring", fc);
+    let ours = rsguard_with("anchoring", fc, &[]);
+    let release = loaded_libselinux_release();
+    for key in ["/a", "/b", "/abc", "/x/b", "/fooX$", "/fooX$Y"] {
+        let our = ours.lookup(key, 0).ok().map(|r| r.raw().to_owned());
+        let their = theirs
+            .look_up_by_path(Path::new(key), None)
+            .ok()
+            .map(|c| String::from_utf8_lossy(c.as_bytes()).into_owned());
+        let before_3_12 = release.is_some_and(|r| r < (3, 12));
+        if before_3_12 && matches!(key, "/abc" | "/x/b") {
+            assert_eq!(
+                our.as_deref(),
+                Some("system_u:object_r:default_t:s0"),
+                "{key}"
+            );
+            assert_eq!(
+                their.as_deref(),
+                Some("system_u:object_r:etc_t:s0"),
+                "{key}"
+            );
+        } else {
+            assert_eq!(our, their, "{key}");
+        }
+    }
+}
+
+/// rsguard's partial-match digest, computed with the loaded
+/// libselinux's input ([`libselinux_sehash_input`]) and hash length,
+/// equals libselinux's `selabel_get_digests_all_partial_matches` for
+/// every directory key of the corpus policies. SELinux need not be
+/// enabled. To check another release, build it and run this with
+/// `LD_LIBRARY_PATH` pointing at the build and
+/// `RSGUARD_LIBSELINUX_VERSION` naming it.
+#[test]
+fn partial_match_digests_match_libselinux() {
+    use rsguard::restorecon::{SehashAlgorithm, SehashFormat};
+    let Some(input) = libselinux_sehash_input() else {
+        eprintln!(
+            "SKIP partial_match_digests_match_libselinux: libselinux {:?} is not a \
+             release rsguard knows",
+            std::env::var("RSGUARD_LIBSELINUX_VERSION")
+                .ok()
+                .or_else(|| libselinux_version().map(|v| format!("{}.{}", v.0, v.1)))
+        );
+        return;
+    };
+    eprintln!("comparing digests with libselinux's input {input:?}");
+    let compare = |name: &str,
+                   theirs: &selinux::label::Labeler<selinux::label::back_end::File>,
+                   ours: &rsguard::LabelFile,
+                   keys: &[&str]| {
+        let mut diverged = Vec::new();
+        let mut compared = 0;
+        for key in keys {
+            let their = libselinux_partial_digest(theirs, key);
+            let algorithm = SehashAlgorithm::of_len(their.len()).unwrap_or_default();
+            let our = ours
+                .partial_match_digest(key, SehashFormat::new(input, algorithm))
+                .expect("rsguard digest");
+            compared += usize::from(!their.is_empty());
+            if our != their {
+                diverged.push((key, our, their));
+            }
+        }
+        assert!(diverged.is_empty(), "{name}: {diverged:?}");
+        compared
+    };
+    let fc = include_bytes!("corpus/sehash_inputs.fc");
+    let local = include_bytes!("corpus/sehash_inputs.fc.local");
+    let compared = compare(
+        "sehash_inputs",
+        &file_labeler_with("sehash_inputs", fc, &[("local", local)]),
+        &rsguard_with("sehash_inputs", fc, &[("local", local)]),
+        &[
+            "/",
+            "/a",
+            "/a/b",
+            "/e",
+            "/n",
+            "/n/m",
+            "/n/m/x",
+            "/q",
+            "/x",
+            "/x/y",
+            "/x/z",
+            "/x/w",
+            "/nonexistent",
+        ],
+    );
+    assert!(compared >= 5, "only {compared} keys had a digest");
+    const KEYS: &[&str] = &[
+        "/",
+        "/bin",
+        "/dev",
+        "/etc",
+        "/etc/selinux",
+        "/home",
+        "/home/jeff",
+        "/opt",
+        "/root",
+        "/sys",
+        "/tmp",
+        "/usr",
+        "/usr/bin",
+        "/usr/lib",
+        "/usr/share",
+        "/var",
+        "/var/log",
+        "/var/lib",
+        "/data",
+        "/system",
+        "/vendor",
+        "/nonexistent",
+    ];
+    for (name, fc) in [
+        (
+            "representative",
+            &include_bytes!("corpus/representative.fc")[..],
+        ),
+        ("typed_kinds", &include_bytes!("corpus/typed_kinds.fc")[..]),
+    ] {
+        let theirs = file_labeler(name, fc);
+        let ours = rsguard::LabelFile::from_bytes(fc).expect("rsguard load");
+        compare(name, &theirs, &ours, KEYS);
+    }
+}
+
+/// `set_enforcing` flips the kernel's mode, which libselinux's
+/// `security_getenforce` and the status page then report, and
+/// `load_policy` loads the running policy again, which the status page
+/// counts. Without root both writes fail and change nothing.
+#[test]
+fn setenforce_and_load_policy_as_root() {
+    let Ok(selinux) = rsguard::Selinux::as_self() else {
+        return;
+    };
+    let before = selinux.is_enforcing().expect("read enforce");
+    let libselinux_mode = || selinux::current_mode() == selinux::SELinuxMode::Enforcing;
+    assert_eq!(libselinux_mode(), before);
+
+    if !rustix::process::geteuid().is_root() {
+        assert!(selinux.set_enforcing(before).is_err(), "a non-root write");
+        assert!(selinux.load_policy(b"").is_err(), "a non-root load");
+        assert_eq!(selinux.is_enforcing().unwrap(), before);
+        eprintln!("SKIP setenforce_and_load_policy_as_root: checked the refusals only");
+        return;
+    }
+
+    // Put the mode back even if an assertion below fails.
+    struct Restore<'a>(&'a rsguard::Selinux, bool);
+    impl Drop for Restore<'_> {
+        fn drop(&mut self) {
+            self.0
+                .set_enforcing(self.1)
+                .expect("restore the enforcing mode");
+        }
+    }
+    let _restore = Restore(selinux, before);
+
+    selinux.set_enforcing(!before).expect("set_enforcing");
+    assert_eq!(selinux.is_enforcing().unwrap(), !before);
+    assert_eq!(libselinux_mode(), !before);
+    let status = rsguard::Status::new().expect("status page");
+    assert_eq!(status.is_enforcing(), !before);
+    selinux.set_enforcing(before).expect("set_enforcing back");
+    assert_eq!(libselinux_mode(), before);
+
+    let policy = std::fs::read(selinux.current_policy_path()).expect("read the running policy");
+    let loads = status.policy_load_count();
+    selinux.load_policy(&policy).expect("load_policy");
+    assert_eq!(status.policy_load_count(), loads + 1);
+    assert!(selinux.load_policy(b"not a policy").is_err());
+    assert_eq!(status.policy_load_count(), loads + 1);
+}
+
+/// rsguard and libselinux agree on `security.sehash` values in both
+/// directions when rsguard uses libselinux's format: each lists the
+/// other's values as matching. Values of the other hash length (SHA-1
+/// upstream, SHA-256 on Fedora) are read by rsguard and ignored by
+/// libselinux. Writing the xattr needs `CAP_SYS_ADMIN`;
+/// `scripts/fedora-vm/test.sh` runs the `_as_root` tests with sudo.
+#[test]
+fn sehash_digests_interoperate_as_root() {
+    use rsguard::restorecon::{SehashAlgorithm, SehashDelete, SehashFormat, SehashRemoval};
+
+    if !rsguard::Selinux::is_enabled() {
+        return;
+    }
+    if !rustix::process::geteuid().is_root() {
+        eprintln!("SKIP sehash_digests_interoperate_as_root: needs root");
+        return;
+    }
+    let (Some(restorecon), Some(xattr_tool)) = (tool("restorecon"), tool("restorecon_xattr"))
+    else {
+        eprintln!("SKIP sehash_digests_interoperate_as_root: policycoreutils is not installed");
+        return;
+    };
+    let Some(input) = libselinux_sehash_input() else {
+        eprintln!("SKIP sehash_digests_interoperate_as_root: unknown libselinux release");
+        return;
+    };
+    let base =
+        Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("sehash_diff-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let root = base.join("root");
+    std::fs::create_dir_all(root.join("a/b")).unwrap();
+    std::fs::create_dir_all(root.join("c")).unwrap();
+    std::fs::write(root.join("f"), b"").unwrap();
+    std::fs::write(root.join("a/g"), b"").unwrap();
+    let label = rsguard::LabelFile::open_default().expect("open file_contexts");
+    let remove_all = || {
+        let removed = label
+            .sehash_entries(&root)
+            .recursive(true)
+            .delete(SehashDelete::All)
+            .run()
+            .unwrap();
+        assert_eq!(removed.len(), 4, "{removed:?}");
+        assert!(removed
+            .iter()
+            .all(|e| matches!(e.removal, SehashRemoval::Deleted)));
+        assert!(rsguard_sehash(&label, &root, input).is_empty());
+        assert!(libselinux_sehash(&xattr_tool, &root).is_empty());
+    };
+
+    // libselinux writes; rsguard computes the same values.
+    let out = std::process::Command::new(&restorecon)
+        .arg("-RD")
+        .arg(&root)
+        .output()
+        .expect("run restorecon");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let verdicts = |list: &[(std::path::PathBuf, String, bool)]| -> Vec<bool> {
+        list.iter().map(|e| e.2).collect()
+    };
+
+    let theirs = libselinux_sehash(&xattr_tool, &root);
+    assert_eq!(theirs.len(), 4, "{theirs:?}");
+    assert!(theirs.iter().all(|e| e.2), "{theirs:?}");
+    let algorithm = SehashAlgorithm::of_len(theirs[0].1.len() / 2).expect("digest length");
+    let other = match algorithm {
+        SehashAlgorithm::Sha1 => SehashAlgorithm::Sha256,
+        _ => SehashAlgorithm::Sha1,
+    };
+    let format = SehashFormat::new(input, algorithm);
+    eprintln!("libselinux {:?} writes {format:?}", libselinux_version());
+    let ours = rsguard_sehash(&label, &root, input);
+    assert_eq!(ours, theirs);
+
+    // rsguard set to the other hash still reads libselinux's values.
+    let stats = label
+        .restorecon([&root])
+        .sehash_format(format.with_algorithm(other))
+        .run()
+        .expect("rsguard restorecon");
+    assert_eq!(
+        (stats.examined, stats.digest_skipped_trees),
+        (0, 1),
+        "{stats:?}"
+    );
+
+    // rsguard writes with libselinux's format; libselinux lists the
+    // values as matching.
+    remove_all();
+    let stats = label
+        .restorecon([&root])
+        .sehash_format(format)
+        .run()
+        .expect("rsguard restorecon");
+    assert_eq!((stats.errors, stats.digest_written), (0, 4), "{stats:?}");
+    let ours = rsguard_sehash(&label, &root, input);
+    assert_eq!(verdicts(&ours), [true; 4], "{ours:?}");
+    let theirs = libselinux_sehash(&xattr_tool, &root);
+    assert_eq!(theirs, ours);
+
+    // libselinux's restorecon -D skips the tree rsguard marked: a file
+    // labeled wrongly below it stays so until restorecon runs without
+    // the digest.
+    let label_of = |p: &Path| {
+        let mut buf = [0u8; 256];
+        let n = rustix::fs::lgetxattr(p, "security.selinux", &mut buf).expect("read label");
+        buf[..n].to_vec()
+    };
+    let probe = root.join("a/g");
+    let right = label_of(&probe);
+    let wrong = label_of(Path::new("/etc"));
+    assert_ne!(right, wrong);
+    let set_label = |ctx: &[u8]| {
+        rustix::fs::lsetxattr(
+            &probe,
+            "security.selinux",
+            ctx,
+            rustix::fs::XattrFlags::empty(),
+        )
+        .expect("set label")
+    };
+    let run_restorecon = |args: &str| {
+        let out = std::process::Command::new(&restorecon)
+            .arg(args)
+            .arg(&root)
+            .output()
+            .expect("run restorecon");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    set_label(&wrong);
+    run_restorecon("-RD");
+    assert_eq!(
+        label_of(&probe),
+        wrong,
+        "restorecon -D did not skip the tree"
+    );
+    // Without -F restorecon changes the type and keeps the user.
+    let type_of = |ctx: &[u8]| {
+        let ctx = String::from_utf8_lossy(ctx).into_owned();
+        ctx.split(':').nth(2).unwrap_or_default().to_owned()
+    };
+    run_restorecon("-R");
+    assert_eq!(type_of(&label_of(&probe)), type_of(&right));
+
+    // A stale value is reported, and removed alone.
+    let stale = root.join("a");
+    rustix::fs::setxattr(
+        &stale,
+        "security.sehash",
+        &vec![0u8; algorithm.digest_len()],
+        rustix::fs::XattrFlags::empty(),
+    )
+    .expect("write a stale sehash");
+    let ours = rsguard_sehash(&label, &root, input);
+    assert_eq!(
+        ours.iter()
+            .filter(|e| !e.2)
+            .map(|e| &e.0)
+            .collect::<Vec<_>>(),
+        [&stale]
+    );
+    let theirs = libselinux_sehash(&xattr_tool, &root);
+    assert_eq!(theirs, ours);
+    let pruned = label
+        .sehash_entries(&root)
+        .recursive(true)
+        .delete(SehashDelete::NonMatching)
+        .sehash_input(input)
+        .run()
+        .unwrap();
+    let deleted: Vec<_> = pruned
+        .iter()
+        .filter(|e| matches!(e.removal, SehashRemoval::Deleted))
+        .map(|e| &e.path)
+        .collect();
+    assert_eq!(deleted, [&stale]);
+    assert_eq!(rsguard_sehash(&label, &root, input).len(), 3);
+
+    // With the other hash, libselinux ignores the values and rsguard
+    // reads them as current.
+    let removed = label
+        .sehash_entries(&root)
+        .recursive(true)
+        .delete(SehashDelete::All)
+        .run()
+        .unwrap();
+    assert_eq!(removed.len(), 3);
+    let stats = label
+        .restorecon([&root])
+        .sehash_format(format.with_algorithm(other))
+        .run()
+        .expect("rsguard restorecon");
+    assert_eq!(stats.digest_written, 4, "{stats:?}");
+    let ours = rsguard_sehash(&label, &root, input);
+    assert_eq!(ours.len(), 4, "{ours:?}");
+    assert!(ours
+        .iter()
+        .all(|e| e.2 && e.1.len() == other.digest_len() * 2));
+    assert!(libselinux_sehash(&xattr_tool, &root).is_empty());
+    let stats = label
+        .restorecon([&root])
+        .sehash_format(format)
+        .run()
+        .expect("rsguard restorecon");
+    assert_eq!(stats.digest_skipped_trees, 1, "{stats:?}");
+    remove_all();
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+// ---- x_contexts and sepgsql_contexts ---------------------------------------
+
+/// libselinux's `selabel_open` of backend `B` on `contents`, or on the
+/// policy's default file when `contents` is `None`.
+fn object_labeler<B: selinux::label::back_end::BackEnd>(
+    name: &str,
+    contents: Option<&[u8]>,
+) -> selinux::errors::Result<selinux::label::Labeler<B>> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let Some(contents) = contents else {
+        return selinux::label::Labeler::<B>::new(&[], true);
+    };
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("labeler-{name}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("create scratch dir");
+    let path = dir.join(name);
+    std::fs::write(&path, contents).expect("write contexts file");
+    let cpath = CString::new(path.as_os_str().as_bytes()).expect("path without NUL");
+    let opts = [(SELABEL_OPT_PATH, cpath.as_ptr().cast())];
+    let labeler = selinux::label::Labeler::<B>::new(&opts, true);
+    let _ = std::fs::remove_dir_all(&dir);
+    labeler
+}
+
+fn libselinux_object_lookup<B: selinux::label::back_end::BackEnd>(
+    labeler: &selinux::label::Labeler<B>,
+    kind: i32,
+    key: &str,
+) -> Option<String> {
+    let key = std::ffi::CString::new(key).ok()?;
+    labeler
+        .look_up(&key, kind)
+        .ok()
+        .map(|c| String::from_utf8_lossy(c.as_bytes()).into_owned())
+}
+
+/// Keys that each pattern of `contents` should match, and some that
+/// none should: the pattern itself, with its wildcards filled in, and
+/// cut short.
+fn object_keys(contents: &[u8]) -> Vec<String> {
+    let mut keys: Vec<String> = ["", "*", "?", "unlisted", "a.b.c", "x/y", "\\"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    for line in String::from_utf8_lossy(contents).lines() {
+        let Some(pattern) = line.split_whitespace().nth(1) else {
+            continue;
+        };
+        let mut filled = String::new();
+        let mut chars = pattern.chars();
+        while let Some(c) = chars.next() {
+            match c {
+                '*' => filled.push_str("abc"),
+                '?' => filled.push('q'),
+                '\\' => filled.extend(chars.next()),
+                '[' => {
+                    let set: String = chars.by_ref().take_while(|&c| c != ']').collect();
+                    filled.extend(set.chars().find(|c| !"!^".contains(*c)));
+                }
+                c => filled.push(c),
+            }
+        }
+        let short: String = filled.chars().take(filled.chars().count() / 2).collect();
+        keys.extend([pattern.to_owned(), filled, short]);
+    }
+    keys.sort();
+    keys.dedup();
+    keys
+}
+
+/// Compare every kind (by its `selabel_lookup` type) and key; returns
+/// the number of lookups that found a context.
+fn compare_object_lookups<B: selinux::label::back_end::BackEnd>(
+    what: &str,
+    theirs: &selinux::label::Labeler<B>,
+    kinds: impl IntoIterator<Item = i32>,
+    ours: impl Fn(i32, &str) -> Option<String>,
+    keys: &[String],
+) -> usize {
+    let mut found = 0;
+    let mut diverged = Vec::new();
+    for kind in kinds {
+        for key in keys {
+            let our = ours(kind, key);
+            let their = libselinux_object_lookup(theirs, kind, key);
+            found += usize::from(their.is_some());
+            if our != their {
+                diverged.push(format!(
+                    "{kind} {key:?}: rsguard={our:?} libselinux={their:?}"
+                ));
+            }
+        }
+    }
+    assert!(diverged.is_empty(), "{what}: {diverged:#?}");
+    found
+}
+
+const X_CONTEXTS: &[u8] = b"# comment\n\
+    \x20  # indented comment\n\
+    property WM_NAME system_u:object_r:wm_name_t:s0\n\
+    property _NET_WM_* system_u:object_r:net_wm_t:s0 trailing fields\n\
+    property WM_[A-C]* system_u:object_r:wm_range_t:s0\n\
+    property CUT_[!0-9]? system_u:object_r:cut_t:s0\n\
+    property a#b system_u:object_r:hash_t:s0\n\
+    property \\* system_u:object_r:star_t:s0\n\
+    property * system_u:object_r:x_default_t:s0\n\
+    property WM_CLASS system_u:object_r:never_t:s0\n\
+    property missing_context\n\
+    bogus WM_NAME system_u:object_r:bogus_t:s0\n\
+    extension SELinux system_u:object_r:selinux_ext_t:s0\n\
+    extension * system_u:object_r:unknown_ext_t:s0\n\
+    client\x0b*\x0bsystem_u:object_r:remote_t:s0\n\
+    event X11:Key* system_u:object_r:input_event_t:s0\n\
+    event [[:upper:]]* system_u:object_r:upper_event_t:s0\n\
+    selection PRIMARY system_u:object_r:primary_t:s0\n\
+    poly_property WM_* system_u:object_r:poly_t:s0\n\
+    poly_selection * system_u:object_r:poly_sel_t:s0\n";
+
+const SEPGSQL_CONTEXTS: &[u8] = b"# sepgsql_contexts\n\
+    db_database template1 system_u:object_r:sepgsql_db_t:s0 # trailing comment\n\
+    db_database * system_u:object_r:sepgsql_db_t:s0\n\
+    db_schema *.pg_catalog system_u:object_r:sepgsql_sys_schema_t:s0\n\
+    db_schema *.* system_u:object_r:sepgsql_schema_t:s0\n\
+    db_table *.pg_catalog.* system_u:object_r:sepgsql_sysobj_t:s0\n\
+    db_table *.*.secret_? system_u:object_r:sepgsql_secret_table_t:s0\n\
+    db_table *.*.* system_u:object_r:sepgsql_table_t:s0\n\
+    db_column *.pg_catalog.*.* system_u:object_r:sepgsql_sysobj_t:s0\n\
+    db_column a b c d\n\
+    db_view only_two\n\
+    db_view v#x system_u:object_r:cut_t:s0\n\
+    db_bogus * system_u:object_r:bogus_t:s0\n\
+    db_sequence *.*.* system_u:object_r:sepgsql_seq_t:s0\n\
+    db_procedure *.*.* system_u:object_r:sepgsql_proc_exec_t:s0\n\
+    db_blob * system_u:object_r:sepgsql_blob_t:s0\n\
+    db_tuple * system_u:object_r:sepgsql_table_t:s0\n\
+    db_language sql system_u:object_r:sepgsql_safe_lang_t:s0\n\
+    db_language * system_u:object_r:sepgsql_lang_t:s0\n\
+    db_exception * system_u:object_r:sepgsql_exception_t:s0\n\
+    db_datatype * system_u:object_r:sepgsql_datatype_t:s0\n";
+
+/// `XContexts` and `DbContexts` return libselinux's `selabel_lookup_raw`
+/// result for every kind and probe key, on synthetic files and, where
+/// the policy ships them, on the default ones. `selabel_open` of these
+/// backends does not need SELinux enabled.
+#[test]
+fn object_context_lookups_match_libselinux() {
+    use rsguard::object_contexts::{DbContexts, DbObjectKind, XContexts, XObjectKind};
+    use selinux::label::back_end::{DB, X};
+
+    let mut keys = object_keys(X_CONTEXTS);
+    keys.extend([
+        "WM_B".into(),
+        "CUT_xy".into(),
+        "CUT_1y".into(),
+        "X11:KeyPress".into(),
+    ]);
+    let theirs = object_labeler::<X>("x_contexts", Some(X_CONTEXTS)).expect("selabel_open X");
+    let compare_x = |what: &str, ours: &XContexts, theirs: &selinux::label::Labeler<X>, keys| {
+        let kind = |t| {
+            *XObjectKind::ALL
+                .iter()
+                .find(|k| k.selabel_type() == t)
+                .unwrap()
+        };
+        compare_object_lookups(
+            what,
+            theirs,
+            XObjectKind::ALL.iter().map(|k| k.selabel_type()),
+            |t, key| ours.lookup(kind(t), key).map(str::to_owned),
+            keys,
+        )
+    };
+    let compare_db = |what: &str, ours: &DbContexts, theirs: &selinux::label::Labeler<DB>, keys| {
+        let kind = |t| {
+            *DbObjectKind::ALL
+                .iter()
+                .find(|k| k.selabel_type() == t)
+                .unwrap()
+        };
+        compare_object_lookups(
+            what,
+            theirs,
+            DbObjectKind::ALL.iter().map(|k| k.selabel_type()),
+            |t, key| ours.lookup(kind(t), key).map(str::to_owned),
+            keys,
+        )
+    };
+
+    let ours = XContexts::from_bytes(X_CONTEXTS);
+    let found = compare_x("x_contexts", &ours, &theirs, &keys);
+    eprintln!("x_contexts: {} keys, {found} found", keys.len());
+
+    let mut keys = object_keys(SEPGSQL_CONTEXTS);
+    keys.extend(["postgres.public.secret_1".into(), "v".into(), "c".into()]);
+    let theirs =
+        object_labeler::<DB>("sepgsql_contexts", Some(SEPGSQL_CONTEXTS)).expect("selabel_open DB");
+    let ours = DbContexts::from_bytes(SEPGSQL_CONTEXTS);
+    let found = compare_db("sepgsql_contexts", &ours, &theirs, &keys);
+    eprintln!("sepgsql_contexts: {} keys, {found} found", keys.len());
+
+    // The policy's own files, when it ships them.
+    match (
+        XContexts::open_default(),
+        object_labeler::<X>("default", None),
+    ) {
+        (Ok(ours), Ok(theirs)) => {
+            let path = ours.path().expect("opened from a file").to_owned();
+            let keys = object_keys(&std::fs::read(&path).unwrap());
+            let found = compare_x("default x_contexts", &ours, &theirs, &keys);
+            eprintln!(
+                "{}: {} specs, {} keys, {found} found",
+                path.display(),
+                ours.len(),
+                keys.len()
+            );
+        }
+        (Err(e), Err(_)) => eprintln!("SKIP default x_contexts: {e}"),
+        (ours, theirs) => panic!(
+            "default x_contexts: rsguard {:?}, libselinux {:?}",
+            ours.map(|o| o.len()),
+            theirs.map(|_| ())
+        ),
+    }
+    match (
+        DbContexts::open_default(),
+        object_labeler::<DB>("default", None),
+    ) {
+        (Ok(ours), Ok(theirs)) => {
+            let path = ours.path().expect("opened from a file").to_owned();
+            let keys = object_keys(&std::fs::read(&path).unwrap());
+            let found = compare_db("default sepgsql_contexts", &ours, &theirs, &keys);
+            eprintln!(
+                "{}: {} specs, {} keys, {found} found",
+                path.display(),
+                ours.len(),
+                keys.len()
+            );
+        }
+        (Err(e), Err(_)) => eprintln!("SKIP default sepgsql_contexts: {e}"),
+        (ours, theirs) => panic!(
+            "default sepgsql_contexts: rsguard {:?}, libselinux {:?}",
+            ours.map(|o| o.len()),
+            theirs.map(|_| ())
+        ),
+    }
+}

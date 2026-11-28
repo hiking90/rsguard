@@ -1,0 +1,27 @@
+##########################
+# Excerpt of AOSP system/sepolicy private/property_contexts (public
+# domain), plus two malformed lines at the end. Used by
+# tests/android_contexts.rs.
+#
+debug.                  u:object_r:debug_prop:s0
+debug.db.               u:object_r:debuggerd_prop:s0
+debug.tracing.desktop_mode_visible_tasks u:object_r:debug_tracing_desktop_mode_visible_tasks_prop:s0 exact uint
+
+persist.sys.            u:object_r:system_prop:s0
+persist.sys.safemode    u:object_r:safemode_prop:s0
+persist.sys.theme       u:object_r:theme_prop:s0
+
+ro.build.fingerprint    u:object_r:fingerprint_prop:s0 exact string
+ro.boot.serialno        u:object_r:serialno_prop:s0
+ro.boot.vendor.overlay.  u:object_r:overlay_prop:s0
+
+ctl.fuse_               u:object_r:ctl_fuse_prop:s0
+ctl.                    u:object_r:ctl_default_prop:s0
+ctl.start$              u:object_r:ctl_start_prop:s0
+
+fastbootd.protocol    u:object_r:fastbootd_protocol_prop:s0 exact enum usb tcp
+perf.drop_caches        u:object_r:perf_drop_caches_prop:s0 exact enum 0 3
+
+# Malformed: a match operation init does not know, and a bad type.
+bad.op                  u:object_r:bad_prop:s0 regex
+bad.type                u:object_r:bad_prop:s0 exact float

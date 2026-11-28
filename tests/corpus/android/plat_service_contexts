@@ -1,0 +1,9 @@
+# Excerpt of AOSP system/sepolicy private/service_contexts (public
+# domain), m4 conditionals left out. Used by tests/android_contexts.rs.
+android.frameworks.stats.IStats/default                              u:object_r:fwk_stats_service:s0
+accessibility                             u:object_r:accessibility_service:s0
+activity                                  u:object_r:activity_service:s0
+activity_task                             u:object_r:activity_task_service:s0
+# Listed twice with the same context: logged, not an error.
+activity                                  u:object_r:activity_service:s0
+*                                         u:object_r:default_android_service:s0

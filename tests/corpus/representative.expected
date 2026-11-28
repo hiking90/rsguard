@@ -1,0 +1,54 @@
+# Expected lookup outputs for the path corpus below.
+# Format: <path>\t<mode>\t<expected_context_raw>
+# mode is decimal octal-equivalent of st_mode bits:
+#   0      = "any" (caller-agnostic)
+#   16384  = S_IFDIR
+#   32768  = S_IFREG
+#   40960  = S_IFLNK
+# Use 0 unless the rule under test depends on file_kind.
+
+# --- literals beat regex at same node ---
+/etc/passwd	0	system_u:object_r:passwd_file_t:s0
+/etc/shadow	0	system_u:object_r:shadow_t:s0
+/etc/group	0	system_u:object_r:passwd_file_t:s0
+
+# --- subtree wins ---
+/bin	0	system_u:object_r:bin_t:s0
+/bin/bash	0	system_u:object_r:bin_t:s0
+/bin/sh	0	system_u:object_r:bin_t:s0
+
+# --- the last matching regex wins, whatever its prefix length ---
+# `/usr(/.*)?` comes after `/usr/bin(/.*)?` and `/usr/sbin(/.*)?` in the
+# .fc, so libselinux (checked with 3.7's selabel_lookup) gives usr_t.
+/usr/bin/ls	0	system_u:object_r:usr_t:s0
+/usr/sbin/sshd	0	system_u:object_r:usr_t:s0
+
+# --- longest-prefix wins ---
+/usr/local/bin/foo	0	system_u:object_r:bin_t:s0
+/usr/local/share	0	system_u:object_r:usrlocal_t:s0
+/usr/share	0	system_u:object_r:usr_t:s0
+
+# --- file_kind constraints ---
+# Without mode hint we get the last-matching rule:
+/var/log	0	system_u:object_r:var_log_t:s0
+# Directory mode picks the `-d` rule (which matches /var/log itself):
+/var/log	16384	system_u:object_r:var_log_t:s0
+# Plain file under /var/log/* — generic .* rule:
+/var/log/foo	32768	system_u:object_r:var_log_t:s0
+
+# --- regex alternation ---
+/dev/null	0	system_u:object_r:null_device_t:s0
+/dev/zero	0	system_u:object_r:null_device_t:s0
+/dev/random	0	system_u:object_r:null_device_t:s0
+
+# --- regex character class ---
+/home/jeff/.bashrc	0	system_u:object_r:bash_history_t:s0
+/home/alice/.bashrc	0	system_u:object_r:bash_history_t:s0
+
+# --- escaped meta ---
+/etc/cron.daily/job	0	system_u:object_r:cron_t:s0
+
+# --- subtree match ---
+/tmp/foo	0	system_u:object_r:tmp_t:s0
+/var/tmp/x	0	system_u:object_r:tmp_t:s0
+/var/spool/mail/user	0	system_u:object_r:mail_spool_t:s0

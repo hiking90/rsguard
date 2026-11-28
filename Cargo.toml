@@ -1,0 +1,79 @@
+[package]
+name = "rsguard"
+version = "0.1.0"
+edition = "2021"
+# Pinned to the highest production-dep MSRV (lru 0.18 = 1.85). Anything
+# older breaks the dep solver. Bump in lockstep with the dep with the
+# highest rust-version when upgrading.
+rust-version = "1.85"
+build = "build.rs"
+description = "Pure-Rust SELinux user-space library: contexts, AVC, file_contexts labeling and restorecon for Linux and Android"
+license = "Apache-2.0"
+repository = "https://github.com/hiking90/rsguard"
+readme = "README.md"
+keywords = ["selinux", "android", "security", "restorecon", "labeling"]
+categories = ["os::linux-apis", "os::unix-apis"]
+
+# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
+
+# This crate only supports Linux and Android
+[target.'cfg(not(any(target_os = "linux", target_os = "android")))']
+[target.'cfg(not(any(target_os = "linux", target_os = "android")))'.dependencies]
+
+[dependencies]
+thiserror = "2.0"
+rustix = { version = "1", features = ["fs", "mm", "event", "process", "thread", "param", "net"] }
+strum_macros = "0.28"
+log = "0.4"
+regex-automata = { version = "0.4", features = ["std", "dfa-build", "dfa-onepass", "dfa-search"] }
+# The version regex-automata uses; rsguard builds the anchored HIR itself.
+regex-syntax = "0.8"
+libc = "0.2"
+lru = "0.18"
+sha1 = "0.10"
+sha2 = "0.10"
+
+# Pure-Rust test logging — available on both supported targets so the
+# C-dependency-free integration tests (synthetic_corpus, bin_ra_roundtrip)
+# can build and run on Android emulators too, not just Linux.
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dev-dependencies]
+env_logger = "0.11"
+
+# These dev-deps link C libraries (selinux, pcre2) or are bench-only
+# (criterion), so they stay Linux-only — they don't cross-compile to
+# Android and rsguard itself never depends on them.
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+selinux = "0.6"
+criterion = { version = "0.5", default-features = false, features = ["cargo_bench_support"] }
+# PCRE2 only as a dev-dep — used to fairly benchmark our pure-Rust DFA
+# pipeline against libselinux's incumbent regex engine. The bench
+# builds against the system libpcre2 (the C dependency is *not*
+# escalated to a runtime dep; rsguard itself stays pure Rust).
+pcre2 = "0.2"
+# Raw bindings needed because `pcre2`'s safe Regex doesn't expose the
+# `pcre2_code_8*` we need for serialize_encode / serialize_decode.
+pcre2-sys = "0.2"
+
+[[test]]
+name = "no_threads"
+harness = false
+
+[[bench]]
+name = "label_lookup"
+harness = false
+
+[[bench]]
+name = "label_load"
+harness = false
+
+[[bench]]
+name = "bin_ra_components"
+harness = false
+
+[[bench]]
+name = "regex_engine_compare"
+harness = false
+
+[[bench]]
+name = "avc_hit_path"
+harness = false

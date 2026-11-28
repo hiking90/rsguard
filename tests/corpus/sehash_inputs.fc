@@ -1,0 +1,22 @@
+# Specs on which the security.sehash input of libselinux releases
+# differs; see SehashInput. Read with sehash_inputs.fc.local.
+#
+# Only in a child node of the key's node (3.11 adds it).
+/a/b/c		system_u:object_r:a_t:s0
+# One literal with several file kinds (3.8 orders them by kind).
+/x/y	-d	system_u:object_r:xdir_t:s0
+/x/y	--	system_u:object_r:xreg_t:s0
+/x/y		system_u:object_r:xall_t:s0
+# The same literal again in .local (3.9 orders by input).
+/x/z	--	system_u:object_r:zbase_t:s0
+/x(/.*)?		system_u:object_r:x_t:s0
+# <<none>> after another regex (3.7 stops at it, 3.8 gives no digest).
+/n/.*\.txt	--	system_u:object_r:txt_t:s0
+/n/m/.*		<<none>>
+/n/m/k	-l	system_u:object_r:k_t:s0
+/n(/.*)?	-c	system_u:object_r:n_t:s0
+# An escape, and a closing brace that 3.7 does not count as a
+# metacharacter.
+/e/f\.g		system_u:object_r:e_t:s0
+/q/r}s		system_u:object_r:q_t:s0
+/.*\.bak	--	system_u:object_r:bak_t:s0

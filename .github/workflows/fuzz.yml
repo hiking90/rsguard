@@ -1,0 +1,58 @@
+name: Fuzz
+
+# Short, time-boxed fuzzing of rsguard's untrusted-input parsers
+# (`fuzz/`), mirroring libselinux's OSS-Fuzz coverage of the same
+# formats. Building instrumented binaries is slow, so this runs nightly
+# and on demand rather than per-PR. Any crash fails the job and uploads
+# the reproducer as an artifact.
+
+on:
+  workflow_dispatch:
+    inputs:
+      max_total_time:
+        description: "Seconds to fuzz each target"
+        type: string
+        default: "120"
+  schedule:
+    # 05:23 UTC daily — staggered from the SELinux VM workflow.
+    - cron: "23 5 * * *"
+
+concurrency:
+  group: fuzz-${{ github.ref }}
+  cancel-in-progress: true
+
+# Read-only token: no job writes to the repository.
+permissions:
+  contents: read
+
+jobs:
+  fuzz:
+    name: fuzz ${{ matrix.target }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [bin_ra, text_fc, bin_v6, bin_v5]
+    env:
+      MAX_TOTAL_TIME: ${{ github.event_name == 'workflow_dispatch' && inputs.max_total_time || '120' }}
+    steps:
+      - uses: actions/checkout@v4
+      # libFuzzer needs the sanitizer runtime → nightly toolchain.
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: fuzz-${{ matrix.target }}
+          workspaces: fuzz
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-fuzz
+      - name: Fuzz ${{ matrix.target }}
+        run: cargo fuzz run ${{ matrix.target }} -- -max_total_time=${{ env.MAX_TOTAL_TIME }}
+      - name: Upload crash artifacts on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-artifacts-${{ matrix.target }}
+          path: fuzz/artifacts/${{ matrix.target }}/
+          if-no-files-found: ignore

@@ -1,0 +1,4 @@
+# Synthetic vendor part for tests/android_contexts.rs: a longer prefix
+# under a platform prefix, and an exact entry beside a platform prefix.
+persist.sys.vendor_x.   u:object_r:vendor_x_prop:s0
+ro.boot.vendor.overlay.theme  u:object_r:vendor_overlay_theme_prop:s0 exact string

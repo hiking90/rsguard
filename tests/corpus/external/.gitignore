@@ -1,0 +1,7 @@
+*.fc
+*.fc.local
+*.fc.homedirs
+*.bin
+*.bin.ra
+*.tmp
+*_contexts

@@ -1,0 +1,107 @@
+name: SELinux VM
+
+# The regular `ci.yml` runs on a vanilla Ubuntu runner with no SELinux,
+# so every SELinux-gated unit test and the whole `tests/` differential
+# suite self-skip there — green tells us nothing about that code path.
+#
+# This workflow boots a real Fedora SELinux (enforcing) guest under
+# QEMU, rsyncs the tree in, and runs the FULL suite with
+# RSGUARD_DIFF_STRICT=1 so drift from libselinux is a hard failure.
+#
+# It is heavy (qemu boot + cloud-init dnf install of the toolchain). It
+# runs nightly, on demand, and on pull requests that touch the library,
+# its tests or the VM scripts — without it a PR's green result says
+# nothing about the SELinux-backed code paths. `concurrency` below
+# cancels the previous run of the same ref, so pushes in a row do not
+# pile up VMs. GitHub's Linux runners have /dev/kvm, but the runner
+# user cannot open it until the udev rule below makes it world
+# read-write; boot.sh uses KVM when it can open the device and falls
+# back to slow TCG software emulation otherwise.
+
+on:
+  pull_request:
+    paths:
+      - "src/**"
+      - "tests/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "build.rs"
+      - "scripts/fedora-vm/**"
+      - ".github/workflows/selinux-vm.yml"
+  workflow_dispatch:
+    inputs:
+      diff_strict:
+        description: "Promote libselinux diff mismatches to hard failures"
+        type: boolean
+        default: true
+  schedule:
+    # 04:17 UTC daily — odd minute to avoid the top-of-hour scheduler rush.
+    - cron: "17 4 * * *"
+
+# Don't pile up overlapping VM runs; the latest commit wins.
+concurrency:
+  group: selinux-vm-${{ github.ref }}
+  cancel-in-progress: true
+
+# Read-only token: no job writes to the repository.
+permissions:
+  contents: read
+
+jobs:
+  fedora-selinux:
+    name: fedora enforcing (full suite, strict diff)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      VM_DIR: ${{ github.workspace }}/.vm
+      # boot.sh auto-detects KVM and falls back to TCG; be explicit so a
+      # missing /dev/kvm degrades gracefully instead of erroring out.
+      ACCEL: auto
+      # Software-emulated first boots are slow; give SSH room to appear.
+      SSH_WAIT: "900"
+      RSGUARD_DIFF_STRICT: ${{ github.event_name == 'workflow_dispatch' && inputs.diff_strict == false && '0' || '1' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install QEMU + ISO tooling
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            qemu-system-x86 qemu-utils xorriso openssh-client rsync curl
+
+      # The same rule android-emulator.yml installs. Without it the
+      # 2026-11-27 run found /dev/kvm unusable and took 36 minutes
+      # under TCG.
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Report KVM availability
+        run: |
+          if [[ -r /dev/kvm && -w /dev/kvm ]]; then
+            echo "::notice::/dev/kvm present — VM will use hardware acceleration"
+          else
+            echo "::warning::/dev/kvm absent — VM falls back to slow TCG emulation"
+          fi
+
+      - name: Generate VM SSH key
+        run: |
+          mkdir -p "$HOME/.ssh"
+          ssh-keygen -t ed25519 -N "" -f "$HOME/.ssh/id_ed25519"
+
+      - name: Provision Fedora SELinux VM
+        run: scripts/fedora-vm/setup.sh
+
+      - name: Run full test suite inside the VM
+        run: scripts/fedora-vm/test.sh
+
+      - name: Upload VM console log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: vm-console-log
+          path: ${{ env.VM_DIR }}/console.log
+          if-no-files-found: warn

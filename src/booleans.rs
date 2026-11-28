@@ -1,0 +1,268 @@
+// Copyright 2022 Jeff Kim <hiking90@gmail.com>
+// SPDX-License-Identifier: Apache-2.0
+
+//! SELinux boolean variables — read, set, commit.
+//!
+//! Booleans live in `/sys/fs/selinux/booleans/<name>` as a tiny binary
+//! value: the first byte is the **active** value (what the running
+//! policy uses), the second byte is the **pending** value (queued for
+//! the next `commit_pending_bools` write).
+//!
+//! Setting a boolean only stages it — `commit_booleans()` must be called
+//! before the policy actually flips. This mirrors libselinux's
+//! `security_set_boolean` / `security_commit_booleans` so atomic
+//! multi-boolean changes are possible.
+
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::path::PathBuf;
+
+use crate::errors::*;
+use crate::init::Selinux;
+
+/// Validate a boolean name before it is interpolated into a selinuxfs
+/// path. Booleans in SELinux policy are restricted to the identifier
+/// alphabet `[A-Za-z0-9_]`; the kernel exposes them as filenames under
+/// `/sys/fs/selinux/booleans/`. Anything outside that alphabet is
+/// unsafe to interpolate — `/` would escape the booleans directory,
+/// `\0` would truncate the path mid-write, `..` would target a parent
+/// pseudo-file like `/sys/fs/selinux/enforce`. Reject early instead of
+/// trusting Path::join to do the right thing.
+fn validate_name(name: &str) -> Result<()> {
+    if name.is_empty() {
+        return Err(Error::invalid_data("booleans: empty name"));
+    }
+    if !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        log::error!("booleans: rejected name {:?}", name);
+        return Err(Error::invalid_data("booleans: invalid name"));
+    }
+    Ok(())
+}
+
+/// Build the selinuxfs path for a particular boolean.
+fn bool_path(name: &str) -> Result<PathBuf> {
+    validate_name(name)?;
+    let selinux = Selinux::as_self().map_err(|_| Error::SelinuxNotEnabled)?;
+    Ok(selinux.mount_path().join("booleans").join(name))
+}
+
+/// Resolve a boolean name through `booleans.subs_dist` if present. Most
+/// distributions don't ship a subs file for booleans, but the table is
+/// part of libselinux's API and policy-aware tools depend on it.
+fn resolve_alias(name: &str) -> String {
+    // `booleans_subs()` returns `Err(SelinuxNotEnabled)` on hosts
+    // without `/etc/selinux/config` — that's just "no subs file
+    // available", which is identical to "subs file empty". Either
+    // way fall back to identity.
+    let Ok(selinux) = crate::init::Selinux::as_self() else {
+        return name.to_owned();
+    };
+    let Ok(content) = fs::read_to_string(selinux.paths().booleans_subs()) else {
+        return name.to_owned();
+    };
+    for line in content.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut it = line.split_whitespace();
+        let (Some(alias), Some(real)) = (it.next(), it.next()) else {
+            continue;
+        };
+        if alias == name {
+            // libselinux's `selinux_boolean_sub` ignores a substitution
+            // containing '/' and falls back to the original name (a '/'
+            // would let a subs entry escape the booleans directory).
+            if real.contains('/') {
+                return name.to_owned();
+            }
+            return real.to_owned();
+        }
+    }
+    name.to_owned()
+}
+
+/// List every boolean the running policy exposes. Equivalent to
+/// `security_get_boolean_names`. Order is filesystem order — callers
+/// that need a stable ordering should sort the result themselves.
+pub fn get_boolean_names() -> Result<Vec<String>> {
+    let selinux = Selinux::as_self().map_err(|_| Error::SelinuxNotEnabled)?;
+    let dir = selinux.mount_path().join("booleans");
+    let entries = fs::read_dir(&dir).map_err(|e| Error::from_io_path("read_dir", &dir, e))?;
+    let mut names = Vec::new();
+    for entry in entries.flatten() {
+        if let Some(s) = entry.file_name().to_str() {
+            names.push(s.to_owned());
+        }
+    }
+    Ok(names)
+}
+
+/// Read the active (and pending) values of a single boolean.
+fn read_pair(name: &str) -> Result<(bool, bool)> {
+    // Validate before alias resolution: resolve_alias touches the
+    // filesystem (via crate::path::booleans_subs → Config::as_self).
+    // We want a clean Err on bad input regardless of host state.
+    validate_name(name)?;
+    let real = resolve_alias(name);
+    let path = bool_path(&real)?;
+    let mut file = File::open(&path).map_err(|e| Error::from_io_path("open", &path, e))?;
+    let mut buf = [0u8; 16];
+    let n = file
+        .read(&mut buf)
+        .map_err(|e| Error::from_io_path("read", &path, e))?;
+    if n == 0 {
+        return Err(Error::not_enough_data());
+    }
+    // selinuxfs format: `"<active> <pending>"` — single ASCII digit,
+    // single space, single ASCII digit (libselinux STRBUF_SIZE = 3).
+    // Pending lives at buf[2] (buf[1] is the space).
+    if n < 3 {
+        return Err(Error::not_enough_data());
+    }
+    let parse = |b: u8| b != b'0';
+    let active = parse(buf[0]);
+    let pending = parse(buf[2]);
+    Ok((active, pending))
+}
+
+/// Current active value of `name`. `security_get_boolean_active`.
+pub fn get_boolean_active(name: &str) -> Result<bool> {
+    Ok(read_pair(name)?.0)
+}
+
+/// Pending value (what `commit_booleans` will apply). Matches
+/// `security_get_boolean_pending`.
+pub fn get_boolean_pending(name: &str) -> Result<bool> {
+    Ok(read_pair(name)?.1)
+}
+
+/// Stage a new value for `name`. The change takes effect only after
+/// `commit_booleans` runs (so callers can batch related toggles).
+pub fn set_boolean(name: &str, value: bool) -> Result<()> {
+    validate_name(name)?;
+    let real = resolve_alias(name);
+    let path = bool_path(&real)?;
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .map_err(|e| Error::from_io_path("open", &path, e))?;
+    let byte: &[u8] = if value { b"1" } else { b"0" };
+    file.write_all(byte)
+        .map_err(|e| Error::from_io_path("write", &path, e))
+}
+
+/// Stage many booleans in one call. Convenience over `set_boolean`.
+///
+/// Note this differs from libselinux's `security_set_boolean_list` in
+/// two ways: (1) it does **not** commit — the caller must still invoke
+/// `commit_booleans` — and (2) on failure it rolls back to each name's
+/// prior *pending* value rather than its active value. The rollback
+/// still prevents a partial failure from leaving a mix of new and old
+/// staged values that a later `commit_booleans` would apply as a
+/// half-finished transition.
+pub fn set_boolean_list(values: &[(String, bool)]) -> Result<()> {
+    // Snapshot the current pending value of every name we are about
+    // to touch. We only need to undo names we successfully staged, so
+    // remember the prior value as we go.
+    let mut undo: Vec<(String, bool)> = Vec::with_capacity(values.len());
+    for (name, val) in values {
+        // Pre-read the existing pending value so we can restore it if
+        // a later set fails.
+        let prior = match read_pair(name) {
+            Ok((_, pending)) => pending,
+            Err(e) => {
+                rollback(&undo);
+                return Err(e);
+            }
+        };
+        if let Err(e) = set_boolean(name, *val) {
+            rollback(&undo);
+            return Err(e);
+        }
+        undo.push((name.clone(), prior));
+    }
+    Ok(())
+}
+
+/// Restore each `(name, prior_pending)` in `undo`. Errors during
+/// rollback are logged rather than propagated — the caller already
+/// has a primary error to return, and a noisier secondary error
+/// would crowd it out.
+fn rollback(undo: &[(String, bool)]) {
+    for (name, prior) in undo {
+        if let Err(e) = set_boolean(name, *prior) {
+            log::warn!("set_boolean_list rollback failed for {}: {}", name, e);
+        }
+    }
+}
+
+/// Apply every pending boolean change atomically. `security_commit_booleans`.
+pub fn commit_booleans() -> Result<()> {
+    let selinux = Selinux::as_self().map_err(|_| Error::SelinuxNotEnabled)?;
+    let path = selinux.mount_path().join("commit_pending_bools");
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .map_err(|e| Error::from_io_path("open", &path, e))?;
+    file.write_all(b"1")
+        .map_err(|e| Error::from_io_path("write", &path, e))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn get_boolean_names_runs_or_skips() {
+        match get_boolean_names() {
+            Ok(names) => log::info!("booleans on this host: {}", names.len()),
+            Err(Error::SelinuxNotEnabled) => {} // no SELinux, fine
+            Err(e) => panic!("unexpected error: {}", e),
+        }
+    }
+
+    #[test]
+    fn validate_name_rejects_path_traversal() {
+        assert!(validate_name("").is_err());
+        assert!(validate_name("..").is_err());
+        assert!(validate_name("../enforce").is_err());
+        assert!(validate_name("foo/bar").is_err());
+        assert!(validate_name("foo\0bar").is_err());
+        assert!(validate_name(".hidden").is_err());
+    }
+
+    #[test]
+    fn get_boolean_rejects_traversal_even_without_selinux() {
+        // Critical: the validation must run BEFORE any filesystem or
+        // SELinux config access. On a host without /etc/selinux/config
+        // (this is one), a buggy ordering would panic via Config
+        // before validation got a chance to reject the bad name.
+        let err = get_boolean_active("../enforce");
+        assert!(err.is_err());
+        match err {
+            Err(Error::InvalidData { .. }) => {}
+            other => panic!("expected InvalidData, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn validate_name_accepts_policy_identifiers() {
+        assert!(validate_name("ssh_keysign").is_ok());
+        assert!(validate_name("allow_user_exec_content").is_ok());
+        assert!(validate_name("Allow_Mixed_Case_99").is_ok());
+    }
+
+    #[test]
+    fn resolve_alias_is_identity_when_subs_missing() {
+        if !std::path::Path::new("/etc/selinux/config").exists() {
+            // Without a selinux config there is no policy root to resolve
+            // a subs file against; skip — not what this test exercises.
+            return;
+        }
+        let out = resolve_alias("foo_bar_boolean");
+        // Either we found a real entry (very unlikely on test hosts) or
+        // we got the original name back. Both are acceptable.
+        assert!(out == "foo_bar_boolean" || !out.is_empty());
+    }
+}

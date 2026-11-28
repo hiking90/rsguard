@@ -1,0 +1,390 @@
+// Copyright 2022 Jeff Kim <hiking90@gmail.com>
+// SPDX-License-Identifier: Apache-2.0 AND MIT
+
+// Much was taken from error.rs in crate selinux.
+
+// Copyright (c) 2021-2024 Koutheir Attouchi.
+
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+
+// The above copyright notice and this permission notice shall be included in all
+// copies or substantial portions of the Software.
+
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+// SOFTWARE.
+
+use std::io;
+use std::num::TryFromIntError;
+use std::panic::Location;
+use std::path::PathBuf;
+use std::str::Utf8Error;
+use std::sync::Arc;
+
+use crate::{FileKind, SecurityClass, SecurityId};
+
+/// Result of a fallible function.
+pub type Result<T> = std::result::Result<T, Error>;
+
+/// Underlying cause of an [`Error::Io`].
+#[derive(Debug, Clone)]
+pub enum IoSource {
+    /// `std::io::Error` (from `std::fs`, `BufReader`, sockets, …).
+    /// Wrapped in `Arc` so `Error: Clone` stays cheap.
+    Io(Arc<io::Error>),
+    /// `rustix::io::Errno` (from the rustix syscall wrappers used
+    /// throughout rsguard).
+    Errno(rustix::io::Errno),
+}
+
+impl std::fmt::Display for IoSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            IoSource::Io(e) => std::fmt::Display::fmt(e.as_ref(), f),
+            IoSource::Errno(e) => std::fmt::Display::fmt(e, f),
+        }
+    }
+}
+
+impl std::error::Error for IoSource {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            IoSource::Io(e) => Some(e.as_ref()),
+            IoSource::Errno(e) => Some(e),
+        }
+    }
+}
+
+/// Optional target on which an [`Error::Io`] occurred. `None` is the
+/// "no extra context" form (used by raw `read`/`write` on already-open
+/// file descriptors); `Path` adds the path the call was made on.
+#[derive(Debug, Clone)]
+pub enum IoContext {
+    None,
+    Path(PathBuf),
+}
+
+impl std::fmt::Display for IoContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            IoContext::None => Ok(()),
+            IoContext::Path(p) => write!(f, " on path '{}'", p.display()),
+        }
+    }
+}
+
+/// Error.
+///
+/// `Clone` is supported so callers can stash an error and pass it
+/// through `?` more than once — useful for the singleton init paths
+/// in [`crate::Selinux::as_self`]. Variants that wrap `io::Error`
+/// keep the source behind an `Arc` to make cloning cheap.
+#[derive(thiserror::Error, Debug, Clone)]
+#[non_exhaustive]
+pub enum Error {
+    /// Generic operation error.
+    #[error("operation failed at {location}: {operation}")]
+    OperationFailed {
+        operation: &'static str,
+        location: &'static Location<'static>,
+    },
+
+    /// Path is invalid.
+    #[error("path is invalid: '{}'", .0.display())]
+    PathIsInvalid(PathBuf),
+
+    /// Pid is invalid.
+    #[error("pid is invalid: '{:?}'", .0)]
+    PidIsInvalid(rustix::process::Pid),
+
+    /// Input security contexts have different formats.
+    #[error("input security contexts have different formats")]
+    SecurityContextFormatMismatch,
+
+    /// Security context has an expected format.
+    #[error("security context has an expected format")]
+    UnexpectedSecurityContextFormat,
+
+    /// Maximum number of items exceeded.
+    #[error("Maximum number of items exceeded at {location}")]
+    Overflow {
+        location: &'static Location<'static>,
+    },
+
+    /// Not enough data.
+    #[error("Not enough data at {location}")]
+    NotEnoughData {
+        location: &'static Location<'static>,
+    },
+
+    /// Invalid data.
+    #[error("Invalid data in {operation} at {location}")]
+    InvalidData {
+        operation: &'static str,
+        location: &'static Location<'static>,
+    },
+
+    /// A `file_contexts` spec names a context the loaded policy rejects.
+    ///
+    /// Returned by loads with
+    /// [`LabelFileBuilder::validate(true)`](crate::LabelFileBuilder::validate)
+    /// when the kernel refuses the context (`EINVAL` from
+    /// `<selinuxfs>/context`). The message matches libselinux's
+    /// `compat_validate` diagnostic.
+    ///
+    /// `lineno` is the 1-based source line for text input and the
+    /// 1-based spec index for a v5 `file_contexts.bin` (which stores no
+    /// line numbers). It is `None` for v6 `.bin` and `.bin.ra` input,
+    /// whose contexts are checked once per unique string.
+    #[error("{}: {}has invalid context {}", .path.display(), line_prefix(.lineno), .context)]
+    InvalidSpecContext {
+        /// File the spec was loaded from.
+        path: PathBuf,
+        /// Position of the spec in `path`, when the format records one.
+        lineno: Option<usize>,
+        /// The rejected context string.
+        context: String,
+    },
+
+    /// The base `file_contexts` holds two specs for the same pattern
+    /// whose file kinds overlap (equal, or either one unrestricted).
+    ///
+    /// Returned only by loads with
+    /// [`LabelFileBuilder::validate(true)`](crate::LabelFileBuilder::validate),
+    /// matching libselinux's `nodups_spec_node`, which runs on the base
+    /// file before the `.homedirs` / `.local` overlays are added.
+    #[error(
+        "{}: multiple specifications for {} {:?} ({} and {})",
+        .path.display(), .spec, .file_kind, .first, .second
+    )]
+    DuplicateSpec {
+        /// Base file the specs were loaded from.
+        path: PathBuf,
+        /// The pattern as written in the file.
+        spec: String,
+        /// File kind of the first spec.
+        file_kind: FileKind,
+        /// Context of the first spec.
+        first: String,
+        /// Context of the second spec (may equal `first`).
+        second: String,
+    },
+
+    /// An Android context file names the same key twice with different
+    /// contexts (`*service_contexts`), or twice at all with the same
+    /// match type (`property_contexts`). See
+    /// [`android_contexts`](crate::android_contexts).
+    #[error(
+        "{}: multiple specifications for {} ({} and {})",
+        .path.display(), .key, .first, .second
+    )]
+    DuplicateKey {
+        /// File holding the second specification.
+        path: PathBuf,
+        key: String,
+        /// Context of the first specification.
+        first: String,
+        /// Context of the second specification (may equal `first`).
+        second: String,
+    },
+
+    /// A line of an Android `*service_contexts` /
+    /// `keystore2_key_contexts` file that libselinux rejects, which
+    /// fails the whole load as it does there.
+    #[error("{}: line {lineno}: {reason}", .path.display())]
+    MalformedLine {
+        path: PathBuf,
+        lineno: usize,
+        reason: &'static str,
+    },
+
+    /// restorecon reached an inode through `path` whose spec gives a
+    /// context other than the one `other` gave it earlier, under
+    /// `conflict_error`. See [`crate::restorecon#hard-links`].
+    #[error(
+        "conflicting specifications for {} and {}",
+        .path.display(), .other.display()
+    )]
+    HardlinkConflict { path: PathBuf, other: PathBuf },
+
+    /// Lock was poisoned.
+    #[error("Poisoned Lock at {location}")]
+    LockPoisoned {
+        location: &'static Location<'static>,
+    },
+
+    /// An OS-level operation failed.
+    ///
+    /// Carries two independent axes — source (`std::io::Error` vs a
+    /// `rustix` errno) and context (none / path / named target) — so a
+    /// single variant covers every OS failure rsguard reports.
+    #[error("{operation} failed{context} - {source}")]
+    Io {
+        /// Underlying cause: either `std::io::Error` or a `rustix` errno.
+        source: IoSource,
+        /// Short operation name (`"open"`, `"read"`, `"setxattr"`, …).
+        operation: &'static str,
+        /// Optional filesystem/named-object target for richer diagnostics.
+        context: IoContext,
+        /// `#[track_caller]` capture from the helper that built this error.
+        location: &'static Location<'static>,
+    },
+
+    /// Data is not encoded as UTF-8.
+    #[error("{operation}: not valid UTF-8: {source}")]
+    NotUTF8 {
+        operation: &'static str,
+        #[source]
+        source: Utf8Error,
+        #[doc(hidden)]
+        location: &'static Location<'static>,
+    },
+
+    /// Integer is out of valid range.
+    #[error(transparent)]
+    IntegerOutOfRange(#[from] TryFromIntError),
+
+    /// Sequence number is outdated.
+    #[error(
+        "sequence number {} is outdated (latest notification: {})",
+        seqno,
+        latest_notif
+    )]
+    SeqnoOutdated { seqno: u32, latest_notif: u32 },
+
+    /// SELinux is not enabled.
+    #[error("SELinux is not enabled")]
+    SelinuxNotEnabled,
+
+    /// Permission denied.
+    /// This error is returned when a security decision denies access to a resource.
+    /// It contains the source and target security contexts, the requested permissions, and the target class.
+    #[error(
+        "Permission denied: ssid: {ssid}, tsid: {tsid}, tclass: {tclass}, requested: {requested}"
+    )]
+    PermissionDenied {
+        /// Source security context.
+        ssid: SecurityId,
+        /// Target security context.
+        tsid: SecurityId,
+        /// Target class.
+        tclass: SecurityClass,
+        /// Requested permissions.
+        requested: u32,
+    },
+}
+
+/// `"line N "` for [`Error::InvalidSpecContext`]'s message, empty when the
+/// source format has no line numbers.
+fn line_prefix(lineno: &Option<usize>) -> String {
+    match lineno {
+        Some(n) => format!("line {n} "),
+        None => String::new(),
+    }
+}
+
+impl Error {
+    #[track_caller]
+    pub(crate) fn from_io(operation: &'static str, source: io::Error) -> Self {
+        Error::Io {
+            source: IoSource::Io(Arc::new(source)),
+            operation,
+            context: IoContext::None,
+            location: Location::caller(),
+        }
+    }
+
+    #[track_caller]
+    pub(crate) fn from_errno(operation: &'static str, source: rustix::io::Errno) -> Self {
+        Error::Io {
+            source: IoSource::Errno(source),
+            operation,
+            context: IoContext::None,
+            location: Location::caller(),
+        }
+    }
+
+    #[track_caller]
+    pub(crate) fn from_io_path(
+        operation: &'static str,
+        path: impl Into<PathBuf>,
+        source: io::Error,
+    ) -> Self {
+        Error::Io {
+            source: IoSource::Io(Arc::new(source)),
+            operation,
+            context: IoContext::Path(path.into()),
+            location: Location::caller(),
+        }
+    }
+
+    #[track_caller]
+    pub(crate) fn not_enough_data() -> Self {
+        Error::NotEnoughData {
+            location: Location::caller(),
+        }
+    }
+
+    #[track_caller]
+    pub(crate) fn overflow() -> Self {
+        Error::Overflow {
+            location: Location::caller(),
+        }
+    }
+
+    #[track_caller]
+    pub(crate) fn invalid_data(operation: &'static str) -> Self {
+        Error::InvalidData {
+            operation,
+            location: Location::caller(),
+        }
+    }
+
+    #[track_caller]
+    pub(crate) fn operation_failed(operation: &'static str) -> Self {
+        Error::OperationFailed {
+            operation,
+            location: Location::caller(),
+        }
+    }
+
+    #[track_caller]
+    pub(crate) fn lock_poisoned() -> Self {
+        Error::LockPoisoned {
+            location: Location::caller(),
+        }
+    }
+
+    #[track_caller]
+    pub(crate) fn not_utf8(operation: &'static str, source: Utf8Error) -> Self {
+        Error::NotUTF8 {
+            operation,
+            source,
+            location: Location::caller(),
+        }
+    }
+
+    /// Best-effort recovery of the underlying `errno` for an `Io` error,
+    /// whether it originated from a `rustix` syscall or a `std::io::Error`.
+    /// Returns `None` for non-`Io` variants. Used to mirror libselinux's
+    /// `errno`-conditional control flow (e.g. permissive `EINVAL`
+    /// fallback in the AVC).
+    pub(crate) fn errno(&self) -> Option<rustix::io::Errno> {
+        match self {
+            Error::Io { source, .. } => match source {
+                IoSource::Errno(e) => Some(*e),
+                IoSource::Io(e) => e.raw_os_error().map(rustix::io::Errno::from_raw_os_error),
+            },
+            _ => None,
+        }
+    }
+}
