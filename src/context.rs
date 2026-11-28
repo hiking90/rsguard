@@ -638,11 +638,50 @@ impl SecurityContext {
     /// via errno; rsguard collapses that path to `Ok(false)` for
     /// ergonomics — Rust callers can `if ctx.check_access(...)? { … }`
     /// without matching on a typed error.
+    ///
+    /// This is the call with a `NULL` `auditdata`; see
+    /// [`check_access_with_audit`](Self::check_access_with_audit).
     pub fn check_access(
         &self,
         target: &Self,
         target_class: &str,
         permission: &str,
+    ) -> Result<bool> {
+        self.check_access_audit(target, target_class, permission, None)
+    }
+
+    /// [`check_access`](Self::check_access) with the caller's audit data,
+    /// libselinux's `selinux_check_access(…, auditdata)`. `audit` is
+    /// rendered only when the decision is audited; the text goes into
+    /// the AVC log line after `for`, where libselinux puts what its
+    /// `SELINUX_CB_AUDIT` callback writes, and into
+    /// [`crate::AvcAccess::audit_data`].
+    ///
+    /// ```no_run
+    /// use rsguard::SecurityContext;
+    ///
+    /// let me = SecurityContext::current()?;
+    /// let peer = SecurityContext::parse("system_u:system_r:sshd_t:s0")?;
+    /// let audit = format_args!("pid={} comm=\"sshd\"", 1234);
+    /// let allowed = me.check_access_with_audit(&peer, "process", "sigchld", &audit)?;
+    /// # Ok::<(), rsguard::Error>(())
+    /// ```
+    pub fn check_access_with_audit(
+        &self,
+        target: &Self,
+        target_class: &str,
+        permission: &str,
+        audit: &dyn std::fmt::Display,
+    ) -> Result<bool> {
+        self.check_access_audit(target, target_class, permission, Some(audit))
+    }
+
+    fn check_access_audit(
+        &self,
+        target: &Self,
+        target_class: &str,
+        permission: &str,
+        audit: Option<&dyn std::fmt::Display>,
     ) -> Result<bool> {
         let selinux = match Selinux::as_self() {
             Ok(s) => s,
@@ -677,7 +716,13 @@ impl SecurityContext {
             }
         };
 
-        match selinux.avc().has_perm(&scon, &tcon, sclass, av) {
+        let decision = match audit {
+            Some(audit) => selinux
+                .avc()
+                .has_perm_with_audit(&scon, &tcon, sclass, av, audit),
+            None => selinux.avc().has_perm(&scon, &tcon, sclass, av),
+        };
+        match decision {
             Ok(_) => Ok(true),
             Err(Error::PermissionDenied { .. }) => Ok(false),
             Err(e) => Err(e),
