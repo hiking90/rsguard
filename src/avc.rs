@@ -215,6 +215,7 @@ impl Default for AvcCache {
 /// Identifies one audited access decision. Carried by both the
 /// [`AvcEvent::Grant`] and [`AvcEvent::Deny`] events.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct AvcAccess {
     pub ssid: SecurityId,
     pub tsid: SecurityId,
@@ -224,6 +225,10 @@ pub struct AvcAccess {
     /// bits in the policy's `auditallow`; for a denial, the denied bits
     /// in its `auditdeny` (that is, not covered by a `dontaudit` rule).
     pub audited: AccessVector,
+    /// The caller's audit data, rendered: libselinux's `auditdata` after
+    /// its `SELINUX_CB_AUDIT` callback. `None` when the check was made
+    /// without any ([`Avc::has_perm`], [`crate::SecurityContext::check_access`]).
+    pub audit_data: Option<String>,
 }
 
 /// Events the AVC dispatches to registered callbacks. Mirrors the
@@ -265,6 +270,7 @@ pub enum AvcEvent {
     /// not `dontaudit`. `denied` holds every denied bit, `access.audited`
     /// the reported subset. `permissive=true` means enforcement was off,
     /// so the request was still allowed to proceed.
+    #[non_exhaustive]
     Deny {
         access: AvcAccess,
         denied: AccessVector,
@@ -301,10 +307,11 @@ impl std::fmt::Display for AvcEvent {
     }
 }
 
-/// libselinux `avc_audit`'s message. The double space after `for` is
-/// where libselinux puts the caller's `auditdata`, which rsguard does
-/// not take. An unknown class prints as its number where libselinux
-/// prints `(null)`.
+/// libselinux `avc_audit`'s message. The audit data goes between
+/// ` for ` and ` scontext=`, where libselinux's `SELINUX_CB_AUDIT`
+/// callback writes it, so a check without any leaves two spaces. The
+/// line is not cut at libselinux's 1024-byte buffer. An unknown class
+/// prints as its number where libselinux prints `(null)`.
 fn fmt_audit(
     f: &mut std::fmt::Formatter<'_>,
     verdict: &str,
@@ -315,7 +322,8 @@ fn fmt_audit(
     crate::stringrep::fmt_access_vector(f, access.tclass, access.audited)?;
     write!(
         f,
-        " for  scontext={} tcontext={} tclass=",
+        " for {} scontext={} tcontext={} tclass=",
+        access.audit_data.as_deref().unwrap_or(""),
         access.ssid.context(),
         access.tsid.context()
     )?;
@@ -338,6 +346,10 @@ fn fmt_audit(
 /// denied, that sets `audited = requested`. `has_perm` only reaches
 /// here after a successful query, so that case means `requested == 0`
 /// and audits nothing; the grant branch already yields 0 for it.
+///
+/// `audit` is rendered only for a decision that is audited, as
+/// libselinux calls its audit callback only then.
+#[allow(clippy::too_many_arguments)]
 fn audit_event(
     avd: &AvDecision,
     ssid: &SecurityId,
@@ -346,6 +358,7 @@ fn audit_event(
     requested: AccessVector,
     denied: AccessVector,
     permissive: bool,
+    audit: Option<&dyn std::fmt::Display>,
 ) -> Option<AvcEvent> {
     let audited = if denied != 0 {
         denied & avd.auditdeny
@@ -361,6 +374,7 @@ fn audit_event(
         tclass,
         requested,
         audited,
+        audit_data: audit.map(|a| a.to_string()),
     };
     Some(if denied != 0 {
         AvcEvent::Deny {
@@ -984,12 +998,43 @@ impl Avc {
         Ok(())
     }
 
+    /// libselinux `avc_has_perm` with no `auditdata`: decides
+    /// `requested` from the cache or the kernel, logs and dispatches
+    /// the decision if the policy audits it (see [`AvcEvent`]), and
+    /// returns `Error::PermissionDenied` when it is denied in
+    /// enforcing mode.
     pub fn has_perm(
         &self,
         ssid: &SecurityId,
         tsid: &SecurityId,
         tclass: SecurityClass,
         requested: AccessVector,
+    ) -> Result<AvDecision> {
+        self.has_perm_audit(ssid, tsid, tclass, requested, None)
+    }
+
+    /// [`has_perm`](Self::has_perm) with the caller's audit data, as
+    /// libselinux `avc_has_perm` takes `auditdata`. `audit` is rendered
+    /// only when the decision is audited; the text goes into the log
+    /// line after `for` and into [`AvcAccess::audit_data`].
+    pub fn has_perm_with_audit(
+        &self,
+        ssid: &SecurityId,
+        tsid: &SecurityId,
+        tclass: SecurityClass,
+        requested: AccessVector,
+        audit: &dyn std::fmt::Display,
+    ) -> Result<AvDecision> {
+        self.has_perm_audit(ssid, tsid, tclass, requested, Some(audit))
+    }
+
+    fn has_perm_audit(
+        &self,
+        ssid: &SecurityId,
+        tsid: &SecurityId,
+        tclass: SecurityClass,
+        requested: AccessVector,
+        audit: Option<&dyn std::fmt::Display>,
     ) -> Result<AvDecision> {
         let _ = self.status.updated();
 
@@ -1056,7 +1101,9 @@ impl Avc {
 
         // Audit before the success/failure branch, so a permissive
         // denial (allowed == true, denied != 0) is still reported.
-        if let Some(event) = audit_event(&avd, ssid, tsid, tclass, requested, denied, permissive) {
+        if let Some(event) = audit_event(
+            &avd, ssid, tsid, tclass, requested, denied, permissive, audit,
+        ) {
             if log::log_enabled!(event.log_level()) {
                 log::log!(event.log_level(), "{}", event);
             }
@@ -1148,6 +1195,15 @@ mod tests {
     /// Run the audit rule on `avd` the way `has_perm` does: classify
     /// with `process_allowed` on a copy, audit against the original.
     fn audit(avd: &AvDecision, requested: AccessVector, enforcing: bool) -> Option<AvcEvent> {
+        audit_with(avd, requested, enforcing, None)
+    }
+
+    fn audit_with(
+        avd: &AvDecision,
+        requested: AccessVector,
+        enforcing: bool,
+        data: Option<&dyn std::fmt::Display>,
+    ) -> Option<AvcEvent> {
         let (_, denied, permissive) = avd.clone().process_allowed(requested, enforcing);
         audit_event(
             avd,
@@ -1157,7 +1213,58 @@ mod tests {
             requested,
             denied,
             permissive,
+            data,
         )
+    }
+
+    /// Counts how often it is rendered.
+    struct CountingData(std::cell::Cell<u32>);
+
+    impl std::fmt::Display for CountingData {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            self.0.set(self.0.get() + 1);
+            f.write_str("pid=7 comm=\"x\"")
+        }
+    }
+
+    #[test]
+    fn audit_data_is_rendered_only_when_audited() {
+        let data = CountingData(std::cell::Cell::new(0));
+        // Allowed without auditallow, and a dontaudit denial: nothing.
+        assert!(audit_with(&decision(0b1, 0, ACCESS_VECTOR_ALL), 0b1, true, Some(&data)).is_none());
+        assert!(audit_with(&decision(0, 0, !0b1), 0b1, true, Some(&data)).is_none());
+        assert_eq!(data.0.get(), 0);
+
+        match audit_with(&decision(0, 0, ACCESS_VECTOR_ALL), 0b1, true, Some(&data)) {
+            Some(AvcEvent::Deny { access, .. }) => {
+                assert_eq!(access.audit_data.as_deref(), Some("pid=7 comm=\"x\""));
+            }
+            other => panic!("expected Deny, got {other:?}"),
+        }
+        assert_eq!(data.0.get(), 1);
+
+        match audit(&decision(0, 0, ACCESS_VECTOR_ALL), 0b1, true) {
+            Some(AvcEvent::Deny { access, .. }) => assert_eq!(access.audit_data, None),
+            other => panic!("expected Deny, got {other:?}"),
+        }
+    }
+
+    /// libselinux writes the audit callback's text between `for ` and
+    /// ` scontext=`.
+    #[test]
+    fn display_puts_audit_data_after_for() {
+        let data = "pid=7 comm=\"x\"";
+        let event = audit_with(&decision(0, 0, ACCESS_VECTOR_ALL), 0b1, true, Some(&data)).unwrap();
+        assert_eq!(
+            event.to_string(),
+            "avc:  denied  { 0x1 } for pid=7 comm=\"x\" scontext=s tcontext=t tclass=65520 \
+             permissive=0"
+        );
+        let event = audit_with(&decision(0b1, 0b1, 0), 0b1, true, Some(&data)).unwrap();
+        assert_eq!(
+            event.to_string(),
+            "avc:  granted  { 0x1 } for pid=7 comm=\"x\" scontext=s tcontext=t tclass=65520"
+        );
     }
 
     fn decision(
@@ -1226,6 +1333,7 @@ mod tests {
             0b1,
             denied,
             permissive,
+            None,
         );
         assert!(matches!(
             first,

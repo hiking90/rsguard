@@ -19,8 +19,8 @@ library.
 | rsguard | libselinux counterpart |
 |---|---|
 | `Selinux` (`init`) | `is_selinux_enabled`, selinuxfs discovery, `security_compute_av_flags`, `security_compute_create`, `security_compute_create_name`, `security_getenforce`, `security_setenforce`, `security_load_policy` |
-| `SecurityContext` | `getcon`, `selinux_check_access`, `get_ordered_context_list` / `get_default_context` (with the `failsafe_context` fallback), `security_compute_create_name` |
-| `Avc` | `avc.c` (cache, audit decisions, callbacks); `NetlinkListener` for `SETENFORCE` / `POLICYLOAD` |
+| `SecurityContext` | `getcon`, `selinux_check_access` (with `auditdata`), `get_ordered_context_list` / `get_default_context` (with the `failsafe_context` fallback), `security_compute_create_name` |
+| `Avc` | `avc.c` (cache, `avc_has_perm` with `auditdata`, audit decisions, callbacks); `NetlinkListener` for `SETENFORCE` / `POLICYLOAD` |
 | `Status` | `selinux_status_*` (kernel status page) |
 | `LabelFile` | `selabel_open(SELABEL_CTX_FILE)`, `selabel_lookup`, `selabel_lookup_best_match`, `selabel_partial_match`, digests |
 | `restorecon` | `selinux_restorecon`, `selinux_restorecon_parallel` (with hard-link tracking, progress, and skipping filesystems without `seclabel`), `selinux_restorecon_xattr` |
@@ -172,6 +172,10 @@ items separated by commas).
   number, so threads do not wait on each other. libselinux has one
   shared cache behind the caller's lock. A permissive denial still
   updates the shared entry, so it is reported once per process.
+- The audit data given to `check_access_with_audit` or
+  `has_perm_with_audit` is a `Display` value rendered into the AVC line,
+  where libselinux takes a pointer that its `SELINUX_CB_AUDIT` callback
+  renders. The line is not cut at libselinux's 1024-byte buffer.
 - `file_contexts.rctx`, a name earlier rsguard versions read, is a third
   candidate beside `file_contexts` and `file_contexts.bin`.
 - `PropertyContexts` follows `init`'s property_info rules (`exact` entries

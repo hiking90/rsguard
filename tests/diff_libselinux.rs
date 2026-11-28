@@ -720,6 +720,190 @@ fn check_access_matches_libselinux() {
     }
 }
 
+/// One audited `check_access` call. A `None` context stands for the
+/// current one.
+struct AuditCase {
+    source: Option<&'static str>,
+    target: Option<&'static str>,
+    class: &'static str,
+    perm: &'static str,
+    data: Option<&'static str>,
+}
+
+/// Fedora's targeted policy denies `container_t` ptrace on any process
+/// without `dontaudit`, and allows `unconfined_t` `setsecparam` with
+/// `auditallow`.
+const AUDIT_CASES: [AuditCase; 3] = [
+    AuditCase {
+        source: Some("system_u:system_r:container_t:s0"),
+        target: None,
+        class: "process",
+        perm: "ptrace",
+        data: Some("rsguard-audit-case=0 pid=7 comm=\"x\""),
+    },
+    AuditCase {
+        source: Some("system_u:system_r:container_t:s0"),
+        target: None,
+        class: "process",
+        perm: "ptrace",
+        data: None,
+    },
+    AuditCase {
+        source: None,
+        target: Some("system_u:object_r:security_t:s0"),
+        class: "security",
+        perm: "setsecparam",
+        data: Some("rsguard-audit-case=2"),
+    },
+];
+
+/// Marks the end of one case in the child's stderr.
+const AUDIT_CASE_END: &str = "rsguard-audit-case-end";
+
+/// libselinux `SELINUX_CB_AUDIT` callback: copies the NUL-terminated
+/// string `auditdata` points at, as a real caller's callback would
+/// render its own structure.
+unsafe extern "C" fn copy_audit_data(
+    data: *mut std::ffi::c_void,
+    _class: u16,
+    buf: *mut std::ffi::c_char,
+    len: usize,
+) -> std::ffi::c_int {
+    if data.is_null() || len == 0 {
+        return 0;
+    }
+    // SAFETY: the test passes a `CString` pointer that outlives the
+    // `selinux_check_access` call, and libselinux hands `len` bytes of
+    // `buf`.
+    unsafe {
+        let src = std::ffi::CStr::from_ptr(data.cast()).to_bytes();
+        let n = src.len().min(len - 1);
+        std::ptr::copy_nonoverlapping(src.as_ptr().cast(), buf, n);
+        *buf.add(n) = 0;
+    }
+    0
+}
+
+/// Child half of `check_access_audit_matches_libselinux`: runs the
+/// cases through libselinux, whose default log function writes each
+/// AVC line to stderr. A log callback would be a C variadic function,
+/// which stable Rust cannot define, hence the separate process.
+fn audit_cases_through_libselinux() {
+    use selinux::call_back::{Audit, CallBack};
+    Audit::set_call_back(Some(copy_audit_data));
+    let current = selinux::SecurityContext::current(true).expect("current context");
+    let current = current
+        .to_c_string()
+        .expect("current context")
+        .expect("non-empty current context")
+        .into_owned();
+    let owned = |c: Option<&str>| c.map_or(current.clone(), |c| std::ffi::CString::new(c).unwrap());
+    for case in &AUDIT_CASES {
+        let (source, target) = (owned(case.source), owned(case.target));
+        let source = selinux::SecurityContext::from_c_str(&source, true);
+        let target = selinux::SecurityContext::from_c_str(&target, true);
+        let data = case.data.map(|d| std::ffi::CString::new(d).unwrap());
+        let ptr = data
+            .as_ref()
+            .map_or(std::ptr::null_mut(), |d| d.as_ptr().cast_mut().cast());
+        let _ = source.check_access(&target, case.class, case.perm, ptr);
+        eprintln!("\n{AUDIT_CASE_END}");
+    }
+}
+
+/// `check_access_with_audit` logs the line libselinux's
+/// `selinux_check_access` logs with the same `auditdata` written by a
+/// `SELINUX_CB_AUDIT` callback, for an audited denial with and without
+/// data and for an `auditallow` grant.
+#[test]
+fn check_access_audit_matches_libselinux() {
+    if std::env::var_os("RSGUARD_AUDIT_CHILD").is_some() {
+        audit_cases_through_libselinux();
+        return;
+    }
+    if !rsguard::Selinux::is_enabled() {
+        return;
+    }
+    let parse = |c: Option<&str>| match c {
+        Some(c) => rsguard::SecurityContext::parse_raw(c),
+        None => rsguard::SecurityContext::current(),
+    };
+    for case in &AUDIT_CASES {
+        if let Err(e) = parse(case.source).and_then(|_| parse(case.target)) {
+            eprintln!("SKIP check_access_audit_matches_libselinux: {e}");
+            return;
+        }
+    }
+
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "check_access_audit_matches_libselinux",
+            "--nocapture",
+        ])
+        .env("RSGUARD_AUDIT_CHILD", "1")
+        .output()
+        .expect("run the libselinux half");
+    assert!(child.status.success(), "libselinux half failed: {child:?}");
+    let stderr = String::from_utf8_lossy(&child.stderr);
+    let theirs: Vec<Vec<&str>> = stderr
+        .split(AUDIT_CASE_END)
+        .take(AUDIT_CASES.len())
+        .map(|chunk| {
+            chunk
+                .lines()
+                .map(str::trim_end)
+                .filter(|l| l.starts_with("avc:  denied") || l.starts_with("avc:  granted"))
+                .collect()
+        })
+        .collect();
+    assert_eq!(theirs.len(), AUDIT_CASES.len(), "child output: {stderr}");
+
+    let selinux = rsguard::Selinux::as_self().unwrap();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = seen.clone();
+    let handle = selinux
+        .avc()
+        .add_callback(move |event| {
+            if let rsguard::AvcEvent::Grant(_) | rsguard::AvcEvent::Deny { .. } = event {
+                sink.lock().unwrap().push(event.to_string());
+            }
+        })
+        .unwrap();
+    let mut ours = Vec::new();
+    for case in &AUDIT_CASES {
+        let (source, target) = (parse(case.source).unwrap(), parse(case.target).unwrap());
+        seen.lock().unwrap().clear();
+        let _ = match case.data {
+            Some(data) => source.check_access_with_audit(&target, case.class, case.perm, &data),
+            None => source.check_access(&target, case.class, case.perm),
+        };
+        // Other tests in this process may audit concurrently; keep the
+        // lines about this source, target and class.
+        let wanted = format!(
+            "scontext={} tcontext={} tclass={}",
+            source.raw(),
+            target.raw(),
+            case.class
+        );
+        ours.push(
+            seen.lock()
+                .unwrap()
+                .iter()
+                .filter(|l| l.contains(&wanted))
+                .cloned()
+                .collect::<Vec<_>>(),
+        );
+    }
+    selinux.avc().remove_callback(handle);
+
+    for (i, (ours, theirs)) in ours.iter().zip(&theirs).enumerate() {
+        eprintln!("audit case {i}: rsguard={ours:?} libselinux={theirs:?}");
+        assert_eq!(ours.len(), 1, "case {i}: rsguard logged {ours:?}");
+        assert_eq!(ours, theirs, "case {i}: audit line diverged");
+    }
+}
+
 // libselinux's seuser lookups, declared here because the selinux crate
 // turns a NULL level (the identity fallback) into an error. libselinux
 // is linked through the selinux crate.
