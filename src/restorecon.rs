@@ -68,6 +68,10 @@
 //! reads nor writes `security.sehash`; on sysfs it also skips each
 //! directory no spec can match below. Both follow libselinux.
 //!
+//! On Android, [`RestoreconRun::skip_app_data`] leaves app data, which
+//! installd labels from `seapp_contexts`, as `selinux_android_restorecon`
+//! does.
+//!
 //! # Hard links
 //!
 //! With [`RestoreconRun::track_hardlinks`], the first path that reaches
@@ -98,7 +102,9 @@ use rustix::fs::{Dir, FileType, Mode, OFlags, Stat};
 use crate::errors::*;
 use crate::label_file::LabelFile;
 use crate::xattr::SelinuxXattr;
+use app_data::AppData;
 
+mod app_data;
 mod mounts;
 mod sehash_scan;
 
@@ -196,22 +202,27 @@ impl Default for SehashInput {
     }
 }
 
+/// The value of the system property `name`, empty when it is unset.
+#[cfg(target_os = "android")]
+fn system_property(name: &CStr) -> String {
+    let mut buf = [0 as std::ffi::c_char; libc::PROP_VALUE_MAX as usize];
+    // SAFETY: `name` is NUL-terminated and `buf` holds
+    // PROP_VALUE_MAX bytes, the most the call writes.
+    let n = unsafe { libc::__system_property_get(name.as_ptr(), buf.as_mut_ptr()) };
+    let bytes = buf[..n.clamp(0, libc::PROP_VALUE_MAX) as usize]
+        .iter()
+        .map(|&c| c as u8)
+        .collect::<Vec<u8>>();
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
 /// The [`SehashInput`] of the device's init; see [`SehashInput`].
 #[cfg(target_os = "android")]
 fn android_init_sehash_input() -> SehashInput {
-    fn property(name: &std::ffi::CStr) -> String {
-        let mut buf = [0 as std::ffi::c_char; libc::PROP_VALUE_MAX as usize];
-        // SAFETY: `name` is NUL-terminated and `buf` holds
-        // PROP_VALUE_MAX bytes, the most the call writes.
-        let n = unsafe { libc::__system_property_get(name.as_ptr(), buf.as_mut_ptr()) };
-        let bytes = buf[..n.clamp(0, libc::PROP_VALUE_MAX) as usize]
-            .iter()
-            .map(|&c| c as u8)
-            .collect::<Vec<u8>>();
-        String::from_utf8_lossy(&bytes).into_owned()
-    }
-    let sdk: u32 = property(c"ro.build.version.sdk").parse().unwrap_or(0);
-    let has_64bit_abi = !property(c"ro.product.cpu.abilist64").is_empty();
+    let sdk: u32 = system_property(c"ro.build.version.sdk")
+        .parse()
+        .unwrap_or(0);
+    let has_64bit_abi = !system_property(c"ro.product.cpu.abilist64").is_empty();
     if sdk >= 30 && !has_64bit_abi {
         SehashInput::V3_0Mode16
     } else {
@@ -312,6 +323,10 @@ pub(crate) struct RestoreconOptions {
     pub log_matches: bool,
     /// Report each relabel to syslog (`SYSLOG_CHANGES`).
     pub syslog_changes: bool,
+    /// Leave Android app data to installd, as
+    /// `selinux_android_restorecon` without `DATADATA` does. On by
+    /// default on Android.
+    pub skip_app_data: bool,
     /// Emit a log::info! for every file that gets changed.
     pub verbose: bool,
     /// Don't cross filesystem boundaries (analogous to find -xdev).
@@ -379,6 +394,7 @@ impl Default for RestoreconOptions {
             set_user_role: false,
             log_matches: false,
             syslog_changes: false,
+            skip_app_data: cfg!(target_os = "android"),
             verbose: false,
             xdev: false,
             dry_run: false,
@@ -520,6 +536,32 @@ where
     /// opens the syslog socket, which stays open.
     pub fn syslog_changes(mut self, v: bool) -> Self {
         self.opts.syslog_changes = v;
+        self
+    }
+    /// Leave Android app data alone, as `selinux_android_restorecon`
+    /// does when toybox `restorecon` or init calls it. Default on on
+    /// Android and off elsewhere.
+    ///
+    /// AOSP labels a package's data (`/data/data/<pkg>`,
+    /// `/data/user[_de]/<N>/<pkg>`, their `/mnt/expand/<uuid>` forms,
+    /// the SDK sandbox and storage area directories) from
+    /// `seapp_contexts`, through `packages.list`; installd writes those
+    /// labels when it creates the directories. rsguard does not read
+    /// either file. With this option such a path is neither read nor
+    /// written and is counted in `skipped`, and a directory holding
+    /// package directories (`/data/user/0`) is labeled from
+    /// `file_contexts` but not descended into, so a package's
+    /// `file_contexts` label never replaces its `seapp_contexts` one.
+    /// A directory `/data/misc/profiles/cur/<user>`, which vold labels,
+    /// is walked but not labeled, and counted in `skipped`. Without
+    /// this option all of them are labeled from `file_contexts`.
+    ///
+    /// Paths are matched as the policy sees them, without the
+    /// [`alternative_root`](Self::alternative_root). On Android the
+    /// rules of the device's release (`ro.build.version.sdk`) apply;
+    /// elsewhere, those of the latest release.
+    pub fn skip_app_data(mut self, v: bool) -> Self {
+        self.opts.skip_app_data = v;
         self
     }
     pub fn verbose(mut self, v: bool) -> Self {
@@ -762,6 +804,7 @@ where
         inodes: opts.track_hardlinks.then(|| Mutex::new(HashMap::new())),
         progress,
         matched: AtomicU64::new(0),
+        app_data: opts.skip_app_data.then(app_data::Rules::current),
     };
     let mut stats = RestoreconStats::default();
     for entry in paths {
@@ -780,6 +823,8 @@ struct RunState<'a> {
     progress: Option<Progress<'a>>,
     /// Entries a spec matched, counted only for `progress`.
     matched: AtomicU64,
+    /// The app data rules under [`RestoreconRun::skip_app_data`].
+    app_data: Option<app_data::Rules>,
 }
 
 /// The spec an inode got from the first path that reached it.
@@ -1246,6 +1291,9 @@ struct Item<'s> {
     parent: Option<Arc<DirNode<'s>>>,
     /// The entry's own node when it is a directory being walked.
     node: Option<Arc<DirNode<'s>>>,
+    /// `false` for a directory that is walked but not labeled
+    /// ([`AppData::ProfileDir`]).
+    relabel: bool,
 }
 
 impl<'s> Shared<'_> {
@@ -1276,6 +1324,10 @@ impl<'s> Shared<'_> {
                 },
             };
             stats.examined += 1;
+            if !item.relabel {
+                stats.skipped += 1;
+                continue;
+            }
             // A directory being walked has a readable fd, which `f*xattr`
             // accept; anything else only has its `O_PATH` fd.
             let target = match &item.node {
@@ -1423,6 +1475,31 @@ impl<'s> Shared<'_> {
         hit
     }
 
+    /// The [`AppData`] class of `logical` under
+    /// [`RestoreconRun::skip_app_data`].
+    fn app_data(&self, logical: &Path) -> Option<AppData> {
+        self.run.app_data?.classify(logical.as_os_str().as_bytes())
+    }
+
+    /// `true` when `class` makes the walk leave the entry alone.
+    /// Counts the skip.
+    fn skip_package(
+        &self,
+        class: Option<AppData>,
+        logical: &Path,
+        stats: &mut RestoreconStats,
+    ) -> bool {
+        let hit = class == Some(AppData::Package);
+        if hit {
+            log::debug!(
+                "restorecon: skipping {}, app data is labeled by installd",
+                logical.display()
+            );
+            stats.skipped += 1;
+        }
+        hit
+    }
+
     /// Pin a [`Work::Named`] entry outside the walk lock. If it turned
     /// into a directory since `readdir` (a rename race), it is admitted
     /// under the lock like any directory.
@@ -1452,12 +1529,16 @@ impl<'s> Shared<'_> {
             stats.skipped += 1;
             return None;
         }
+        if self.skip_package(self.app_data(&logical), &logical, stats) {
+            return None;
+        }
         Some(Item {
             logical,
             pinned,
             st: stat,
             parent: Some(parent),
             node: None,
+            relabel: true,
         })
     }
 
@@ -1507,6 +1588,10 @@ impl<'s> Shared<'_> {
             stats.skipped += 1;
             return None;
         }
+        let class = self.app_data(&logical);
+        if self.skip_package(class, &logical, stats) {
+            return None;
+        }
 
         let file_type = FileType::from_raw_mode(stat.st_mode);
         if parent.is_none() && file_type != FileType::Symlink {
@@ -1523,7 +1608,10 @@ impl<'s> Shared<'_> {
             stats.skipped += 1;
             return None;
         }
-        if opts.recursive && is_dir {
+        // As in AOSP, a profile directory is walked without its own
+        // label or sehash, and a container is labeled but not walked.
+        let profile_dir = opts.recursive && is_dir && class == Some(AppData::ProfileDir);
+        if opts.recursive && is_dir && class != Some(AppData::Container) {
             // Reopen through the pinned fd, not the path, so the
             // directory read is the inode that was just stat-ed.
             match rustix::fs::openat(&pinned, ".", DIR_FLAGS, Mode::empty()) {
@@ -1547,7 +1635,11 @@ impl<'s> Shared<'_> {
                         }
                         above = node.parent.as_deref();
                     }
-                    let check = self.sehash_check(fd.as_fd(), &logical, st.root_fs, stats);
+                    let check = if profile_dir {
+                        SehashCheck::Walk(None)
+                    } else {
+                        self.sehash_check(fd.as_fd(), &logical, st.root_fs, stats)
+                    };
                     let digest = match check {
                         SehashCheck::Skip => return None,
                         SehashCheck::Walk(digest) => digest,
@@ -1589,6 +1681,7 @@ impl<'s> Shared<'_> {
             st: stat,
             parent: parent.cloned(),
             node,
+            relabel: !profile_dir,
         })
     }
 
@@ -1920,6 +2013,7 @@ mod tests {
         assert!(opts.recursive);
         assert_eq!(opts.set_specfile_ctx, cfg!(target_os = "android"));
         assert!(!opts.set_user_role && !opts.log_matches && !opts.syslog_changes);
+        assert_eq!(opts.skip_app_data, cfg!(target_os = "android"));
         assert!(!opts.dry_run);
     }
 

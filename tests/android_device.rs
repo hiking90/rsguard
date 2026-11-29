@@ -320,6 +320,54 @@ fn sehash_matches_the_values_the_device_wrote() {
     assert!(differ.is_empty(), "{differ:?}");
 }
 
+/// Under the app data trees rsguard plans the same relabels as toybox
+/// `restorecon -nRFv`, which takes package labels from
+/// `seapp_contexts`: `skip_app_data`, on by default, leaves those paths
+/// alone. Without it rsguard would replace them with `file_contexts`
+/// labels.
+#[test]
+fn app_data_is_left_like_the_device() {
+    let test = "app_data_is_left_like_the_device";
+    if !selinux_or_skip(test) || !root_or_skip(test) {
+        return;
+    }
+    let roots: Vec<&Path> = ["/data/data", "/data/user_de/0", "/data/misc/profiles"]
+        .iter()
+        .map(Path::new)
+        .filter(|p| p.is_dir())
+        .collect();
+    let label = LabelFile::open_default().expect("open file_contexts");
+    let device = device_restorecon_plan(&roots, true);
+
+    let dry_run = || {
+        label
+            .restorecon(&roots)
+            .dry_run(true)
+            .use_digest(false)
+            .verbose(true)
+    };
+    let (stats, lines) = support::logged(|| dry_run().run().expect("restorecon"));
+    let ours: BTreeMap<PathBuf, String> = lines
+        .iter()
+        .filter_map(|line| {
+            let rest = line.strip_prefix("Would relabel ")?;
+            let (path, rest) = rest.split_once(" from ")?;
+            let (_, to) = rest.split_once(" to ")?;
+            Some((PathBuf::from(path), to.to_owned()))
+        })
+        .collect();
+    eprintln!("{test}: {stats:?}");
+    assert_eq!(ours, device, "rsguard and the device disagree on {roots:?}");
+    assert_eq!(stats.errors, 0, "{stats:?}");
+
+    let all = dry_run()
+        .verbose(false)
+        .skip_app_data(false)
+        .run()
+        .expect("restorecon");
+    assert!(all.changed > stats.changed, "{all:?}");
+}
+
 #[test]
 fn restorecon_relabels_like_the_device() {
     let test = "restorecon_relabels_like_the_device";

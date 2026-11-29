@@ -213,6 +213,102 @@ fn realpath_stays_under_the_alternative_root() {
     assert_eq!((outside.examined, outside.errors), (0, 1), "{outside:?}");
 }
 
+/// `skip_app_data` leaves package paths alone, labels a directory of
+/// package directories without walking it, and walks a profile
+/// directory without labeling it. Paths are matched without the
+/// alternative root. On Android the device's release decides two of the
+/// rules; elsewhere the latest release's rules apply.
+#[test]
+fn app_data_is_left_to_installd() {
+    let scratch = Scratch::new("appdata");
+    let label = match_all_policy(&scratch);
+    let image = scratch.0.join("image");
+    for dir in [
+        "data/data/com.c",
+        "data/user/0/com.a",
+        "data/user_de/0",
+        "data/misc/profiles/cur/0",
+        "data/other",
+    ] {
+        std::fs::create_dir_all(image.join(dir)).unwrap();
+    }
+    for file in [
+        "data/data/com.c/f",
+        "data/data/stray",
+        "data/user/0/com.a/f",
+        "data/misc/profiles/cur/0/p",
+        "data/other/f",
+    ] {
+        std::fs::write(image.join(file), b"").unwrap();
+    }
+
+    let api: u32 = if cfg!(target_os = "android") {
+        let out = std::process::Command::new("/system/bin/getprop")
+            .arg("ro.build.version.sdk")
+            .output()
+            .expect("getprop");
+        String::from_utf8_lossy(&out.stdout).trim().parse().unwrap()
+    } else {
+        u32::MAX
+    };
+    // Android 12 added the profile rule; from Android 13 `/data/data` is
+    // walked and the package paths below it skipped one by one.
+    let profiles = u64::from(api >= 31);
+    let below_data_data = if api >= 33 { 2 } else { 0 };
+
+    let run = |path: &'static str, skip: bool, threads: usize| {
+        label
+            .restorecon([path])
+            .alternative_root(&image)
+            .skip_app_data(skip)
+            .dry_run(true)
+            .use_digest(false)
+            .write_digest(false)
+            .threads(threads)
+            .run()
+            .unwrap()
+    };
+    for threads in [1, 4] {
+        // data, data/data, data/user, data/user/0, data/user_de,
+        // data/user_de/0, data/misc, .../profiles, .../cur, .../cur/0,
+        // .../cur/0/p, data/other, data/other/f.
+        let on = run("/data", true, threads);
+        assert_eq!(
+            counters(&on),
+            [13, 13 - profiles, profiles + below_data_data, 0, 0],
+            "threads={threads} {on:?}"
+        );
+        // Every one of the 18 entries.
+        let off = run("/data", false, threads);
+        assert_eq!(
+            counters(&off),
+            [18, 18, 0, 0, 0],
+            "threads={threads} {off:?}"
+        );
+    }
+
+    let package = run("/data/user/0/com.a/f", true, 1);
+    assert_eq!(counters(&package), [0, 0, 1, 0, 0], "{package:?}");
+    let container = run("/data/user/0", true, 1);
+    assert_eq!(counters(&container), [1, 1, 0, 0, 0], "{container:?}");
+    let profile = run("/data/misc/profiles/cur/0", true, 1);
+    assert_eq!(
+        counters(&profile),
+        [2, 2 - profiles, profiles, 0, 0],
+        "{profile:?}"
+    );
+    // Not recursive: the profile directory is labeled, as in AOSP.
+    let single = label
+        .restorecon(["/data/misc/profiles/cur/0"])
+        .alternative_root(&image)
+        .skip_app_data(true)
+        .recursive(false)
+        .dry_run(true)
+        .run()
+        .unwrap();
+    assert_eq!(counters(&single), [1, 1, 0, 0, 0], "{single:?}");
+}
+
 /// A directory reached again below itself through a bind mount is left
 /// alone with a warning, as libselinux 3.12 does. Needs `mount`, so it
 /// runs as root (the VM's root stage, Android with `adb root`).
