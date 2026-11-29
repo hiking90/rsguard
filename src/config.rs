@@ -203,6 +203,133 @@ impl PolicyRoot {
         crate::path::SelinuxPaths::from_config(self)
     }
 
+    // The lookups below read this root's files where the functions of
+    // the same name read the system root's. Whatever they check against
+    // the policy (context lists, MLS) is checked against the running
+    // one, as libselinux does after `selinux_set_policy_root`.
+
+    /// [`getseuserbyname`](crate::getseuserbyname) with this root's
+    /// `seusers` and `REQUIRESEUSERS`.
+    pub fn getseuserbyname(&self, linux_user: &str) -> Result<crate::SeUserEntry> {
+        crate::seusers::getseuserbyname_in(self, linux_user)
+    }
+
+    /// [`getseuser`](crate::getseuser) with this root's `logins/` and
+    /// `seusers`.
+    pub fn getseuser(&self, linux_user: &str, service: Option<&str>) -> Result<crate::SeUserEntry> {
+        crate::seusers::getseuser_in(self, linux_user, service)
+    }
+
+    /// [`default_type_for_role`](crate::default_type_for_role) from this
+    /// root's `default_type`.
+    pub fn default_type_for_role(&self, role: &str) -> Result<Option<String>> {
+        crate::policy_files::default_type_for_role_in(self.path(FilePathIndex::DefaultType), role)
+    }
+
+    /// [`context_for_media`](crate::context_for_media) from this root's
+    /// `contexts/files/media`.
+    pub fn context_for_media(&self, media: &str) -> Result<Option<crate::SecurityContext>> {
+        crate::policy_files::context_for_media_in(self.path(FilePathIndex::MediaContexts), media)
+    }
+
+    /// [`SecurityContext::is_customizable`](crate::SecurityContext::is_customizable)
+    /// against this root's `customizable_types`, read on each call
+    /// unless this is [`system`](Self::system).
+    pub fn is_customizable(&self, context: &crate::SecurityContext) -> Result<bool> {
+        let list = crate::policy_files::customizable_types(self)?;
+        let ty = context.type_()?;
+        Ok(list.iter().any(|t| t == ty))
+    }
+
+    /// [`SecurityContext::check_securetty`](crate::SecurityContext::check_securetty)
+    /// against this root's `securetty_types`, read on each call unless
+    /// this is [`system`](Self::system).
+    pub fn check_securetty(&self, context: &crate::SecurityContext) -> Result<bool> {
+        let list = crate::policy_files::securetty_types(self)?;
+        let ty = context.type_()?;
+        Ok(list.iter().any(|t| t == ty))
+    }
+
+    /// [`booleans::boolean_sub`](crate::booleans::boolean_sub) with this
+    /// root's `booleans.subs_dist`, as libsemanage reads a policy store's.
+    pub fn boolean_sub(&self, name: &str) -> String {
+        crate::booleans::boolean_sub_in(self, name)
+    }
+
+    /// [`SecurityContext::ordered_contexts_for_se_user`](crate::SecurityContext::ordered_contexts_for_se_user)
+    /// from `from`, with this root's `contexts/users/`, `default_contexts`
+    /// and `failsafe_context`.
+    pub fn ordered_contexts_for_se_user(
+        &self,
+        from: &crate::SecurityContext,
+        linux_user: &str,
+    ) -> Result<Vec<crate::SecurityContext>> {
+        from.ordered_contexts_in(self, linux_user, None)
+    }
+
+    /// [`SecurityContext::default_for_se_user`](crate::SecurityContext::default_for_se_user)
+    /// with this root's files.
+    pub fn default_for_se_user(
+        &self,
+        from: &crate::SecurityContext,
+        linux_user: &str,
+    ) -> Result<crate::SecurityContext> {
+        first(
+            self.ordered_contexts_for_se_user(from, linux_user)?,
+            "default_for_se_user: no reachable context",
+        )
+    }
+
+    /// [`SecurityContext::default_for_se_user_with_role`](crate::SecurityContext::default_for_se_user_with_role)
+    /// with this root's files.
+    pub fn default_for_se_user_with_role(
+        &self,
+        from: &crate::SecurityContext,
+        linux_user: &str,
+        role: &str,
+    ) -> Result<crate::SecurityContext> {
+        from.default_with_role_in(self, linux_user, role, None)
+    }
+
+    /// [`SecurityContext::default_for_se_user_with_role_level`](crate::SecurityContext::default_for_se_user_with_role_level)
+    /// with this root's files.
+    pub fn default_for_se_user_with_role_level(
+        &self,
+        from: &crate::SecurityContext,
+        linux_user: &str,
+        role: &str,
+        level: &str,
+    ) -> Result<crate::SecurityContext> {
+        from.with_range(level)?
+            .default_with_role_in(self, linux_user, role, Some(level))
+    }
+
+    /// [`SecurityContext::ordered_contexts_for_se_user_with_level`](crate::SecurityContext::ordered_contexts_for_se_user_with_level)
+    /// with this root's files.
+    pub fn ordered_contexts_for_se_user_with_level(
+        &self,
+        from: &crate::SecurityContext,
+        linux_user: &str,
+        level: &str,
+    ) -> Result<Vec<crate::SecurityContext>> {
+        from.with_range(level)?
+            .ordered_contexts_in(self, linux_user, Some(level))
+    }
+
+    /// [`SecurityContext::default_for_se_user_with_level`](crate::SecurityContext::default_for_se_user_with_level)
+    /// with this root's files.
+    pub fn default_for_se_user_with_level(
+        &self,
+        from: &crate::SecurityContext,
+        linux_user: &str,
+        level: &str,
+    ) -> Result<crate::SecurityContext> {
+        first(
+            self.ordered_contexts_for_se_user_with_level(from, linux_user, level)?,
+            "default_for_se_user_with_level: no reachable context",
+        )
+    }
+
     /// libselinux's compile-time fallback when `SELINUXTYPE` is
     /// absent. Used so `path::*` getters return the same default
     /// paths libselinux does even on hosts without an
@@ -401,6 +528,13 @@ impl PolicyRoot {
             require_seusers,
         }
     }
+}
+
+/// The first context of a list, or `what` as the error.
+fn first(list: Vec<crate::SecurityContext>, what: &'static str) -> Result<crate::SecurityContext> {
+    list.into_iter()
+        .next()
+        .ok_or_else(|| Error::operation_failed(what))
 }
 
 #[cfg(test)]

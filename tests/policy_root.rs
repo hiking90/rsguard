@@ -201,3 +201,148 @@ fn customizable_types_come_from_the_policy_root() {
     let reset = run();
     assert_eq!((reset.changed, reset.skipped), (1, 0), "{reset:?}");
 }
+
+/// A policy root with one entry in each file the root's lookups read.
+fn lookup_root(scratch: &Scratch) -> PathBuf {
+    let root = scratch.0.join("etc/selinux/store");
+    write(
+        &root.join("seusers"),
+        "alice:staff_u:s0\n__default__:user_u:s0\n",
+    );
+    write(&root.join("logins/alice"), "sshd:guest_u:s0\n");
+    write(&root.join("contexts/default_type"), "staff_r:staff_t\n");
+    write(
+        &root.join("contexts/files/media"),
+        "cdrom system_u:object_r:removable_device_t:s0\n",
+    );
+    write(&root.join("contexts/customizable_types"), "custom_t\n");
+    write(&root.join("contexts/securetty_types"), "tty_device_t\n");
+    write(&root.join("booleans.subs_dist"), "old_name new_name\n");
+    write(
+        &root.join("contexts/x_contexts"),
+        "property WM_NAME system_u:object_r:x_wm_t:s0\n",
+    );
+    write(
+        &root.join("contexts/sepgsql_contexts"),
+        "db_table *.*.secret system_u:object_r:secret_table_t:s0\n",
+    );
+    write(&root.join("contexts/default_contexts"), "");
+    write(
+        &root.join("contexts/failsafe_context"),
+        "unconfined_r:unconfined_t:s0-s0:c0.c1023\n",
+    );
+    root
+}
+
+/// Each lookup of a [`PolicyRoot`] reads that root's file. None of
+/// these asks the kernel, so they run on every host.
+#[test]
+fn lookups_read_the_given_root() {
+    use rsguard::object_contexts::{DbContexts, DbObjectKind, XContexts, XObjectKind};
+    use rsguard::SecurityContext;
+    let scratch = Scratch::new("lookups");
+    let root = PolicyRoot::at(lookup_root(&scratch)).unwrap();
+
+    assert_eq!(root.getseuserbyname("alice").unwrap().seuser, "staff_u");
+    assert_eq!(root.getseuserbyname("bob").unwrap().seuser, "user_u");
+    assert_eq!(
+        root.getseuser("alice", Some("sshd")).unwrap().seuser,
+        "guest_u"
+    );
+    assert_eq!(
+        root.getseuser("alice", Some("login")).unwrap().seuser,
+        "staff_u"
+    );
+    assert_eq!(
+        root.default_type_for_role("staff_r").unwrap().as_deref(),
+        Some("staff_t")
+    );
+    assert_eq!(
+        root.context_for_media("cdrom").unwrap().unwrap().raw(),
+        "system_u:object_r:removable_device_t:s0"
+    );
+    // A context without asking the kernel: a spec's.
+    let ctx = |ty: &str| -> SecurityContext {
+        LabelFile::from_bytes(format!("/a\tu:object_r:{ty}:s0\n").as_bytes())
+            .unwrap()
+            .lookup("/a", libc::S_IFREG)
+            .unwrap()
+            .into_context()
+    };
+    assert!(root.is_customizable(&ctx("custom_t")).unwrap());
+    assert!(!root.is_customizable(&ctx("etc_t")).unwrap());
+    assert!(root.check_securetty(&ctx("tty_device_t")).unwrap());
+    assert!(!root.check_securetty(&ctx("etc_t")).unwrap());
+    assert_eq!(root.boolean_sub("old_name"), "new_name");
+    assert_eq!(root.boolean_sub("other"), "other");
+    let x = XContexts::open_in(&root).unwrap();
+    assert_eq!(
+        x.lookup(XObjectKind::Property, "WM_NAME"),
+        Some("system_u:object_r:x_wm_t:s0")
+    );
+    let db = DbContexts::open_in(&root).unwrap();
+    assert_eq!(
+        db.lookup(DbObjectKind::Table, "pg.public.secret"),
+        Some("system_u:object_r:secret_table_t:s0")
+    );
+}
+
+/// `REQUIRESEUSERS` comes from the root's config: `under` reads it, so a
+/// user no `seusers` line maps fails there.
+#[test]
+fn require_seusers_comes_from_the_sysroot() {
+    let scratch = Scratch::new("require");
+    write(
+        &scratch.0.join("etc/selinux/config"),
+        "SELINUXTYPE=store\nREQUIRESEUSERS=1\n",
+    );
+    let dir = lookup_root(&scratch);
+    write(&dir.join("seusers"), "alice:staff_u:s0\n");
+    let root = PolicyRoot::under(&scratch.0);
+    assert!(root.require_seusers());
+    assert_eq!(root.getseuserbyname("alice").unwrap().seuser, "staff_u");
+    assert!(root.getseuserbyname("bob").is_err());
+    // `at` reads no config, so the setting is off.
+    let at = PolicyRoot::at(&dir).unwrap();
+    assert_eq!(at.getseuserbyname("bob").unwrap().seuser, "bob");
+}
+
+/// The context lists read the root's `default_contexts` and
+/// `failsafe_context`, and check the result against the running policy,
+/// so this runs where SELinux is enabled and the targeted policy knows
+/// `unconfined_u`.
+#[test]
+fn context_lists_read_the_given_root() {
+    use rsguard::SecurityContext;
+    if !rsguard::Selinux::is_enabled() {
+        eprintln!("SKIP context_lists_read_the_given_root: SELinux is disabled");
+        return;
+    }
+    let scratch = Scratch::new("lists");
+    let root = PolicyRoot::at(lookup_root(&scratch)).unwrap();
+    let from = SecurityContext::current().expect("current context");
+    let failsafe = "unconfined_u:unconfined_r:unconfined_t:s0-s0:c0.c1023";
+    let Ok(list) = root.ordered_contexts_for_se_user(&from, "unconfined_u") else {
+        eprintln!("SKIP context_lists_read_the_given_root: the policy rejects {failsafe}");
+        return;
+    };
+    // Nothing in the root's empty default_contexts: the failsafe context.
+    let raws: Vec<_> = list.iter().map(|c| c.raw().to_owned()).collect();
+    assert_eq!(raws, [failsafe]);
+    assert_eq!(
+        root.default_for_se_user(&from, "unconfined_u")
+            .unwrap()
+            .raw(),
+        failsafe
+    );
+    let with_level = root
+        .default_for_se_user_with_level(&from, "unconfined_u", "s0")
+        .unwrap();
+    assert_eq!(
+        with_level.raw(),
+        "unconfined_u:unconfined_r:unconfined_t:s0"
+    );
+    assert!(root
+        .default_for_se_user_with_role(&from, "unconfined_u", "staff_r")
+        .is_err());
+}

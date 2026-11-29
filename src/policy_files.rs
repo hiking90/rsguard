@@ -204,8 +204,19 @@ pub(crate) fn customizable_types(root: &PolicyRoot) -> Result<Arc<Vec<String>>> 
 /// `selinux_check_securetty_context` after type extraction.
 /// `SecurityContext::check_securetty` is the public entry point.
 pub(crate) fn is_securetty_type(type_name: &str) -> Result<bool> {
-    let list = securetty_list(PolicyRoot::system().path(FilePathIndex::SecurettyTypes))?;
+    let list = securetty_types(PolicyRoot::system())?;
     Ok(list.iter().any(|t| t == type_name))
+}
+
+/// The `securetty_types` of `root`, kept like [`customizable_types`].
+pub(crate) fn securetty_types(root: &PolicyRoot) -> Result<Arc<Vec<String>>> {
+    let path = root.path(FilePathIndex::SecurettyTypes);
+    if std::ptr::eq(root, PolicyRoot::system()) {
+        return securetty_list(path);
+    }
+    Ok(Arc::new(
+        read_lines(path)?.map_or_else(Vec::new, parse_securetty),
+    ))
 }
 
 /// Resolve a default type for `role` from the policy's `default_type`
@@ -218,7 +229,7 @@ pub fn default_type_for_role(role: &str) -> Result<Option<String>> {
     default_type_for_role_in(PolicyRoot::system().path(FilePathIndex::DefaultType), role)
 }
 
-fn default_type_for_role_in(path: &Path, role: &str) -> Result<Option<String>> {
+pub(crate) fn default_type_for_role_in(path: &Path, role: &str) -> Result<Option<String>> {
     let Some(file) = open_optional(path)? else {
         return Ok(None);
     };
@@ -251,7 +262,7 @@ pub fn context_for_media(media: &str) -> Result<Option<SecurityContext>> {
     )
 }
 
-fn context_for_media_in(path: &Path, media: &str) -> Result<Option<SecurityContext>> {
+pub(crate) fn context_for_media_in(path: &Path, media: &str) -> Result<Option<SecurityContext>> {
     let Some(file) = open_optional(path)? else {
         return Ok(None);
     };

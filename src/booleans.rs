@@ -46,18 +46,23 @@ fn bool_path(name: &str) -> Result<PathBuf> {
     Ok(selinux.mount_path().join("booleans").join(name))
 }
 
-/// Resolve a boolean name through `booleans.subs_dist` if present. Most
-/// distributions don't ship a subs file for booleans, but the table is
-/// part of libselinux's API and policy-aware tools depend on it.
 fn resolve_alias(name: &str) -> String {
-    // `booleans_subs()` returns `Err(SelinuxNotEnabled)` on hosts
-    // without `/etc/selinux/config` — that's just "no subs file
-    // available", which is identical to "subs file empty". Either
-    // way fall back to identity.
-    let Ok(selinux) = crate::init::Selinux::as_self() else {
-        return name.to_owned();
-    };
-    let Ok(content) = fs::read_to_string(selinux.paths().booleans_subs()) else {
+    boolean_sub(name)
+}
+
+/// The boolean `name` stands for in the system policy root's
+/// `booleans.subs_dist`, or `name` itself; libselinux's
+/// `selinux_boolean_sub`. The boolean functions of this module resolve
+/// names this way. [`PolicyRoot::boolean_sub`](crate::PolicyRoot::boolean_sub)
+/// reads another root's table. SELinux need not be enabled.
+pub fn boolean_sub(name: &str) -> String {
+    boolean_sub_in(crate::PolicyRoot::system(), name)
+}
+
+/// [`boolean_sub`] with the table of `root`. Most distributions ship no
+/// table; a missing or unreadable one maps every name to itself.
+pub(crate) fn boolean_sub_in(root: &crate::PolicyRoot, name: &str) -> String {
+    let Ok(content) = fs::read_to_string(root.paths().booleans_subs()) else {
         return name.to_owned();
     };
     for line in content.lines() {

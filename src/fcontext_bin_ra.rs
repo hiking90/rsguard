@@ -90,9 +90,11 @@ pub const MAGIC: u32 = 0x5241_4243;
 ///   bytes so the blob starts on an 8-byte boundary from the archive
 ///   base. With `mmap` returning page-aligned addresses, that
 ///   transitively makes the absolute address of every DFA blob
-///   8-byte aligned — required for `dense::DFA::from_bytes_unchecked`
-///   (which checks `align_of::<StateID>() == 4` on the input slice)
-///   and harmless for sparse DFAs (alignment 1).
+///   8-byte aligned — required for `dense::DFA::from_bytes` (which
+///   checks `align_of::<StateID>() == 4` on the input slice) and
+///   harmless for sparse DFAs (alignment 1). The blob holds the DFA
+///   without regex-automata's own leading padding, which is sized for
+///   the address of the writer's buffer.
 /// - 4: same layout; each DFA matches the whole key as `^(?:re)$`
 ///   (libselinux 3.12's anchoring). A version 3 DFA was built from
 ///   `^re$`, which anchors only the outer branches of a top-level `|`,
@@ -103,7 +105,7 @@ pub const FORMAT_VERS: u16 = 4;
 /// padded to from the archive base.
 ///
 /// 8 is picked because:
-/// - `regex_automata::dfa::dense::DFA::from_bytes_unchecked` requires
+/// - `regex_automata::dfa::dense::DFA::from_bytes` requires
 ///   alignment of `align_of::<StateID>() == 4`, but
 /// - the upstream `wire::alloc_aligned_buffer<T>` helper caps at 8 and
 ///   the `skip_initial_padding` reader tolerates up to 7 NUL bytes —
@@ -192,7 +194,7 @@ pub(crate) struct RaRegexSpec {
     pub regex_str: Cow<'static, str>,
     pub prefix_len: u16,
     pub file_kind: u8,
-    /// Serialized DFA bytes ready for `from_bytes_unchecked`.
+    /// Serialized DFA bytes for `from_bytes`.
     ///
     /// - [`Cow::Owned`] when the archive was parsed from a heap buffer
     ///   (legacy `read()` path, writer-side construction).
@@ -294,7 +296,7 @@ pub(crate) fn write(archive: &RaArchive) -> Result<Vec<u8>> {
             // multiple of DFA_ALIGNMENT. Mmap base addresses are
             // page-aligned, so an offset that's 8-byte aligned makes
             // the absolute address 8-byte aligned too — which is
-            // what `dense::DFA::from_bytes_unchecked` checks against
+            // what `dense::DFA::from_bytes` checks against
             // `align_of::<StateID>()` after `skip_initial_padding`.
             let pad = (DFA_ALIGNMENT - (out.len() % DFA_ALIGNMENT)) % DFA_ALIGNMENT;
             out.resize(out.len() + pad, 0);
@@ -542,61 +544,36 @@ fn read_string(r: &mut Bytes<'_>, len: usize) -> Result<String> {
         .map_err(|e| Error::not_utf8("fcontext_bin_ra: read_string", e))
 }
 
-/// Try to deserialize a regex-automata dense DFA from its byte slice
-/// (the writer emits whatever `DFA::to_bytes_little_endian` produces).
-/// Owned `Vec<u32>` form because the caller stores the DFA as part of
-/// its long-lived spec tree.
+/// Deserialize a regex-automata dense DFA from its byte slice (the
+/// writer emits `DFA::to_bytes_little_endian` without its leading
+/// padding), into an owned `Vec<u32>` copy.
 ///
-/// Uses `from_bytes_unchecked`: validation is skipped because the
-/// caller has already verified the archive's `src_sha256` and
-/// `ra_version` header fields against the live text source. Skipping
-/// the structural validation cuts a measurable share off cold load
-/// (the `from_bytes` checker re-walks every transition table).
-///
-/// If the archive is somehow corrupted past the header check, the
-/// resulting DFA may misbehave on lookup — but the same fate awaits
-/// any program reading a tampered cache file. We log and fall back to
-/// text in the loader, so partial truncation surfaces as an
-/// `InvalidData` error well before we get here.
+/// Uses the checked `from_bytes`, as the lookup path does
+/// (`RegexSpec::regex`): the header's `src_sha256` identifies the text
+/// the archive was built from, not the archive's own bytes, so a
+/// corrupt transition table must be caught here rather than passed to
+/// `from_bytes_unchecked`, where regex-automata documents it as
+/// undefined behavior.
 pub(crate) fn deserialize_dense_dfa(bytes: &[u8]) -> Result<DenseDFA<Vec<u32>>> {
-    // SAFETY: the archive carries an sha256 stamp that the reader
-    // (in `read`) already compared to the live text source. Any byte
-    // tampering downstream of that check would also defeat the
-    // sha256, so we trust the buffer here.
-    let dfa_view = unsafe {
-        DenseDFA::from_bytes_unchecked(bytes)
-            .map_err(|e| {
-                log::warn!(
-                    "fcontext_bin_ra: dense dfa::from_bytes_unchecked failed: {}",
-                    e
-                );
-                Error::invalid_data("fcontext_bin_ra: dense dfa deserialization failed")
-            })?
-            .0
-    };
+    let (dfa_view, _) = DenseDFA::from_bytes(bytes).map_err(|e| {
+        log::warn!("fcontext_bin_ra: dense dfa::from_bytes failed: {}", e);
+        Error::invalid_data("fcontext_bin_ra: dense dfa deserialization failed")
+    })?;
     Ok(dfa_view.to_owned())
 }
 
 /// Sparse-DFA counterpart of [`deserialize_dense_dfa`]. Test-only:
-/// production code always goes through `RegexSpec::regex()`'s lazy
-/// init path which calls `from_bytes_unchecked` inline.
+/// production code goes through `RegexSpec::regex()`'s lazy init path,
+/// which calls the same checked `from_bytes` inline.
 #[cfg(test)]
 pub(crate) fn deserialize_sparse_dfa(
     bytes: &[u8],
 ) -> Result<regex_automata::dfa::sparse::DFA<Vec<u8>>> {
     use regex_automata::dfa::sparse::DFA as SparseDFA;
-    // SAFETY: see `deserialize_dense_dfa`.
-    let dfa_view = unsafe {
-        SparseDFA::from_bytes_unchecked(bytes)
-            .map_err(|e| {
-                log::warn!(
-                    "fcontext_bin_ra: sparse dfa::from_bytes_unchecked failed: {}",
-                    e
-                );
-                Error::invalid_data("fcontext_bin_ra: sparse dfa deserialization failed")
-            })?
-            .0
-    };
+    let (dfa_view, _) = SparseDFA::from_bytes(bytes).map_err(|e| {
+        log::warn!("fcontext_bin_ra: sparse dfa::from_bytes failed: {}", e);
+        Error::invalid_data("fcontext_bin_ra: sparse dfa deserialization failed")
+    })?;
     Ok(dfa_view.to_owned())
 }
 
@@ -634,8 +611,9 @@ mod tests {
             .thompson(thompson::Config::new().utf8(false))
             .build(pattern)
             .expect("build dfa");
-        let (bytes, _) = dfa.to_bytes_little_endian();
-        bytes
+        // As `to_bin_ra` stores it: without regex-automata's padding.
+        let (bytes, padding) = dfa.to_bytes_little_endian();
+        bytes[padding..].to_vec()
     }
 
     fn build_sparse(pattern: &str) -> Vec<u8> {
@@ -727,6 +705,21 @@ mod tests {
         use regex_automata::{Anchored, Input};
         let input = Input::new("/bin/bash".as_bytes()).anchored(Anchored::Yes);
         assert!(dfa.try_search_fwd(&input).unwrap().is_some());
+    }
+
+    /// A DFA blob whose transition table is damaged after the header
+    /// checks is refused by the checked deserializer instead of being
+    /// used. The archive's header has nothing that covers these bytes.
+    #[test]
+    fn a_damaged_dfa_is_refused() {
+        let arch = synth_archive();
+        let bytes = write(&arch).unwrap();
+        let mut parsed = read(&bytes, Some(&arch.src_sha256)).expect("read");
+        let blob = parsed.nodes[0].regex_specs[0].dfa_bytes.to_mut();
+        assert!(deserialize_dense_dfa(blob).is_ok());
+        let mid = blob.len() / 2;
+        blob[mid..mid + 32].fill(0xff);
+        assert!(deserialize_dense_dfa(blob).is_err());
     }
 
     #[test]

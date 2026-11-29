@@ -20,7 +20,7 @@ library.
 |---|---|
 | `Selinux` (`init`) | `is_selinux_enabled`, selinuxfs discovery, `security_compute_av_flags`, `security_compute_create`, `security_compute_create_name`, `security_getenforce`, `security_setenforce`, `security_load_policy` |
 | `SecurityContext` | `getcon`, `context_new` with `context_*_get` / `context_*_set`, `selinux_check_access` (with `auditdata`), `get_ordered_context_list` / `get_default_context` and their `_with_level` / `_with_role` / `_with_rolelevel` forms (with the `failsafe_context` fallback), `security_compute_av_flags`, `security_compute_create_name` |
-| `Avc` | `avc.c` (cache, `avc_has_perm` with `auditdata`, `avc_has_perm_noaudit` and `avc_audit`, audit decisions, callbacks, `avc_open`'s `AVC_OPT_SETENFORCE` as `Avc::set_mode`); `NetlinkListener` for `SETENFORCE` / `POLICYLOAD` |
+| `Avc` | `avc.c` (cache, `avc_has_perm` with `auditdata`, `avc_has_perm_noaudit` and `avc_audit`, audit decisions, callbacks, `avc_open`'s `AVC_OPT_SETENFORCE` as `Avc::set_mode`, `avc_compute_create` with its cached SID, `avc_compute_member`); `NetlinkListener` for `SETENFORCE` / `POLICYLOAD` |
 | `Status` | `selinux_status_*` (kernel status page) |
 | `LabelFile` | `selabel_open(SELABEL_CTX_FILE)`, `selabel_lookup`, `selabel_lookup_best_match`, `selabel_partial_match`, digests; `SELINUX_CB_VALIDATE` as `LabelFileBuilder::validate_with`, with setfiles' canonicalizing check as `canonicalize_spec_context` |
 | `restorecon` | `selinux_restorecon`, `selinux_restorecon_parallel` (with hard-link tracking, progress, and skipping filesystems without `seclabel`), `selinux_restorecon_xattr` |
@@ -30,7 +30,7 @@ library.
 | `procattr` | `ProcAttr::get`/`set` for the `get*con`/`set*con` family (exec, fscreate, keycreate, sockcreate, …), `getpidcon`, `getprevcon`, `getpidprevcon`, `setexecfilecon` |
 | `getpeercon` | `getpeercon` |
 | `check` | `security_check_context`, `security_canonicalize_context` |
-| `booleans` | `security_get_boolean_*`, `security_set_boolean*`, `security_commit_booleans` |
+| `booleans` | `security_get_boolean_*`, `security_set_boolean*`, `security_commit_booleans`, `selinux_boolean_sub` |
 | `stringrep` | `string_to_security_class`, `security_av_string` and friends |
 | `trans` | `setrans_client.c` (`mcstransd` translation and colors) |
 | `seusers` | `getseuserbyname` (with `%group` lines and `REQUIRESEUSERS`), `getseuser` |
@@ -158,12 +158,13 @@ items separated by commas).
 - A file on a read-only filesystem is skipped with an info line, as in
   libselinux 3.11, on Android too.
 - A policy root other than the system's is a value (`PolicyRoot::at`,
-  `PolicyRoot::under`) passed to `LabelFileBuilder::policy_root` and
-  `RestoreconRun::policy_root`; libselinux's `selinux_set_policy_root`
-  and `selinux_reset_config` change the root of the whole process, and
-  are not provided. The other lookups (context lists, seusers,
-  `securetty_types`, media, default type, boolean subs, x and db
-  contexts) read the system's root only. `PolicyRoot::at` takes the
+  `PolicyRoot::under`) passed to `LabelFileBuilder::policy_root`,
+  `RestoreconRun::policy_root` and `XContexts`/`DbContexts::open_in`,
+  or asked directly: `PolicyRoot` has the context list, seusers,
+  `customizable_types`, `securetty_types`, media, default type and
+  boolean subs lookups, reading its own files. libselinux's
+  `selinux_set_policy_root` and `selinux_reset_config` change the root
+  of the whole process, and are not provided. `PolicyRoot::at` takes the
   type from the last component as libselinux does, but reads no config,
   so `REQUIRESEUSERS` is off; libselinux keeps the value of the config
   it read before. `selinux_*_path` and the default `file_contexts` do
@@ -179,6 +180,9 @@ items separated by commas).
   so two stores that list them in another order are incomparable there
   and equal here. From 3.8 libselinux leaves the context out, so stores
   that differ only in contexts are equal there and incomparable here.
+- `Avc::compute_create` keeps its answer in the AVC entry, as
+  `avc_compute_create` does, but not an answer computed under a policy
+  that a load has replaced since; libselinux keeps that one too.
 - `Avc::set_mode` fixes the AVC's decisions as enforcing or permissive,
   as `avc_open`'s `AVC_OPT_SETENFORCE` does, and can be changed at any
   time. While the mode is fixed, a kernel `setenforce` is reported once

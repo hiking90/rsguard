@@ -323,7 +323,15 @@ macro_rules! object_contexts {
                 "SELinux need not be enabled.",
             )]
             pub fn open_default() -> Result<Self> {
-                Self::open(PolicyRoot::system().path($index))
+                Self::open_in(PolicyRoot::system())
+            }
+
+            #[doc = concat!(
+                "[`open_default`](Self::open_default) below `root`, as `", $c_path,
+                "` gives it after `selinux_set_policy_root`.",
+            )]
+            pub fn open_in(root: &PolicyRoot) -> Result<Self> {
+                Self::open(root.path($index))
             }
 
             /// Parse one file's worth of lines held in memory.

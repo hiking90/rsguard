@@ -191,6 +191,18 @@ impl AvcKey {
 #[derive(Debug, Clone)]
 pub(crate) struct AvcEntry {
     pub(crate) avd: AvDecision,
+    /// [`Avc::compute_create`]'s answer for this key, once asked; the
+    /// `create_sid` of libselinux's `avc_entry`.
+    pub(crate) create_sid: Option<SecurityId>,
+}
+
+impl AvcEntry {
+    pub(crate) fn new(avd: AvDecision) -> Self {
+        Self {
+            avd,
+            create_sid: None,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -854,6 +866,66 @@ impl Avc {
         self.table.context_to_sid(context)
     }
 
+    /// The SID of an object of `tclass` that `ssid` creates in or under
+    /// `tsid`; libselinux's `avc_compute_create`.
+    /// [`SecurityContext::compute_create`] gives the context without the
+    /// AVC.
+    ///
+    /// The answer is kept in the AVC's entry for the three, so later
+    /// calls do not ask the kernel; it goes with the entry when the
+    /// entry is evicted, on [`reset`](Self::reset) and on a policy load.
+    /// Without an entry, one is made first from a decision for no
+    /// permission, as libselinux does, so the first call asks the kernel
+    /// twice. Unlike libselinux, an answer computed under a policy that
+    /// has since been replaced is returned but not kept.
+    pub fn compute_create(
+        &self,
+        ssid: &SecurityId,
+        tsid: &SecurityId,
+        tclass: SecurityClass,
+    ) -> Result<SecurityId> {
+        let _ = self.status.updated();
+        let key = AvcKey::new(ssid, tsid, tclass);
+        let selinux = Selinux::as_self().map_err(|_| Error::SelinuxNotEnabled)?;
+        let seqno = match self.table.create_entry(key)? {
+            Some((Some(sid), _)) => return Ok(sid),
+            Some((None, seqno)) => Some(seqno),
+            None => {
+                let avd =
+                    selinux.compute_av_flags_raw(ssid.context(), tsid.context(), tclass, 0)?;
+                let seqno = avd.seqno;
+                // A policy load since the query leaves no entry to keep
+                // the answer in; it is still returned.
+                match self.insert(ssid, tsid, tclass, 0, AvcEntry::new(avd)) {
+                    Ok(_) => Some(seqno),
+                    Err(Error::SeqnoOutdated { .. }) => None,
+                    Err(e) => return Err(e),
+                }
+            }
+        };
+        let raw = selinux.compute_create_raw(ssid.context(), tsid.context(), tclass)?;
+        let sid = self.context_to_sid(&SecurityContext::from_raw(raw))?;
+        if let Some(seqno) = seqno {
+            self.table.save_create_sid(key, &sid, seqno)?;
+        }
+        Ok(sid)
+    }
+
+    /// The SID of a polyinstantiated member of `tsid` for `ssid`;
+    /// libselinux's `avc_compute_member`. The kernel is asked every
+    /// time, as in libselinux. [`SecurityContext::compute_member`] gives
+    /// the context without the AVC.
+    pub fn compute_member(
+        &self,
+        ssid: &SecurityId,
+        tsid: &SecurityId,
+        tclass: SecurityClass,
+    ) -> Result<SecurityId> {
+        let selinux = Selinux::as_self().map_err(|_| Error::SelinuxNotEnabled)?;
+        let raw = selinux.compute_member_raw(ssid.context(), tsid.context(), tclass)?;
+        self.context_to_sid(&SecurityContext::from_raw(raw))
+    }
+
     pub(crate) fn ss_reset(&self, seqno: u32) -> Result<()> {
         self.table.ss_reset(seqno)
     }
@@ -989,6 +1061,33 @@ impl AvcTable {
         cache.entries.clear();
         cache.active_nodes = 0;
         self.generation.fetch_add(1, Ordering::Release);
+    }
+
+    /// The entry for `key`: its saved create SID, and its decision's
+    /// seqno. `None` when the key has no entry. Marks the entry used, as
+    /// libselinux's `avc_lookup` does.
+    fn create_entry(&self, key: AvcKey) -> Result<Option<(Option<SecurityId>, u32)>> {
+        let mut cache = self.cache.lock().map_err(|_| Error::lock_poisoned())?;
+        Ok(cache
+            .entries
+            .get(&key)
+            .map(|e| (e.create_sid.clone(), e.avd.seqno)))
+    }
+
+    /// Save `sid` as the create SID of `key`'s entry, if the entry is
+    /// still there and `seqno`, the policy the SID was computed under,
+    /// is not older than the latest policy load: a load in between
+    /// would leave the old policy's answer in the new cache. libselinux
+    /// saves it in any case.
+    fn save_create_sid(&self, key: AvcKey, sid: &SecurityId, seqno: u32) -> Result<()> {
+        let mut cache = self.cache.lock().map_err(|_| Error::lock_poisoned())?;
+        if seqno < cache.latest_notif {
+            return Ok(());
+        }
+        if let Some(entry) = cache.entries.peek_mut(&key) {
+            entry.create_sid = Some(sid.clone());
+        }
+        Ok(())
     }
 
     fn clear(&self) {
@@ -1317,7 +1416,7 @@ impl Avc {
                         Err(e) => return Err(e),
                     };
 
-                    let entry = AvcEntry { avd: avd.clone() };
+                    let entry = AvcEntry::new(avd.clone());
 
                     match self.insert(ssid, tsid, tclass, requested, entry) {
                         Ok(decision) => break decision,
@@ -1685,7 +1784,7 @@ mod tests {
         let mut avd = AvDecision::new(0);
         avd.allowed = 0b1111;
         avd.decided = 0b1111;
-        let entry = AvcEntry { avd };
+        let entry = AvcEntry::new(avd);
         avc.insert(&ssid, &tsid, tclass, requested, entry)
             .expect("seed cache entry");
 
@@ -1724,7 +1823,7 @@ mod tests {
         avd.allowed = 0b01;
         avd.decided = 0b11;
         // Requesting the granted bit folds nothing in, enforcing or not.
-        avc.insert(&ssid, &tsid, tclass, 0b01, AvcEntry { avd })
+        avc.insert(&ssid, &tsid, tclass, 0b01, AvcEntry::new(avd))
             .expect("seed cache entry");
 
         let events = Arc::new(AtomicU32::new(0));
@@ -1810,16 +1909,14 @@ mod tests {
     }
 
     fn entry(allowed: AccessVector, decided: AccessVector, flags: u32) -> AvcEntry {
-        AvcEntry {
-            avd: AvDecision {
-                allowed,
-                decided,
-                auditallow: 0,
-                auditdeny: ACCESS_VECTOR_ALL,
-                seqno: 0,
-                flags,
-            },
-        }
+        AvcEntry::new(AvDecision {
+            allowed,
+            decided,
+            auditallow: 0,
+            auditdeny: ACCESS_VECTOR_ALL,
+            seqno: 0,
+            flags,
+        })
     }
 
     const CLASS: SecurityClass = SecurityClass::new(6);
@@ -2002,7 +2099,7 @@ mod tests {
         let seed = || {
             let mut avd = AvDecision::new(0);
             avd.decided = 0b1;
-            avc.insert(&ssid, &tsid, tclass, 0, AvcEntry { avd })
+            avc.insert(&ssid, &tsid, tclass, 0, AvcEntry::new(avd))
                 .expect("seed cache entry");
         };
         let permissive = Arc::new(Mutex::new(Vec::new()));
@@ -2035,6 +2132,94 @@ mod tests {
         avc.set_mode(AvcMode::Kernel).unwrap();
         assert_eq!(avc.is_enforcing(), avc.kernel_enforcing());
         avc.remove_callback(handle);
+    }
+
+    /// A saved create SID lives as long as its entry: it is kept until
+    /// the cache is dropped or the entry evicted, and an answer from an
+    /// older policy is not saved.
+    #[test]
+    fn create_sids_go_with_their_entry() {
+        let table = AvcTable::default();
+        let s = table.context_to_sid(&ctx("u:r:a:s0")).unwrap();
+        let t = table.context_to_sid(&ctx("u:r:b:s0")).unwrap();
+        let new = table.context_to_sid(&ctx("u:r:new:s0")).unwrap();
+        let key = AvcKey::new(&s, &t, CLASS);
+        assert!(table.create_entry(key).unwrap().is_none());
+
+        for drop_all in [
+            (|t: &AvcTable| t.clear()) as fn(&AvcTable),
+            |t| t.reset(),
+            |t| t.ss_reset(0).unwrap(),
+        ] {
+            table.insert(&s, &t, CLASS, 0, entry(0, 0, 0)).unwrap();
+            assert_eq!(table.create_entry(key).unwrap(), Some((None, 0)));
+            table.save_create_sid(key, &new, 0).unwrap();
+            assert_eq!(
+                table.create_entry(key).unwrap(),
+                Some((Some(new.clone()), 0))
+            );
+            drop_all(&table);
+            assert!(table.create_entry(key).unwrap().is_none());
+        }
+
+        // Computed under policy 0, after policy 1 was loaded.
+        table.ss_reset(1).unwrap();
+        let mut current = entry(0, 0, 0);
+        current.avd.seqno = 1;
+        table.insert(&s, &t, CLASS, 0, current).unwrap();
+        table.save_create_sid(key, &new, 0).unwrap();
+        assert_eq!(table.create_entry(key).unwrap(), Some((None, 1)));
+        table.save_create_sid(key, &new, 1).unwrap();
+        assert_eq!(
+            table.create_entry(key).unwrap(),
+            Some((Some(new.clone()), 1))
+        );
+
+        // Evicted with the entry.
+        for n in 0..AVC_CACHE_SLOTS as u16 {
+            let mut other = entry(0, 0, 0);
+            other.avd.seqno = 1;
+            table
+                .insert(&s, &t, SecurityClass::new(1000 + n), 0, other)
+                .unwrap();
+        }
+        assert!(table.create_entry(key).unwrap().is_none());
+    }
+
+    /// `compute_create` and `compute_member` on a detached [`Avc`] give
+    /// the SIDs of the contexts the kernel computes, and the create SID
+    /// is answered from the entry afterwards.
+    #[test]
+    fn compute_create_and_member_give_the_kernels_sids() {
+        let Some(avc) = make_avc() else {
+            return;
+        };
+        let Ok(scon) = SecurityContext::current() else {
+            return;
+        };
+        // `/` exists and is labeled on Linux and Android alike; Android
+        // has no `/tmp`.
+        let tcon =
+            crate::xattr::SelinuxXattr::get_label(std::path::Path::new("/")).expect("label of /");
+        let tclass = crate::string_to_security_class("file").expect("class file");
+        let ssid = avc.context_to_sid(&scon).unwrap();
+        let tsid = avc.context_to_sid(&tcon).unwrap();
+
+        let created = avc.compute_create(&ssid, &tsid, tclass).unwrap();
+        let want = scon.compute_create(&tcon, tclass).unwrap();
+        assert_eq!(created.context(), want.raw());
+        let key = AvcKey::new(&ssid, &tsid, tclass);
+        assert_eq!(
+            avc.table.create_entry(key).unwrap().map(|(sid, _)| sid),
+            Some(Some(created.clone()))
+        );
+        assert_eq!(avc.compute_create(&ssid, &tsid, tclass).unwrap(), created);
+
+        let member = avc.compute_member(&ssid, &tsid, tclass).unwrap();
+        assert_eq!(
+            member.context(),
+            scon.compute_member(&tcon, tclass).unwrap().raw()
+        );
     }
 
     #[test]
