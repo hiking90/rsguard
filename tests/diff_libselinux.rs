@@ -115,10 +115,7 @@ struct Stats {
 
 #[test]
 fn host_file_contexts_lookup_matches_libselinux() {
-    let _ = env_logger::builder()
-        .is_test(true)
-        .filter_level(log::LevelFilter::Info)
-        .try_init();
+    init_logger();
 
     let fc_path = match find_system_file_contexts() {
         Some(p) => p,
@@ -289,10 +286,7 @@ fn finish_diff(stats: Stats, what: &str) {
 /// `file_contexts` to v6 with a v6-capable `sefcontext_compile` and
 /// points `RSGUARD_V6_BIN`/`RSGUARD_V5_BIN` at it.
 fn run_env_bin_diff(env_var: &str, what: &str) {
-    let _ = env_logger::builder()
-        .is_test(true)
-        .filter_level(log::LevelFilter::Info)
-        .try_init();
+    init_logger();
 
     let Ok(bin) = std::env::var(env_var) else {
         log::warn!("{env_var} unset; skipping {what} diff");
@@ -334,10 +328,7 @@ fn host_v5_bin_lookup_matches_libselinux() {
 /// agrees the file is absent (returns the "no match" variant).
 #[test]
 fn phase1a_simple_parsers_match_libselinux() {
-    let _ = env_logger::builder()
-        .is_test(true)
-        .filter_level(log::LevelFilter::Info)
-        .try_init();
+    init_logger();
 
     // is_customizable / check_securetty: feed the current process's
     // own context (always a valid 4-tuple on SELinux hosts).
@@ -587,10 +578,7 @@ fn validate_both(name: &str, contents: &[u8]) -> (bool, bool) {
 
 #[test]
 fn validate_duplicate_rules_match_libselinux() {
-    let _ = env_logger::builder()
-        .is_test(true)
-        .filter_level(log::LevelFilter::Info)
-        .try_init();
+    init_logger();
 
     // (name, expected success, file_contexts lines)
     let cases: &[(&str, bool, &[&str])] = &[
@@ -651,10 +639,7 @@ fn validate_duplicate_rules_match_libselinux() {
 /// file must pass.
 #[test]
 fn validate_contexts_match_libselinux() {
-    let _ = env_logger::builder()
-        .is_test(true)
-        .filter_level(log::LevelFilter::Info)
-        .try_init();
+    init_logger();
 
     let (ours, theirs) = validate_both("typed_kinds", include_bytes!("corpus/typed_kinds.fc"));
     assert_eq!((ours, theirs), (false, false), "typed_kinds.fc");
@@ -1429,6 +1414,29 @@ fn tool(name: &str) -> Option<std::path::PathBuf> {
         .iter()
         .map(|d| Path::new(d).join(name))
         .find(|p| p.exists())
+}
+
+/// The logger of this test binary, installed by [`init_logger`]. It
+/// prints each line to stderr, which libtest captures per test.
+struct TestLog;
+
+impl log::Log for TestLog {
+    fn enabled(&self, _: &log::Metadata<'_>) -> bool {
+        true
+    }
+    fn log(&self, record: &log::Record<'_>) {
+        eprintln!("[{} {}] {}", record.level(), record.target(), record.args());
+    }
+    fn flush(&self) {}
+}
+
+/// Install [`TestLog`] at `info`, once per process.
+fn init_logger() {
+    static INSTALL: std::sync::Once = std::sync::Once::new();
+    INSTALL.call_once(|| {
+        log::set_logger(&TestLog).expect("only init_logger sets the logger");
+        log::set_max_level(log::LevelFilter::Info);
+    });
 }
 
 /// rsguard skips `/proc`, which is mounted without `seclabel`, unless
