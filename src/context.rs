@@ -68,7 +68,7 @@ pub(crate) struct ContextParts<'a> {
 impl ContextParts<'_> {
     /// The string libselinux's `context_str` builds: the components
     /// joined by `:`, leaving out the missing ones.
-    fn join(&self) -> String {
+    pub(crate) fn join(&self) -> String {
         let mut out = format!("{}:{}", self.user, self.role);
         for part in [self.type_, self.range].into_iter().flatten() {
             out.push(':');

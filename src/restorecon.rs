@@ -304,6 +304,9 @@ pub(crate) struct RestoreconOptions {
     /// default on Android, whose restorecon always writes the whole
     /// context.
     pub set_specfile_ctx: bool,
+    /// Without `set_specfile_ctx`, also change the user and role
+    /// (`SET_USER_ROLE`).
+    pub set_user_role: bool,
     /// Emit a log::info! for every file that gets changed.
     pub verbose: bool,
     /// Don't cross filesystem boundaries (analogous to find -xdev).
@@ -368,6 +371,7 @@ impl Default for RestoreconOptions {
         Self {
             recursive: true,
             set_specfile_ctx: cfg!(target_os = "android"),
+            set_user_role: false,
             verbose: false,
             xdev: false,
             dry_run: false,
@@ -474,13 +478,21 @@ where
     /// (restorecon(8) `-F`).
     ///
     /// Off, only the type is reset: the user, role and range on disk
-    /// are kept, and a customizable type is left alone. A file whose label already
+    /// are kept (see [`set_user_role`](Self::set_user_role)), and a
+    /// customizable type is left alone. A file whose label already
     /// equals the spec is not written either way.
     ///
     /// Default off on Linux and on on Android, whose
     /// `selinux_android_restorecon` has no type-only rule.
     pub fn set_specfile_ctx(mut self, v: bool) -> Self {
         self.opts.set_specfile_ctx = v;
+        self
+    }
+    /// With [`set_specfile_ctx`](Self::set_specfile_ctx) off, also
+    /// reset the user and role to the spec's, keeping the range.
+    /// Mirrors libselinux 3.9's `SET_USER_ROLE` (restorecon(8) `-U`).
+    pub fn set_user_role(mut self, v: bool) -> Self {
+        self.opts.set_user_role = v;
         self
     }
     pub fn verbose(mut self, v: bool) -> Self {
@@ -1734,8 +1746,8 @@ fn relabel_to(
     // spec context is left alone, whatever the flags. Otherwise the
     // whole spec context is written when the file has no readable
     // label or `set_specfile_ctx` is on; else a customizable type is
-    // kept, and only the type of the label on disk is reset, as
-    // `compare_portions` does.
+    // kept, and `compare_portions` resets the type (and, with
+    // `set_user_role`, the user and role) of the label on disk.
     if cur.is_some_and(|c| c.raw() == want.raw()) {
         stats.skipped += 1;
         return Ok(());
@@ -1753,17 +1765,13 @@ fn relabel_to(
                 stats.skipped += 1;
                 return Ok(());
             }
-            let want_type = crate::context::split_context(want.raw())?
-                .type_
-                .ok_or(Error::UnexpectedSecurityContextFormat)?;
-            let merged = cur.with_type(want_type)?;
-            if merged.raw() == cur.raw() {
-                // Only the type could change and it already matches;
-                // user/role/range are deliberately preserved.
-                stats.skipped += 1;
-                return Ok(());
+            match compare_portions(cur, want.raw(), opts.set_user_role)? {
+                Some(merged) => merged,
+                None => {
+                    stats.skipped += 1;
+                    return Ok(());
+                }
             }
-            merged
         }
         _ => want.into_context(),
     };
@@ -1792,6 +1800,29 @@ fn relabel_to(
     Ok(())
 }
 
+/// libselinux's `compare_portions`: `cur` with its type, and with
+/// `set_user_role` its user and role, taken from `want`; the range is
+/// kept. `None` when nothing differs. Fails when either context is one
+/// `context_new` rejects or has no type, where libselinux fails too.
+fn compare_portions(
+    cur: &crate::SecurityContext,
+    want: &str,
+    set_user_role: bool,
+) -> Result<Option<crate::SecurityContext>> {
+    let have = crate::context::split_context(cur.raw())?;
+    let spec = crate::context::split_context(want)?;
+    if have.type_.is_none() || spec.type_.is_none() {
+        return Err(Error::UnexpectedSecurityContextFormat);
+    }
+    let mut merged = have;
+    merged.type_ = spec.type_;
+    if set_user_role {
+        merged.user = spec.user;
+        merged.role = spec.role;
+    }
+    Ok((merged != have).then(|| crate::SecurityContext::from_raw(merged.join())))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1806,7 +1837,57 @@ mod tests {
         // relabel except on Android).
         assert!(opts.recursive);
         assert_eq!(opts.set_specfile_ctx, cfg!(target_os = "android"));
+        assert!(!opts.set_user_role);
         assert!(!opts.dry_run);
+    }
+
+    fn portions(cur: &str, want: &str, set_user_role: bool) -> Result<Option<String>> {
+        let cur = crate::SecurityContext::from_raw(cur.to_owned());
+        compare_portions(&cur, want, set_user_role).map(|c| c.map(|c| c.raw().to_owned()))
+    }
+
+    /// libselinux's `compare_portions`: the type, and with
+    /// `SET_USER_ROLE` the user and role, come from the spec; the range
+    /// stays.
+    #[test]
+    fn compare_portions_follows_libselinux() {
+        let spec = "system_u:object_r:etc_t:s0";
+        assert_eq!(
+            portions("staff_u:staff_r:tmp_t:s0:c1", spec, false).unwrap(),
+            Some("staff_u:staff_r:etc_t:s0:c1".to_owned())
+        );
+        assert_eq!(
+            portions("staff_u:staff_r:tmp_t:s0:c1", spec, true).unwrap(),
+            Some("system_u:object_r:etc_t:s0:c1".to_owned())
+        );
+        // Only the user or role differs.
+        assert_eq!(
+            portions("staff_u:object_r:etc_t:s0", spec, false).unwrap(),
+            None
+        );
+        assert_eq!(
+            portions("staff_u:object_r:etc_t:s0", spec, true).unwrap(),
+            Some(spec.to_owned())
+        );
+        assert_eq!(
+            portions("system_u:staff_r:etc_t:s0", spec, true).unwrap(),
+            Some(spec.to_owned())
+        );
+        // Only the range differs.
+        assert_eq!(
+            portions("system_u:object_r:etc_t:s0:c1", spec, true).unwrap(),
+            None
+        );
+        // A context without a range keeps having none.
+        assert_eq!(
+            portions("u:r:tmp_t", spec, false).unwrap(),
+            Some("u:r:etc_t".to_owned())
+        );
+        // `context_new` failures and a missing type fail, as in libselinux.
+        assert!(portions("u:r", spec, false).is_err());
+        assert!(portions("u:r:", spec, false).is_err());
+        assert!(portions("u:r:t", "u:r:", false).is_err());
+        assert!(portions("u:r:t:s0:c0:c1:c2", spec, false).is_err());
     }
 
     #[test]

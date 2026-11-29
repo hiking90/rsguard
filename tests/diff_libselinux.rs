@@ -1441,9 +1441,9 @@ fn init_logger() {
 
 /// restorecon flags against libselinux's `selinux_restorecon` with the
 /// same flags, on a tree whose labels have the type `etc_t` and another
-/// user than the spec: type only (the default) and `SET_SPECFILE_CTX`.
-/// Then, on the relabeled tree, `SET_SPECFILE_CTX` writes nothing on
-/// either side.
+/// user than the spec: type only (the default), `SET_USER_ROLE` and
+/// `SET_SPECFILE_CTX`. Then, on the relabeled tree, `SET_SPECFILE_CTX`
+/// writes nothing on either side.
 #[test]
 fn restorecon_flags_match_libselinux() {
     use rsguard::xattr::{SelinuxXattr, Symlink};
@@ -1452,6 +1452,7 @@ fn restorecon_flags_match_libselinux() {
     if !rsguard::Selinux::is_enabled() {
         return;
     }
+    let release = loaded_libselinux_release();
     let base = Path::new(env!("CARGO_TARGET_TMPDIR"))
         .join(format!("restorecon_flags-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
@@ -1516,16 +1517,19 @@ fn restorecon_flags_match_libselinux() {
             .write_digest(false)
     };
 
-    let modes = [
-        ("type only", F::empty()),
-        ("SET_SPECFILE_CTX", F::SET_SPEC_FILE_CTX),
+    type Mode<'a> = (&'a str, F, Option<(u32, u32)>);
+    let modes: [Mode<'_>; 3] = [
+        ("type only", F::empty(), None),
+        ("SET_USER_ROLE", F::SET_USER_ROLE, Some((3, 9))),
+        ("SET_SPECFILE_CTX", F::SET_SPEC_FILE_CTX, None),
     ];
-    for (name, flag) in modes {
+    for (name, flag, since) in modes {
         if set_start() != Ok(true) {
             let _ = std::fs::remove_dir_all(&base);
             return;
         }
         let stats = run()
+            .set_user_role(flag.contains(F::SET_USER_ROLE))
             .set_specfile_ctx(flag.contains(F::SET_SPEC_FILE_CTX))
             .run()
             .expect("rsguard restorecon");
@@ -1538,7 +1542,14 @@ fn restorecon_flags_match_libselinux() {
         for ((p, o), (_, t)) in ours.iter().zip(&theirs) {
             eprintln!("{name} {}: rsguard={o} libselinux={t}", p.display());
         }
-        assert_eq!(ours, theirs, "{name}");
+        if since.is_some_and(|v| release.is_some_and(|r| r < v)) {
+            // This libselinux ignores the flag; the spec user and role
+            // are expected, and the range was the spec's already.
+            eprintln!("{name}: libselinux {release:?} predates it, comparing with the spec");
+            assert_eq!(ours, spec, "{name}");
+        } else {
+            assert_eq!(ours, theirs, "{name}");
+        }
         if !flag.is_empty() {
             assert_eq!(ours, spec, "{name}");
         }
