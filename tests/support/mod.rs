@@ -35,6 +35,9 @@ pub fn target_tmpdir() -> PathBuf {
 struct TestLog;
 
 std::thread_local! {
+    // clippy 0.1.100 reports this already `const` initializer on Android
+    // targets only; 0.1.85 does not.
+    #[allow(clippy::missing_const_for_thread_local)]
     static CAPTURED: std::cell::RefCell<Option<Vec<String>>> =
         const { std::cell::RefCell::new(None) };
 }

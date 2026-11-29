@@ -87,6 +87,8 @@ mod tests {
     use super::*;
 
     thread_local! {
+        // See CLASS_CACHE_COPY in stringrep.rs.
+        #[allow(clippy::missing_const_for_thread_local)]
         static LOCAL: LocalCopy<Vec<u32>> = const { RefCell::new(None) };
     }
 

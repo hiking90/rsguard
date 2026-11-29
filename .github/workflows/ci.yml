@@ -127,6 +127,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
+          components: clippy
       - name: Set up Android NDK
         id: ndk
         uses: nttld/setup-ndk@v1
@@ -147,6 +148,13 @@ jobs:
         env:
           ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
         run: cargo ndk -t ${{ matrix.target }} build --lib --no-default-features
+      # The clippy job lints the host build only: code under
+      # `cfg(target_os = "android")` and casts that depend on the target's
+      # `c_char` (u8 on ARM, i8 on x86) are linted here.
+      - name: Clippy for Android
+        env:
+          ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
+        run: cargo ndk -t ${{ matrix.target }} clippy --lib --bins --tests --all-features -- -D warnings
       # Build and link every test binary for Android at the NDK's lowest
       # API level, so a libc symbol bionic added later (getgrnam_r is
       # API 24) fails here; `build --lib` makes an rlib and never links.
