@@ -139,10 +139,18 @@ items separated by commas).
 - On Android, restorecon writes the whole spec context to a file whose
   label differs (`RestoreconRun::set_specfile_ctx` defaults to on), as
   `selinux_android_restorecon` does; libselinux elsewhere resets only
-  the type. It does not handle app data directories (`/data/data`,
-  `/data/user/N`, …) apart: `selinux_android_restorecon` leaves them
-  to `installd` and labels them from `seapp_contexts`, rsguard from
-  `file_contexts`.
+  the type.
+- On Android, restorecon leaves app data to `installd`
+  (`RestoreconRun::skip_app_data` defaults to on), with the paths of
+  the device's release. `selinux_android_restorecon` labels a package
+  path (`/data/data/<pkg>`, `/data/user/<N>/<pkg>`, …) from
+  `seapp_contexts`; rsguard reads neither `seapp_contexts` nor
+  `packages.list`, so it does not read or write such a path, counts it
+  as skipped where AOSP counts a package missing from `packages.list` as
+  an error, and has no counterpart to toybox `restorecon -D`. A
+  directory of package directories (`/data/user/0`) gets its
+  `file_contexts` label without the `security.sehash` AOSP writes on
+  it.
 - A file on a read-only filesystem is skipped with an info line, as in
   libselinux 3.11, on Android too.
 - restorecon's log lines name the path the policy is asked about; with

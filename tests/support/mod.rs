@@ -28,3 +28,48 @@ pub fn manifest_dir() -> PathBuf {
 pub fn target_tmpdir() -> PathBuf {
     at_run_time("CARGO_TARGET_TMPDIR", env!("CARGO_TARGET_TMPDIR"))
 }
+
+/// The logger of a test binary, installed by [`init_logger`]. It prints
+/// each line to stderr, which libtest captures per test, and also keeps
+/// the lines of a thread inside [`logged`].
+struct TestLog;
+
+std::thread_local! {
+    static CAPTURED: std::cell::RefCell<Option<Vec<String>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+impl log::Log for TestLog {
+    fn enabled(&self, _: &log::Metadata<'_>) -> bool {
+        true
+    }
+    fn log(&self, record: &log::Record<'_>) {
+        let line = record.args().to_string();
+        eprintln!("[{} {}] {line}", record.level(), record.target());
+        CAPTURED.with_borrow_mut(|c| {
+            if let Some(lines) = c {
+                lines.push(line);
+            }
+        });
+    }
+    fn flush(&self) {}
+}
+
+/// Install [`TestLog`] at `info`, once per process.
+pub fn init_logger() {
+    static INSTALL: std::sync::Once = std::sync::Once::new();
+    INSTALL.call_once(|| {
+        log::set_logger(&TestLog).expect("only init_logger sets the logger");
+        log::set_max_level(log::LevelFilter::Info);
+    });
+}
+
+/// Run `f` and return the lines rsguard logged on this thread meanwhile.
+/// A one-thread restorecon walks on the calling thread.
+pub fn logged<T>(f: impl FnOnce() -> T) -> (T, Vec<String>) {
+    init_logger();
+    CAPTURED.with_borrow_mut(|c| *c = Some(Vec::new()));
+    let out = f();
+    let lines = CAPTURED.with_borrow_mut(Option::take).unwrap_or_default();
+    (out, lines)
+}
