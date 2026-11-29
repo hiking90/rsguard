@@ -310,6 +310,8 @@ pub(crate) struct RestoreconOptions {
     /// Log every entry a spec matched, with its context
     /// (`LOG_MATCHES`).
     pub log_matches: bool,
+    /// Report each relabel to syslog (`SYSLOG_CHANGES`).
+    pub syslog_changes: bool,
     /// Emit a log::info! for every file that gets changed.
     pub verbose: bool,
     /// Don't cross filesystem boundaries (analogous to find -xdev).
@@ -376,6 +378,7 @@ impl Default for RestoreconOptions {
             set_specfile_ctx: cfg!(target_os = "android"),
             set_user_role: false,
             log_matches: false,
+            syslog_changes: false,
             verbose: false,
             xdev: false,
             dry_run: false,
@@ -504,6 +507,19 @@ where
     /// `LOG_MATCHES` (setfiles `-d`).
     pub fn log_matches(mut self, v: bool) -> Self {
         self.opts.log_matches = v;
+        self
+    }
+    /// Report each label written to syslog at `LOG_INFO`, as
+    /// `relabeling <path> from <old> to <new>` (or `labeling <path> to
+    /// <new>` for a file without one). Nothing is reported in a dry
+    /// run. Mirrors libselinux's `SYSLOG_CHANGES` (restorecon(8) `-l`).
+    ///
+    /// This calls the C library's `syslog`, whatever logger the `log`
+    /// crate has; on Android, bionic sends it to logcat. Like
+    /// libselinux, rsguard does not call `openlog`, so the first report
+    /// opens the syslog socket, which stays open.
+    pub fn syslog_changes(mut self, v: bool) -> Self {
+        self.opts.syslog_changes = v;
         self
     }
     pub fn verbose(mut self, v: bool) -> Self {
@@ -1827,6 +1843,9 @@ fn relabel_to(
             ctx.raw().as_bytes().escape_ascii()
         );
     }
+    if opts.syslog_changes {
+        syslog_change(logical, cur.map(|c| c.raw()), ctx.raw());
+    }
     Ok(())
 }
 
@@ -1853,6 +1872,39 @@ fn compare_portions(
     Ok((merged != have).then(|| crate::SecurityContext::from_raw(merged.join())))
 }
 
+/// Report a written label to syslog as libselinux does with
+/// `SYSLOG_CHANGES`. The format string is fixed, so a `%` in the path
+/// is printed as is. A path or context with a NUL byte is not
+/// reported, since it cannot be passed to `syslog`.
+fn syslog_change(logical: &Path, from: Option<&str>, to: &str) {
+    let Some(msg) = syslog_message(logical, from, to) else {
+        return;
+    };
+    // SAFETY: both arguments are NUL-terminated strings that outlive
+    // the call, and the format consumes exactly one `%s`.
+    unsafe { libc::syslog(libc::LOG_INFO, c"%s".as_ptr(), msg.as_ptr()) };
+}
+
+/// The text of [`syslog_change`]'s report, libselinux's two formats
+/// without their trailing newline. `None` when it would hold a NUL.
+fn syslog_message(logical: &Path, from: Option<&str>, to: &str) -> Option<std::ffi::CString> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = logical.as_os_str().as_bytes();
+    let msg = match from {
+        Some(from) => [
+            b"relabeling ",
+            path,
+            b" from ",
+            from.as_bytes(),
+            b" to ",
+            to.as_bytes(),
+        ]
+        .concat(),
+        None => [b"labeling ", path, b" to ", to.as_bytes()].concat(),
+    };
+    std::ffi::CString::new(msg).ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1867,7 +1919,7 @@ mod tests {
         // relabel except on Android).
         assert!(opts.recursive);
         assert_eq!(opts.set_specfile_ctx, cfg!(target_os = "android"));
-        assert!(!opts.set_user_role && !opts.log_matches);
+        assert!(!opts.set_user_role && !opts.log_matches && !opts.syslog_changes);
         assert!(!opts.dry_run);
     }
 
@@ -1918,6 +1970,19 @@ mod tests {
         assert!(portions("u:r:", spec, false).is_err());
         assert!(portions("u:r:t", "u:r:", false).is_err());
         assert!(portions("u:r:t:s0:c0:c1:c2", spec, false).is_err());
+    }
+
+    #[test]
+    fn syslog_message_follows_libselinux() {
+        let msg = |from| {
+            syslog_message(Path::new("/a/%s"), from, "u:r:t:s0").map(|m| m.into_string().unwrap())
+        };
+        assert_eq!(
+            msg(Some("u:r:x:s0")).as_deref(),
+            Some("relabeling /a/%s from u:r:x:s0 to u:r:t:s0")
+        );
+        assert_eq!(msg(None).as_deref(), Some("labeling /a/%s to u:r:t:s0"));
+        assert!(syslog_message(Path::new("/a"), Some("u:r:x\0"), "u:r:t").is_none());
     }
 
     #[test]

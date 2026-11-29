@@ -93,7 +93,7 @@ println!("{:?}", props.lookup("ro.build.fingerprint"));
 `cargo install rsguard` installs three binaries:
 
 - `rsrestorecon`, a `restorecon(8)`-like front end (`-R`, `-n`, `-v`,
-  `-F`, `-U`, `-I`, `-e`, `-T <threads>`, `-p`, `-m`, …;
+  `-F`, `-U`, `-l`, `-I`, `-e`, `-T <threads>`, `-p`, `-m`, …;
   `--hardlinks` and `-E` as in setfiles; `-j` to leave files with
   several hard links alone, as libselinux 3.11's `SKIP_MULTILINK`;
   `--sehash-libselinux X.Y` and `--sehash-sha256` to share

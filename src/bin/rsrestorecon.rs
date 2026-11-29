@@ -51,6 +51,7 @@ Options:
   -F, --force                Linux: write the whole spec context, also over
                              customizable types; Android: ignore security.sehash
   -U, --set-user-role        also reset user and role, not only the type
+  -l, --syslog               report each change to syslog
   -X, -I, --no-digest        ignore the security.sehash subtree cache
   -W, --no-write-digest      walk subtrees but don't refresh sehash
       --xdev                 don't cross filesystem boundaries
@@ -86,6 +87,7 @@ struct Cli {
     dry_run: bool,
     force: bool,
     set_user_role: bool,
+    syslog: bool,
     no_digest: bool,
     no_write_digest: bool,
     xdev: bool,
@@ -113,6 +115,7 @@ fn parse_args() -> Cli {
             "-n" | "--dry-run" => cli.dry_run = true,
             "-F" | "--force" => cli.force = true,
             "-U" | "--set-user-role" => cli.set_user_role = true,
+            "-l" | "--syslog" => cli.syslog = true,
             "-X" | "-I" | "--no-digest" => cli.no_digest = true,
             "-W" | "--no-write-digest" => cli.no_write_digest = true,
             "--xdev" => cli.xdev = true,
@@ -163,6 +166,7 @@ fn parse_args() -> Cli {
                         'n' => cli.dry_run = true,
                         'F' => cli.force = true,
                         'U' => cli.set_user_role = true,
+                        'l' => cli.syslog = true,
                         'X' | 'I' => cli.no_digest = true,
                         'W' => cli.no_write_digest = true,
                         'p' => cli.progress = true,
@@ -254,6 +258,7 @@ fn main() -> ExitCode {
         .dry_run(cli.dry_run)
         .set_specfile_ctx(android || cli.force)
         .set_user_role(cli.set_user_role)
+        .syslog_changes(cli.syslog)
         .xdev(cli.xdev)
         .use_digest(!cli.no_digest && !(android && cli.force))
         .write_digest(!cli.no_write_digest)
