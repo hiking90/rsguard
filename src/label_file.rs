@@ -14,10 +14,11 @@
 
 use core::str;
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::fs::{metadata, File, Metadata};
 use std::io::{BufRead, BufReader};
+use std::sync::Arc;
 // `Read` is only used by `subs_init`, which is itself
 // `#[cfg(not(target_os = "android"))]`.
 #[cfg(not(target_os = "android"))]
@@ -537,12 +538,15 @@ pub struct LabelFile {
     dropped_specs: usize,
 
     validating: bool,
-    /// Contexts the kernel already accepted during the current
-    /// validating load. [`Self::compat_validate`] consults it so each
-    /// unique context costs one `<selinuxfs>/context` round trip
-    /// instead of one per spec line. Emptied when `load` returns, so a
-    /// loaded `LabelFile` carries no copy of it.
-    validated_contexts: HashSet<String>,
+    /// The check of [`LabelFileBuilder::validate_with`]; `None` checks
+    /// with the kernel. Dropped when `load` returns.
+    validator: Option<Validator>,
+    /// Contexts already accepted during the current validating load,
+    /// with the context each was replaced by. [`validate_context`]
+    /// consults it so each unique context is checked once instead of
+    /// once per spec line. Emptied when `load` returns, so a loaded
+    /// `LabelFile` carries no copy of it.
+    validated_contexts: HashMap<String, Option<String>>,
     digest: Digest,
     /// See [`Self::flat_spec_order`].
     flat_spec_order: OnceLock<Vec<FlatSpecRef>>,
@@ -830,9 +834,125 @@ pub struct LabelFileBuilder {
     subset: Option<String>,
     base_only: bool,
     validate: bool,
+    /// See [`LabelFileBuilder::validate_with`].
+    validator: Option<Validator>,
     /// Where the default paths come from; `None` is
     /// [`PolicyRoot::system`](crate::PolicyRoot::system).
     policy_root: Option<crate::PolicyRoot>,
+}
+
+/// What a check given to [`LabelFileBuilder::validate_with`] decides
+/// about one spec's context.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ContextValidation {
+    /// Keep the context.
+    Valid,
+    /// Keep the spec, with this context instead; libselinux's validate
+    /// callback replacing `*ctx`, as setfiles does to canonicalize.
+    Replace(String),
+    /// Fail the load with [`Error::InvalidSpecContext`].
+    Invalid,
+}
+
+/// A check given to [`LabelFileBuilder::validate_with`].
+#[derive(Clone)]
+struct Validator(Arc<ValidateFn>);
+
+type ValidateFn = dyn Fn(&str) -> Result<ContextValidation> + Send + Sync;
+
+// A `LabelFile` holds its validator only while it loads, so a panic
+// caught around a loaded one cannot leave the validator's state behind.
+// `UnwindSafe` is not required of the check itself: that would refuse
+// a closure that keeps a `Mutex` or `RefCell`.
+impl std::panic::UnwindSafe for Validator {}
+impl std::panic::RefUnwindSafe for Validator {}
+
+impl std::fmt::Debug for Validator {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Validator(..)")
+    }
+}
+
+/// A check for [`LabelFileBuilder::validate_with`] that replaces each
+/// context with its canonical form in the running policy, as setfiles
+/// does when given no policy file (its `canoncon`). A context the policy
+/// rejects is [`ContextValidation::Invalid`]. While SELinux is disabled
+/// every context is kept, as setfiles keeps it when selinuxfs is missing.
+pub fn canonicalize_spec_context(ctx: &str) -> Result<ContextValidation> {
+    let Ok(selinux) = crate::Selinux::as_self() else {
+        return Ok(ContextValidation::Valid);
+    };
+    match selinux.canonicalize_context_raw(ctx) {
+        Ok(canonical) if canonical == ctx => Ok(ContextValidation::Valid),
+        Ok(canonical) => Ok(ContextValidation::Replace(canonical)),
+        Err(Error::InvalidData { .. }) => Ok(ContextValidation::Invalid),
+        Err(e) => Err(e),
+    }
+}
+
+/// Check `ctx` as libselinux's `compat_validate` does for
+/// `SELABEL_OPT_VALIDATE` loads, with `validator` or, without one, the
+/// kernel. `Some` is the context to use instead. `<<none>>` is never
+/// checked.
+///
+/// libselinux's default validator is `security_check_context` (the
+/// trans-form variant), so the kernel check is
+/// [`crate::check::check_context`] rather than the raw form.
+///
+/// Each unique context is checked once per load and remembered in
+/// `seen` with its replacement. libselinux's text path repeats the check
+/// for every spec line; the outcome is the same unless the policy is
+/// reloaded mid-load, which libselinux's v6 `.bin` path (one check per
+/// context-array entry) also ignores.
+///
+/// A rejection becomes [`Error::InvalidSpecContext`]. Other failures —
+/// SELinux disabled, selinuxfs I/O, the validator's own errors — pass
+/// through unchanged so the caller can tell them apart from a bad spec.
+fn validate_context(
+    seen: &mut HashMap<String, Option<String>>,
+    validator: Option<&Validator>,
+    ctx: &str,
+    path: &Path,
+    lineno: Option<usize>,
+) -> Result<Option<String>> {
+    if ctx == "<<none>>" {
+        return Ok(None);
+    }
+    if let Some(replaced) = seen.get(ctx) {
+        return Ok(replaced.clone());
+    }
+    let outcome = match validator {
+        Some(check) => (check.0)(ctx),
+        None => match crate::check::check_context(ctx) {
+            Ok(()) => Ok(ContextValidation::Valid),
+            Err(Error::InvalidData { .. }) => Ok(ContextValidation::Invalid),
+            Err(e) => Err(e),
+        },
+    };
+    let replaced = match outcome {
+        Ok(ContextValidation::Valid) => None,
+        Ok(ContextValidation::Replace(new)) => Some(new),
+        Ok(ContextValidation::Invalid) => {
+            let err = Error::InvalidSpecContext {
+                path: path.to_owned(),
+                lineno,
+                context: ctx.to_owned(),
+            };
+            log::warn!("{err}");
+            return Err(err);
+        }
+        Err(err) => {
+            log::warn!(
+                "{}: cannot validate context {}: {}",
+                path.display(),
+                ctx,
+                err
+            );
+            return Err(err);
+        }
+    };
+    seen.insert(ctx.to_owned(), replaced.clone());
+    Ok(replaced)
 }
 
 /// Most `file_contexts` paths one [`LabelFile`] loads. Each path, and
@@ -912,6 +1032,44 @@ impl LabelFileBuilder {
         self
     }
 
+    /// Validate with `check` instead of the kernel, and keep the
+    /// context it gives; implies [`validate(true)`](Self::validate).
+    /// libselinux's `SELINUX_CB_VALIDATE` callback, which setfiles sets
+    /// to check against a policy file (`-c`) or to canonicalize
+    /// ([`canonicalize_spec_context`]).
+    ///
+    /// `check` gets each context other than `<<none>>` in its raw form,
+    /// once per distinct context and load, and is taken to give the same
+    /// answer for the same context. [`ContextValidation::Invalid`] fails
+    /// the load with [`Error::InvalidSpecContext`]; an `Err` fails it
+    /// with that error. Unlike libselinux's callback, which is global to
+    /// the process, `check` applies to this load only.
+    ///
+    /// ```no_run
+    /// use rsguard::{ContextValidation, LabelFile};
+    ///
+    /// // Refuse a type the target policy lacks.
+    /// let label = LabelFile::builder()
+    ///     .path("/mnt/image/etc/selinux/targeted/contexts/files/file_contexts")
+    ///     .validate_with(|ctx| {
+    ///         Ok(if ctx.contains(":unknown_t:") {
+    ///             ContextValidation::Invalid
+    ///         } else {
+    ///             ContextValidation::Valid
+    ///         })
+    ///     })
+    ///     .build()?;
+    /// # Ok::<(), rsguard::Error>(())
+    /// ```
+    pub fn validate_with<F>(mut self, check: F) -> Self
+    where
+        F: Fn(&str) -> Result<ContextValidation> + Send + Sync + 'static,
+    {
+        self.validate = true;
+        self.validator = Some(Validator(Arc::new(check)));
+        self
+    }
+
     /// Drive the load. Errors from a missing or malformed
     /// `file_contexts` propagate as [`Error::Io`] /
     /// [`Error::InvalidData`].
@@ -921,7 +1079,7 @@ impl LabelFileBuilder {
             self.policy_root.as_ref(),
             self.subset,
             self.base_only,
-            self.validate,
+            self.validate.then_some(self.validator),
         )
     }
 
@@ -935,7 +1093,7 @@ impl LabelFileBuilder {
     /// to. The result's [`LabelFile::paths`] is empty, and its digest is
     /// the SHA-1 of `data` with an empty spec-file list.
     pub fn build_from_bytes(self, data: &[u8]) -> Result<LabelFile> {
-        LabelFile::load_bytes(data, self.subset, self.validate)
+        LabelFile::load_bytes(data, self.subset, self.validate.then_some(self.validator))
     }
 }
 
@@ -996,8 +1154,15 @@ impl LabelFile {
         LabelFileBuilder::default()
     }
 
-    /// A `LabelFile` with no specs loaded yet.
-    fn empty(paths: Vec<PathBuf>, dist_subs: SubsTable, subs: SubsTable, validating: bool) -> Self {
+    /// A `LabelFile` with no specs loaded yet. `validation` is `None`
+    /// for a load without validation, and holds the check otherwise
+    /// (`None` inside for the kernel's).
+    fn empty(
+        paths: Vec<PathBuf>,
+        dist_subs: SubsTable,
+        subs: SubsTable,
+        validation: Option<Option<Validator>>,
+    ) -> Self {
         Self {
             paths,
             dist_subs,
@@ -1005,24 +1170,35 @@ impl LabelFile {
             root: SpecNode::default(),
             num_specs: 0,
             dropped_specs: 0,
-            validating,
-            validated_contexts: HashSet::new(),
+            validating: validation.is_some(),
+            validator: validation.flatten(),
+            validated_contexts: HashMap::new(),
             digest: Digest::default(),
             flat_spec_order: OnceLock::new(),
             mmap_regions: Vec::new(),
         }
     }
 
-    fn load_bytes(data: &[u8], subset: Option<String>, validating: bool) -> Result<Self> {
+    /// Drop what only the load needed.
+    fn end_validation(&mut self) {
+        self.validator = None;
+        self.validated_contexts = HashMap::new();
+    }
+
+    fn load_bytes(
+        data: &[u8],
+        subset: Option<String>,
+        validation: Option<Option<Validator>>,
+    ) -> Result<Self> {
         let name = Path::new(MEMORY_SOURCE);
-        let mut thiz = Self::empty(Vec::new(), SubsTable::new(), SubsTable::new(), validating);
+        let mut thiz = Self::empty(Vec::new(), SubsTable::new(), SubsTable::new(), validation);
         thiz.parse_buffer(data, subset.as_deref(), name, 0)?;
-        if validating {
+        if thiz.validating {
             thiz.check_no_duplicate_specs(name)?;
         }
         thiz.digest.update(data);
         thiz.digest.finalize();
-        thiz.validated_contexts = HashSet::new();
+        thiz.end_validation();
         Ok(thiz)
     }
 
@@ -1031,8 +1207,9 @@ impl LabelFile {
         policy_root: Option<&crate::PolicyRoot>,
         subset: Option<String>,
         baseonly: bool,
-        validating: bool,
+        validation: Option<Option<Validator>>,
     ) -> Result<Self> {
+        let validating = validation.is_some();
         if paths.len() > MAX_SPEC_FILES {
             return Err(Error::invalid_data(
                 "LabelFile: more than 200 file_contexts paths",
@@ -1043,7 +1220,7 @@ impl LabelFile {
         let (paths, dist_subs, subs) =
             resolve_default_paths_and_subs(paths, policy_root, &mut digest)?;
 
-        let mut thiz = Self::empty(paths.clone(), dist_subs, subs, validating);
+        let mut thiz = Self::empty(paths.clone(), dist_subs, subs, validation);
 
         // Base files, inputno 0..n in the given order. Equivalent to
         // libselinux's file_context_init pass (one pass per
@@ -1073,7 +1250,7 @@ impl LabelFile {
 
         digest.finalize();
         thiz.digest = digest;
-        thiz.validated_contexts = HashSet::new();
+        thiz.end_validation();
 
         Ok(thiz)
     }
@@ -1288,7 +1465,7 @@ impl LabelFile {
                 unsafe { crate::fcontext_bin_ra::read_mmap(mmap.as_slice(), want_sha.as_ref())? };
             Ok((archive, mmap, len))
         })();
-        let (archive, mmap, len) = match opened {
+        let (mut archive, mmap, len) = match opened {
             Ok(v) => v,
             Err(e) => return Ok(BinRaLoad::Unusable(e)),
         };
@@ -1315,14 +1492,22 @@ impl LabelFile {
         // Validate before grafting so a rejected archive adds no specs
         // to the tree. The archive records no line numbers.
         if self.validating {
-            for node in &archive.nodes {
+            for node in &mut archive.nodes {
                 let contexts = node
                     .literal_specs
-                    .iter()
-                    .map(|s| &s.ctx_raw)
-                    .chain(node.regex_specs.iter().map(|s| &s.ctx_raw));
+                    .iter_mut()
+                    .map(|s| &mut s.ctx_raw)
+                    .chain(node.regex_specs.iter_mut().map(|s| &mut s.ctx_raw));
                 for ctx in contexts {
-                    self.compat_validate(ctx, &candidate, None)?;
+                    if let Some(replaced) = validate_context(
+                        &mut self.validated_contexts,
+                        self.validator.as_ref(),
+                        ctx,
+                        &candidate,
+                        None,
+                    )? {
+                        *ctx = std::borrow::Cow::Owned(replaced);
+                    }
                 }
             }
         }
@@ -1654,7 +1839,15 @@ impl LabelFile {
 
                 // Same order as libselinux's insert_spec: regex first,
                 // then the context.
-                self.compat_validate(context, path, Some(lineno))?;
+                if let Some(replaced) = validate_context(
+                    &mut self.validated_contexts,
+                    self.validator.as_ref(),
+                    context,
+                    path,
+                    Some(lineno),
+                )? {
+                    regex_specs.lookup_rec.ctx_raw = std::borrow::Cow::Owned(replaced);
+                }
             }
         } else {
             let mut node = &mut self.root;
@@ -1734,57 +1927,20 @@ impl LabelFile {
             self.num_specs += 1;
 
             if self.validating {
-                self.compat_validate(context, path, Some(lineno))?;
+                if let Some(replaced) = validate_context(
+                    &mut self.validated_contexts,
+                    self.validator.as_ref(),
+                    context,
+                    path,
+                    Some(lineno),
+                )? {
+                    let spec = node.literal_specs.last_mut().expect("Just pushed a spec.");
+                    spec.lookup_rec.ctx_raw = std::borrow::Cow::Owned(replaced);
+                }
             }
         }
 
         Ok(())
-    }
-
-    /// Check `ctx` against the loaded policy, as libselinux's
-    /// `compat_validate` does for `SELABEL_OPT_VALIDATE` loads.
-    ///
-    /// libselinux's default validator is `security_check_context` (the
-    /// trans-form variant), so this calls [`crate::check::check_context`]
-    /// rather than the raw form. `<<none>>` is never checked.
-    ///
-    /// Each unique context is sent to the kernel once per load and
-    /// remembered in [`Self::validated_contexts`]. libselinux's text
-    /// path repeats the check for every spec line; the outcome is the
-    /// same unless the policy is reloaded mid-load, which libselinux's
-    /// v6 `.bin` path (one check per context-array entry) also ignores.
-    ///
-    /// A kernel rejection becomes [`Error::InvalidSpecContext`]. Other
-    /// failures — SELinux disabled, selinuxfs I/O — pass through
-    /// unchanged so the caller can tell them apart from a bad spec.
-    fn compat_validate(&mut self, ctx: &str, path: &Path, lineno: Option<usize>) -> Result<()> {
-        if ctx == "<<none>>" || self.validated_contexts.contains(ctx) {
-            return Ok(());
-        }
-        match crate::check::check_context(ctx) {
-            Ok(()) => {
-                self.validated_contexts.insert(ctx.to_owned());
-                Ok(())
-            }
-            Err(Error::InvalidData { .. }) => {
-                let err = Error::InvalidSpecContext {
-                    path: path.to_owned(),
-                    lineno,
-                    context: ctx.to_owned(),
-                };
-                log::warn!("{err}");
-                Err(err)
-            }
-            Err(err) => {
-                log::warn!(
-                    "{}: cannot validate context {}: {}",
-                    path.display(),
-                    ctx,
-                    err
-                );
-                Err(err)
-            }
-        }
     }
 
     /// Fail with [`Error::DuplicateSpec`] if two loaded specs share a
@@ -1868,14 +2024,14 @@ impl LabelFile {
 
     fn process_binary(&mut self, buf: &[u8], path: &Path, inputno: u8) -> Result<()> {
         log::debug!("process_binary: loading {}", path.display());
-        let root = crate::fcontext_bin::parse(buf)?;
+        let mut root = crate::fcontext_bin::parse(buf)?;
         // Validate before grafting so a rejected file adds no specs to
         // the tree. libselinux checks each entry of the v6 context
-        // array once (`load_mmap_ctxarray`); `compat_validate`
+        // array once (`load_mmap_ctxarray`); `validate_context`
         // deduplicates to the same effect. v6 records no line numbers
         // for literal specs, so none is reported.
         if self.validating {
-            self.validate_bin_node(&root, path)?;
+            self.validate_bin_node(&mut root, path)?;
         }
         // The binary file gives us a fully-formed spec tree. Graft
         // it into the live tree, recompiling each regex through
@@ -1885,22 +2041,30 @@ impl LabelFile {
         Ok(())
     }
 
-    /// Run [`Self::compat_validate`] on every spec context in `node` and
-    /// its descendants.
+    /// Run [`validate_context`] on every spec context in `node` and its
+    /// descendants, replacing those the check replaces.
     fn validate_bin_node(
         &mut self,
-        node: &crate::fcontext_bin::BinNode,
+        node: &mut crate::fcontext_bin::BinNode,
         path: &Path,
     ) -> Result<()> {
         let contexts = node
             .literal_specs
-            .iter()
-            .map(|s| &s.ctx_raw)
-            .chain(node.regex_specs.iter().map(|s| &s.ctx_raw));
+            .iter_mut()
+            .map(|s| &mut s.ctx_raw)
+            .chain(node.regex_specs.iter_mut().map(|s| &mut s.ctx_raw));
         for ctx in contexts {
-            self.compat_validate(ctx, path, None)?;
+            if let Some(replaced) = validate_context(
+                &mut self.validated_contexts,
+                self.validator.as_ref(),
+                ctx,
+                path,
+                None,
+            )? {
+                *ctx = replaced;
+            }
         }
-        for child in &node.children {
+        for child in &mut node.children {
             self.validate_bin_node(child, path)?;
         }
         Ok(())
@@ -3397,7 +3561,12 @@ mod tests {
     /// An empty `LabelFile` that has not loaded anything, for tests that
     /// drive the `process_*` loaders directly.
     fn empty_label(validating: bool) -> LabelFile {
-        LabelFile::empty(Vec::new(), SubsTable::new(), SubsTable::new(), validating)
+        LabelFile::empty(
+            Vec::new(),
+            SubsTable::new(),
+            SubsTable::new(),
+            validating.then_some(None),
+        )
     }
 
     /// Load a text `file_contexts` buffer without touching the

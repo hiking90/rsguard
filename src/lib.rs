@@ -221,7 +221,9 @@ pub use context::SecurityContext;
 pub use errors::{Error, Result};
 pub use init::Selinux;
 pub use label::{LabelDigest, LookupRecord, VerifyResult};
-pub use label_file::{FileKind, LabelFile, LabelFileBuilder, LabelStats};
+pub use label_file::{
+    canonicalize_spec_context, ContextValidation, FileKind, LabelFile, LabelFileBuilder, LabelStats,
+};
 pub use path::{PolicyRoot, SelinuxPaths};
 pub use peer::getpeercon;
 pub use policy_files::{context_for_media, default_type_for_role};
