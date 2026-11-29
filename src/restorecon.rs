@@ -307,6 +307,9 @@ pub(crate) struct RestoreconOptions {
     /// Without `set_specfile_ctx`, also change the user and role
     /// (`SET_USER_ROLE`).
     pub set_user_role: bool,
+    /// Log every entry a spec matched, with its context
+    /// (`LOG_MATCHES`).
+    pub log_matches: bool,
     /// Emit a log::info! for every file that gets changed.
     pub verbose: bool,
     /// Don't cross filesystem boundaries (analogous to find -xdev).
@@ -372,6 +375,7 @@ impl Default for RestoreconOptions {
             recursive: true,
             set_specfile_ctx: cfg!(target_os = "android"),
             set_user_role: false,
+            log_matches: false,
             verbose: false,
             xdev: false,
             dry_run: false,
@@ -493,6 +497,13 @@ where
     /// Mirrors libselinux 3.9's `SET_USER_ROLE` (restorecon(8) `-U`).
     pub fn set_user_role(mut self, v: bool) -> Self {
         self.opts.set_user_role = v;
+        self
+    }
+    /// Log `<path> matched by <context>` at `info` for every entry a
+    /// spec matches, before its label is read. Mirrors libselinux's
+    /// `LOG_MATCHES` (setfiles `-d`).
+    pub fn log_matches(mut self, v: bool) -> Self {
+        self.opts.log_matches = v;
         self
     }
     pub fn verbose(mut self, v: bool) -> Self {
@@ -1724,6 +1735,9 @@ impl Shared<'_> {
                 return Ok(());
             }
         }
+        if self.opts.log_matches {
+            log::info!("{} matched by {}", logical.display(), want.raw());
+        }
         relabel_to(want, logical, target, self.opts, stats)
     }
 }
@@ -1757,7 +1771,7 @@ fn relabel_to(
             if cur.is_customizable().unwrap_or(false) {
                 if opts.verbose {
                     log::info!(
-                        "restorecon: {} not reset, customized by admin to {}",
+                        "{} not reset as customized by admin to {}",
                         logical.display(),
                         cur.raw()
                     );
@@ -1775,14 +1789,16 @@ fn relabel_to(
         }
         _ => want.into_context(),
     };
+    let from = cur.map_or("<no context>", |c| c.raw());
 
     if opts.dry_run {
         stats.changed += 1;
         if opts.verbose {
             log::info!(
-                "restorecon (dry-run) {} -> {}",
+                "Would relabel {} from {} to {}",
                 logical.display(),
-                ctx.raw()
+                from.as_bytes().escape_ascii(),
+                ctx.raw().as_bytes().escape_ascii()
             );
         }
         return Ok(());
@@ -1805,8 +1821,9 @@ fn relabel_to(
     stats.changed += 1;
     if opts.verbose {
         log::info!(
-            "restorecon {} -> {}",
+            "Relabeled {} from {} to {}",
             logical.display(),
+            from.as_bytes().escape_ascii(),
             ctx.raw().as_bytes().escape_ascii()
         );
     }
@@ -1850,7 +1867,7 @@ mod tests {
         // relabel except on Android).
         assert!(opts.recursive);
         assert_eq!(opts.set_specfile_ctx, cfg!(target_os = "android"));
-        assert!(!opts.set_user_role);
+        assert!(!opts.set_user_role && !opts.log_matches);
         assert!(!opts.dry_run);
     }
 

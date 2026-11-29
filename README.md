@@ -145,6 +145,8 @@ items separated by commas).
   `file_contexts`.
 - A file on a read-only filesystem is skipped with an info line, as in
   libselinux 3.11, on Android too.
+- restorecon's log lines name the path the policy is asked about; with
+  `alternative_root`, libselinux names the path with the root in front.
 - When the newest of `file_contexts` / `file_contexts.bin` fails to parse
   and the other one loads, the failed attempt's specs are dropped;
   libselinux keeps them.

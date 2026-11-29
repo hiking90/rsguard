@@ -1417,15 +1417,27 @@ fn tool(name: &str) -> Option<std::path::PathBuf> {
 }
 
 /// The logger of this test binary, installed by [`init_logger`]. It
-/// prints each line to stderr, which libtest captures per test.
+/// prints each line to stderr, which libtest captures per test, and
+/// also keeps the lines of a thread inside [`logged`].
 struct TestLog;
+
+std::thread_local! {
+    static CAPTURED: std::cell::RefCell<Option<Vec<String>>> =
+        const { std::cell::RefCell::new(None) };
+}
 
 impl log::Log for TestLog {
     fn enabled(&self, _: &log::Metadata<'_>) -> bool {
         true
     }
     fn log(&self, record: &log::Record<'_>) {
-        eprintln!("[{} {}] {}", record.level(), record.target(), record.args());
+        let line = record.args().to_string();
+        eprintln!("[{} {}] {line}", record.level(), record.target());
+        CAPTURED.with_borrow_mut(|c| {
+            if let Some(lines) = c {
+                lines.push(line);
+            }
+        });
     }
     fn flush(&self) {}
 }
@@ -1439,11 +1451,22 @@ fn init_logger() {
     });
 }
 
+/// Run `f` and return the lines rsguard logged on this thread meanwhile.
+/// A one-thread restorecon walks on the calling thread.
+fn logged<T>(f: impl FnOnce() -> T) -> (T, Vec<String>) {
+    init_logger();
+    CAPTURED.with_borrow_mut(|c| *c = Some(Vec::new()));
+    let out = f();
+    let lines = CAPTURED.with_borrow_mut(Option::take).unwrap_or_default();
+    (out, lines)
+}
+
 /// restorecon flags against libselinux's `selinux_restorecon` with the
 /// same flags, on a tree whose labels have the type `etc_t` and another
 /// user than the spec: type only (the default), `SET_USER_ROLE` and
 /// `SET_SPECFILE_CTX`. Then, on the relabeled tree, `SET_SPECFILE_CTX`
-/// writes nothing on either side.
+/// writes nothing on either side, and the verbose and `LOG_MATCHES`
+/// lines use libselinux's text.
 #[test]
 fn restorecon_flags_match_libselinux() {
     use rsguard::xattr::{SelinuxXattr, Symlink};
@@ -1585,6 +1608,26 @@ fn restorecon_flags_match_libselinux() {
         before[0],
         "setting the same label kept the ctime"
     );
+
+    // The verbose and match lines, in a dry run from the starting labels.
+    assert_eq!(set_start(), Ok(true));
+    let (stats, lines) = logged(|| {
+        run()
+            .dry_run(true)
+            .verbose(true)
+            .log_matches(true)
+            .set_specfile_ctx(true)
+            .run()
+            .unwrap()
+    });
+    assert_eq!(stats.changed, 4, "{stats:?}");
+    for ((p, from), (_, to)) in start.iter().zip(&spec) {
+        let p = p.display();
+        let matched = format!("{p} matched by {to}");
+        let would = format!("Would relabel {p} from {from} to {to}");
+        assert!(lines.contains(&matched), "{matched:?} not in {lines:#?}");
+        assert!(lines.contains(&would), "{would:?} not in {lines:#?}");
+    }
     let _ = std::fs::remove_dir_all(&base);
 }
 
