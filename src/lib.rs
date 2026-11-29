@@ -212,7 +212,9 @@ pub mod stringrep;
 pub mod trans;
 pub mod xattr;
 
-pub use avc::{AvDecision, Avc, AvcAccess, AvcEvent, AvcStats, CallbackHandle, SecurityId};
+pub use avc::{
+    AvDecision, Avc, AvcAccess, AvcCheck, AvcEvent, AvcStats, CallbackHandle, SecurityId,
+};
 pub use avc_netlink::NetlinkListener;
 pub use check::{canonicalize_context, canonicalize_context_raw, check_context, check_context_raw};
 pub use context::SecurityContext;

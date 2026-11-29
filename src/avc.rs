@@ -231,6 +231,70 @@ pub struct AvcAccess {
     pub audit_data: Option<String>,
 }
 
+/// The result of [`Avc::has_perm_noaudit`]: the decision for one
+/// request, granted or not, before it is audited. Pass it to
+/// [`Avc::audit`] to log it and dispatch the event, as libselinux's
+/// `avc_audit` takes the `av_decision` that `avc_has_perm_noaudit`
+/// filled in.
+///
+/// It borrows the two SIDs of the request, so [`Avc::audit`] reports
+/// exactly the request that was decided.
+#[derive(Debug, Clone)]
+pub struct AvcCheck<'a> {
+    ssid: &'a SecurityId,
+    tsid: &'a SecurityId,
+    tclass: SecurityClass,
+    requested: AccessVector,
+    decision: AvDecision,
+    allowed: bool,
+    denied: AccessVector,
+    permissive: bool,
+}
+
+impl<'a> AvcCheck<'a> {
+    pub fn ssid(&self) -> &'a SecurityId {
+        self.ssid
+    }
+
+    pub fn tsid(&self) -> &'a SecurityId {
+        self.tsid
+    }
+
+    pub fn tclass(&self) -> SecurityClass {
+        self.tclass
+    }
+
+    pub fn requested(&self) -> AccessVector {
+        self.requested
+    }
+
+    /// The decision as the kernel computed it, or as the cache held it.
+    /// A permissive grant of this request is not folded in; one an
+    /// earlier request cached is.
+    pub fn decision(&self) -> &AvDecision {
+        &self.decision
+    }
+
+    /// Whether the request may proceed: every requested bit is granted,
+    /// or the denial is permissive (the system is not enforcing, or the
+    /// source domain is permissive). An empty request is denied when
+    /// enforcing, as in libselinux.
+    pub fn allowed(&self) -> bool {
+        self.allowed
+    }
+
+    /// The requested bits the policy does not grant, permissive or not.
+    pub fn denied(&self) -> AccessVector {
+        self.denied
+    }
+
+    /// `true` when bits were denied but the request is allowed because
+    /// the denial is permissive.
+    pub fn is_permissive(&self) -> bool {
+        self.permissive
+    }
+}
+
 /// Events the AVC dispatches to registered callbacks. Mirrors the
 /// scenarios libselinux exposes via `avc_add_callback`, narrowed to
 /// what rsguard actually emits today.
@@ -241,7 +305,8 @@ pub struct AvcAccess {
 ///   them when a [`crate::NetlinkListener`] is being driven.
 /// - `Reset` is fired from `Avc::reset` so user code can flush its
 ///   own caches in lockstep.
-/// - `Grant` / `Deny` fire from `Avc::has_perm` only for decisions the
+/// - `Grant` / `Deny` fire from `Avc::has_perm` and [`Avc::audit`]
+///   only for decisions the
 ///   policy marks for auditing, under libselinux's `avc_audit` rule: a
 ///   denial unless every denied bit is `dontaudit`, a grant only for
 ///   `auditallow` bits (so most grants fire nothing), and nothing for
@@ -252,7 +317,7 @@ pub struct AvcAccess {
 ///
 /// `Display` renders the line libselinux logs for the same event, such
 /// as `avc:  denied  { read } for  scontext=… tcontext=… tclass=file
-/// permissive=0`. `has_perm` logs `Grant`/`Deny` this way through the
+/// permissive=0`. `has_perm` and `audit` log `Grant`/`Deny` this way through the
 /// `log` crate (`info` and `warn`).
 #[derive(Debug, Clone)]
 #[non_exhaustive]
@@ -343,9 +408,10 @@ fn fmt_audit(
 /// from `AvDecision::process_allowed`.
 ///
 /// `avc_audit` has a third case, `!requested || result` with nothing
-/// denied, that sets `audited = requested`. `has_perm` only reaches
-/// here after a successful query, so that case means `requested == 0`
-/// and audits nothing; the grant branch already yields 0 for it.
+/// denied, that sets `audited = requested`. [`Avc::audit`] only takes
+/// an [`AvcCheck`] that a successful query made, so that case means
+/// `requested == 0` and audits nothing; the grant branch already yields
+/// 0 for it.
 ///
 /// `audit` is rendered only for a decision that is audited, as
 /// libselinux calls its audit callback only then.
@@ -1028,6 +1094,8 @@ impl Avc {
         self.has_perm_audit(ssid, tsid, tclass, requested, Some(audit))
     }
 
+    /// libselinux `avc_has_perm` is `avc_has_perm_noaudit` followed by
+    /// `avc_audit`.
     fn has_perm_audit(
         &self,
         ssid: &SecurityId,
@@ -1036,6 +1104,45 @@ impl Avc {
         requested: AccessVector,
         audit: Option<&dyn std::fmt::Display>,
     ) -> Result<AvDecision> {
+        let check = self.has_perm_noaudit(ssid, tsid, tclass, requested)?;
+        // Audit before the success/failure branch, so a permissive
+        // denial (allowed, with bits denied) is still reported.
+        self.audit(&check, audit);
+        if check.allowed {
+            Ok(check.decision)
+        } else {
+            Err(Error::PermissionDenied {
+                ssid: ssid.clone(),
+                tsid: tsid.clone(),
+                tclass,
+                requested,
+            })
+        }
+    }
+
+    /// Decide `requested` from the cache or the kernel without auditing
+    /// it. Equivalent to libselinux's `avc_has_perm_noaudit`; pass the
+    /// result to [`audit`](Self::audit) to log it, or read the decision
+    /// and audit later, for instance after checking several requests.
+    ///
+    /// A denial is `Ok` too: [`AvcCheck::allowed`] says whether the
+    /// request may proceed. `Err` means no decision was made: SELinux
+    /// is not enabled, the kernel rejected the query (an unknown class
+    /// or permission in enforcing mode; when not enforcing libselinux
+    /// and rsguard allow it), or policy reloads kept invalidating the
+    /// answer.
+    ///
+    /// As in libselinux, a permissive denial is cached as a grant here,
+    /// so the next identical request finds nothing denied; a denial
+    /// this call does not pass to [`audit`](Self::audit) is never
+    /// reported.
+    pub fn has_perm_noaudit<'a>(
+        &self,
+        ssid: &'a SecurityId,
+        tsid: &'a SecurityId,
+        tclass: SecurityClass,
+        requested: AccessVector,
+    ) -> Result<AvcCheck<'a>> {
         let _ = self.status.updated();
 
         // Stats are bumped exclusively inside `lookup` (entry_lookups +
@@ -1099,27 +1206,44 @@ impl Avc {
             }
         };
 
-        // Audit before the success/failure branch, so a permissive
-        // denial (allowed == true, denied != 0) is still reported.
-        if let Some(event) = audit_event(
-            &avd, ssid, tsid, tclass, requested, denied, permissive, audit,
-        ) {
-            if log::log_enabled!(event.log_level()) {
-                log::log!(event.log_level(), "{}", event);
-            }
-            self.dispatch(event);
-        }
+        Ok(AvcCheck {
+            ssid,
+            tsid,
+            tclass,
+            requested,
+            decision: avd,
+            allowed,
+            denied,
+            permissive,
+        })
+    }
 
-        if allowed {
-            Ok(avd)
-        } else {
-            Err(Error::PermissionDenied {
-                ssid: ssid.clone(),
-                tsid: tsid.clone(),
-                tclass,
-                requested,
-            })
+    /// Log `check` and dispatch it to the callbacks if the policy audits
+    /// it, under the rule [`AvcEvent`] describes. Equivalent to
+    /// libselinux's `avc_audit` for a decision `avc_has_perm_noaudit`
+    /// made. `audit` is rendered only when the decision is audited; the
+    /// text goes into the log line after `for` and into
+    /// [`AvcAccess::audit_data`].
+    ///
+    /// Each call reports again, so auditing the same check twice logs
+    /// two lines.
+    pub fn audit(&self, check: &AvcCheck<'_>, audit: Option<&dyn std::fmt::Display>) {
+        let Some(event) = audit_event(
+            &check.decision,
+            check.ssid,
+            check.tsid,
+            check.tclass,
+            check.requested,
+            check.denied,
+            check.permissive,
+            audit,
+        ) else {
+            return;
+        };
+        if log::log_enabled!(event.log_level()) {
+            log::log!(event.log_level(), "{}", event);
         }
+        self.dispatch(event);
     }
 }
 
@@ -1447,6 +1571,74 @@ mod tests {
         assert_eq!(hits, 1, "the seeded entry must register a hit");
         assert_eq!(misses, 0, "hit path must not record a miss");
         assert_eq!(hits + misses, lookups, "invariant hits + misses == lookups");
+    }
+
+    /// `has_perm_noaudit` returns a denial as `Ok` and fires no
+    /// callback; `audit` then fires it once per call. A denial of the
+    /// same request through `has_perm` is `Err` when enforcing.
+    #[test]
+    fn noaudit_returns_denials_and_audit_reports_them() {
+        let avc = match make_avc() {
+            Some(a) => a,
+            None => return,
+        };
+        let ssid = SecurityId {
+            id: 1,
+            context: Arc::<str>::from("u:r:a:s0"),
+        };
+        let tsid = SecurityId {
+            id: 2,
+            context: Arc::<str>::from("u:r:b:s0"),
+        };
+        let tclass = SecurityClass::new(7);
+        let mut avd = AvDecision::new(0);
+        avd.allowed = 0b01;
+        avd.decided = 0b11;
+        // Requesting the granted bit folds nothing in, enforcing or not.
+        avc.insert(&ssid, &tsid, tclass, 0b01, AvcEntry { avd })
+            .expect("seed cache entry");
+
+        let events = Arc::new(AtomicU32::new(0));
+        let seen = events.clone();
+        let handle = avc
+            .add_callback(move |e| {
+                if matches!(e, AvcEvent::Deny { .. }) {
+                    seen.fetch_add(1, Ordering::Relaxed);
+                }
+            })
+            .unwrap();
+
+        let enforcing = avc.enforcing();
+        let check = avc
+            .has_perm_noaudit(&ssid, &tsid, tclass, 0b10)
+            .expect("a denial is a decision");
+        assert_eq!(check.denied(), 0b10);
+        assert_eq!(check.decision().allowed(), 0b01);
+        assert_eq!(check.allowed(), !enforcing);
+        assert_eq!(check.is_permissive(), !enforcing);
+        assert_eq!((check.ssid().id(), check.tsid().id()), (1, 2));
+        assert_eq!(
+            events.load(Ordering::Relaxed),
+            0,
+            "noaudit must not dispatch"
+        );
+
+        avc.audit(&check, None);
+        assert_eq!(events.load(Ordering::Relaxed), 1);
+        avc.audit(&check, None);
+        assert_eq!(events.load(Ordering::Relaxed), 2);
+
+        if enforcing {
+            assert!(matches!(
+                avc.has_perm(&ssid, &tsid, tclass, 0b10),
+                Err(Error::PermissionDenied { .. })
+            ));
+            assert_eq!(events.load(Ordering::Relaxed), 3);
+            // An empty request denies nothing and is still refused.
+            let empty = avc.has_perm_noaudit(&ssid, &tsid, tclass, 0).unwrap();
+            assert_eq!((empty.denied(), empty.allowed()), (0, false));
+        }
+        avc.remove_callback(handle);
     }
 
     #[test]
