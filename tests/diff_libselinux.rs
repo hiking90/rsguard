@@ -1198,6 +1198,93 @@ fn compute_av_matches_libselinux() {
     }
 }
 
+/// `ordered_contexts_for_se_user_with_level` and
+/// `default_for_se_user_with_level` against libselinux's
+/// `get_ordered_context_list_with_level` and
+/// `get_default_context_with_level`. From `etc_t` nothing is reachable,
+/// so the answer is the failsafe context: 3.12 (fb81f2f5) gives it the
+/// requested level, as rsguard does, and earlier releases keep the
+/// failsafe file's range.
+#[test]
+fn level_lookups_match_libselinux() {
+    if !rsguard::Selinux::is_enabled() {
+        return;
+    }
+    let release = loaded_libselinux_release();
+    let current = rsguard::SecurityContext::current().expect("current context");
+    let froms = [
+        current.raw().to_owned(),
+        "system_u:object_r:etc_t:s0".to_owned(),
+    ];
+    let to_string =
+        |c: &selinux::SecurityContext<'_>| String::from_utf8_lossy(c.as_bytes()).into_owned();
+    // What a release before 3.12 returns for rsguard's failsafe answer:
+    // the same context with the failsafe file's range.
+    let with_range_of = |ours: &str, theirs: &str| {
+        let theirs = selinux::OpaqueSecurityContext::new(theirs).ok()?;
+        let range = theirs.range().ok()?.into_string().ok()?;
+        let ours = selinux::OpaqueSecurityContext::new(ours).ok()?;
+        ours.set_range_str(&range).ok()?;
+        ours.to_c_string().ok()?.into_string().ok()
+    };
+    for user in ["unconfined_u", "staff_u", "user_u"] {
+        for from in &froms {
+            for level in ["s0", "s0:c1"] {
+                let scon = rsguard::SecurityContext::parse_raw(from).expect("from context");
+                let c_from = std::ffi::CString::new(from.as_str()).unwrap();
+                let theirs_from = selinux::SecurityContext::from_c_str(&c_from, true);
+
+                let ours: Result<Vec<String>, _> = scon
+                    .ordered_contexts_for_se_user_with_level(user, level)
+                    .map(|v| v.iter().map(|c| c.raw().to_owned()).collect());
+                let theirs: Result<Vec<String>, _> =
+                    selinux::SecurityContextList::of_se_user(user, Some(level), Some(&theirs_from))
+                        .map(|list| {
+                            (0..list.len())
+                                .filter_map(|i| list.get(i, true))
+                                .map(|c| to_string(&c))
+                                .collect()
+                        });
+                let ours_default = scon
+                    .default_for_se_user_with_level(user, level)
+                    .map(|c| c.raw().to_owned());
+                let theirs_default = selinux::SecurityContext::default_for_se_user(
+                    user,
+                    None,
+                    Some(level),
+                    Some(&theirs_from),
+                    true,
+                )
+                .map(|c| to_string(&c));
+                let what = format!("{user} from {from} at {level}");
+                eprintln!("{what}: rsguard={ours:?} libselinux={theirs:?}");
+                eprintln!("{what}: default rsguard={ours_default:?} libselinux={theirs_default:?}");
+
+                let (ours, theirs) = match (ours, theirs) {
+                    (Ok(a), Ok(b)) => (a, b),
+                    (Err(_), Err(_)) => continue,
+                    (a, b) => panic!("{what}: one side failed: {a:?} vs {b:?}"),
+                };
+                assert_eq!(ours.first(), ours_default.as_ref().ok(), "{what}");
+                assert_eq!(theirs.first(), theirs_default.as_ref().ok(), "{what}");
+                if ours == theirs {
+                    continue;
+                }
+                // Only the failsafe answer may differ, and only before 3.12.
+                assert!(
+                    release.is_some_and(|r| r < (3, 12)) && ours.len() == 1 && theirs.len() == 1,
+                    "{what}: {ours:?} vs {theirs:?}"
+                );
+                assert_eq!(
+                    with_range_of(&ours[0], &theirs[0]).as_ref(),
+                    Some(&theirs[0]),
+                    "{what}: the failsafe contexts differ in more than the range"
+                );
+            }
+        }
+    }
+}
+
 /// Every entry under `root` (root included) with its raw label, read
 /// without following symlinks.
 fn labels_under(root: &Path) -> Vec<(std::path::PathBuf, String)> {

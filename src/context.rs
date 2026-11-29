@@ -600,6 +600,39 @@ impl SecurityContext {
             .default_with_role(linux_user, role, Some(level))
     }
 
+    /// [`Self::ordered_contexts_for_se_user`] with the MLS level of
+    /// `self` replaced by `level` first. Equivalent to libselinux's
+    /// `get_ordered_context_list_with_level` and the selinux crate's
+    /// `SecurityContextList::of_se_user` with a level.
+    ///
+    /// When no context is reachable, the failsafe context gets `level`
+    /// too, as in libselinux 3.12 (fb81f2f5). Fails without trying the
+    /// failsafe context when `self` is not a context
+    /// [`with_range`](Self::with_range) accepts, as libselinux fails
+    /// when `context_new` rejects the starting context.
+    pub fn ordered_contexts_for_se_user_with_level(
+        &self,
+        linux_user: &str,
+        level: &str,
+    ) -> Result<Vec<Self>> {
+        self.with_range(level)?
+            .ordered_contexts(linux_user, Some(level))
+    }
+
+    /// The first context of
+    /// [`ordered_contexts_for_se_user_with_level`](Self::ordered_contexts_for_se_user_with_level).
+    /// Equivalent to libselinux's `get_default_context_with_level` and
+    /// the selinux crate's `SecurityContext::default_for_se_user` with a
+    /// level.
+    pub fn default_for_se_user_with_level(&self, linux_user: &str, level: &str) -> Result<Self> {
+        self.ordered_contexts_for_se_user_with_level(linux_user, level)?
+            .into_iter()
+            .next()
+            .ok_or_else(|| {
+                Error::operation_failed("default_for_se_user_with_level: no reachable context")
+            })
+    }
+
     /// Polyinstantiation member context for `tcon` of `tclass`,
     /// reached from `self`. Equivalent to the selinux crate's
     /// `SecurityContext::of_polyinstantiation_member_decision`.

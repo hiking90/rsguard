@@ -19,7 +19,7 @@ library.
 | rsguard | libselinux counterpart |
 |---|---|
 | `Selinux` (`init`) | `is_selinux_enabled`, selinuxfs discovery, `security_compute_av_flags`, `security_compute_create`, `security_compute_create_name`, `security_getenforce`, `security_setenforce`, `security_load_policy` |
-| `SecurityContext` | `getcon`, `context_new` with `context_*_get` / `context_*_set`, `selinux_check_access` (with `auditdata`), `get_ordered_context_list` / `get_default_context` (with the `failsafe_context` fallback), `security_compute_av_flags`, `security_compute_create_name` |
+| `SecurityContext` | `getcon`, `context_new` with `context_*_get` / `context_*_set`, `selinux_check_access` (with `auditdata`), `get_ordered_context_list` / `get_default_context` and their `_with_level` / `_with_role` / `_with_rolelevel` forms (with the `failsafe_context` fallback), `security_compute_av_flags`, `security_compute_create_name` |
 | `Avc` | `avc.c` (cache, `avc_has_perm` with `auditdata`, `avc_has_perm_noaudit` and `avc_audit`, audit decisions, callbacks); `NetlinkListener` for `SETENFORCE` / `POLICYLOAD` |
 | `Status` | `selinux_status_*` (kernel status page) |
 | `LabelFile` | `selabel_open(SELABEL_CTX_FILE)`, `selabel_lookup`, `selabel_lookup_best_match`, `selabel_partial_match`, digests |
@@ -156,8 +156,10 @@ items separated by commas).
     rather than 3.11's `ENOTDIR`;
   - `check_access` fails when selinuxfs is mounted but the AVC cannot
     be set up, instead of allowing;
-  - with a requested level, `default_for_se_user_with_role_level`
-    applies it to the failsafe context too.
+  - with a requested level, `default_for_se_user_with_role_level`,
+    `default_for_se_user_with_level` and
+    `ordered_contexts_for_se_user_with_level` apply it to the failsafe
+    context too.
 - `Selinux::is_enabled` means that `Selinux::as_self` succeeds, which
   also needs the status page; libselinux's `is_selinux_enabled` looks
   only at the selinuxfs mount and `/etc/selinux/config`.
