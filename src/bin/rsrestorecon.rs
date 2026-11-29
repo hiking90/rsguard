@@ -6,7 +6,7 @@
 //! binary is a drop-in for the common invocations:
 //!
 //! ```text
-//! rsrestorecon -RvF /                      # full system relabel
+//! rsrestorecon -RvF /                      # relabel all, whole spec contexts
 //! rsrestorecon -Rp /                       # same, with a progress meter
 //! rsrestorecon -Rn /etc                    # dry-run /etc subtree
 //! rsrestorecon -RX -e /home /             # skip sehash cache, exclude /home
@@ -18,6 +18,15 @@
 //! As in restorecon(8), each path's directory part is resolved with
 //! `realpath` first, so relative paths and paths through a symlinked
 //! directory work; the last component is not resolved.
+//!
+//! `-F` writes the whole spec context to a mislabeled file, as
+//! restorecon(8) does (`SET_SPECFILE_CTX`); without it only the type is
+//! reset. On Android it also walks directories whose `security.sehash`
+//! matches, as toybox `restorecon -F` does.
+//!
+//! Unlike restorecon(8), which reads and writes `security.sehash` only
+//! with `-D` or `-I`, the digest is used by default; `-X` (or `-I`)
+//! ignores it and `-W` stops writing it.
 //!
 //! Notably absent vs upstream: digest-stats reporting (`-D`).
 
@@ -38,8 +47,9 @@ Options:
   -R, --recursive            walk subdirectories (default off, like restorecon(8))
   -v, --verbose              log every file changed
   -n, --dry-run              compute changes but don't write xattrs
-  -F, --force                always re-set context even on match
-  -X, --no-digest            ignore the security.sehash subtree cache
+  -F, --force                write the whole spec context, also over customizable
+                             types; on Android also ignore security.sehash
+  -X, -I, --no-digest        ignore the security.sehash subtree cache
   -W, --no-write-digest      walk subtrees but don't refresh sehash
       --xdev                 don't cross filesystem boundaries
   -e, --exclude <PATH>       skip this prefix; may repeat
@@ -99,7 +109,7 @@ fn parse_args() -> Cli {
             "-v" | "--verbose" => cli.verbose = true,
             "-n" | "--dry-run" => cli.dry_run = true,
             "-F" | "--force" => cli.force = true,
-            "-X" | "--no-digest" => cli.no_digest = true,
+            "-X" | "-I" | "--no-digest" => cli.no_digest = true,
             "-W" | "--no-write-digest" => cli.no_write_digest = true,
             "--xdev" => cli.xdev = true,
             "-p" | "--progress" => cli.progress = true,
@@ -148,7 +158,7 @@ fn parse_args() -> Cli {
                         'v' => cli.verbose = true,
                         'n' => cli.dry_run = true,
                         'F' => cli.force = true,
-                        'X' => cli.no_digest = true,
+                        'X' | 'I' => cli.no_digest = true,
                         'W' => cli.no_write_digest = true,
                         'p' => cli.progress = true,
                         'm' => cli.ignore_mounts = true,
@@ -228,14 +238,16 @@ fn main() -> ExitCode {
     };
     let report = |n: u64| print_progress(n, total);
 
+    // Toybox `restorecon -F` also skips the sehash comparison.
+    let android = cfg!(target_os = "android");
     let mut run = label
         .restorecon(&cli.paths)
         .recursive(cli.recursive)
         .verbose(cli.verbose)
         .dry_run(cli.dry_run)
-        .force(cli.force)
+        .set_specfile_ctx(cli.force)
         .xdev(cli.xdev)
-        .use_digest(!cli.no_digest && !cli.force)
+        .use_digest(!cli.no_digest && !(android && cli.force))
         .write_digest(!cli.no_write_digest)
         .excludes(cli.excludes)
         .threads(cli.threads)

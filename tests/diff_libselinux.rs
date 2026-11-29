@@ -1439,6 +1439,194 @@ fn init_logger() {
     });
 }
 
+/// restorecon flags against libselinux's `selinux_restorecon` with the
+/// same flags, on a tree whose labels have the type `etc_t` and another
+/// user than the spec: type only (the default) and `SET_SPECFILE_CTX`.
+/// Then, on the relabeled tree, `SET_SPECFILE_CTX` writes nothing on
+/// either side.
+#[test]
+fn restorecon_flags_match_libselinux() {
+    use rsguard::xattr::{SelinuxXattr, Symlink};
+    use selinux::context_restore::RestoreFlags as F;
+
+    if !rsguard::Selinux::is_enabled() {
+        return;
+    }
+    let base = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("restorecon_flags-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let root = base.join("root");
+    std::fs::create_dir_all(root.join("sub")).unwrap();
+    std::fs::write(root.join("a"), b"").unwrap();
+    std::fs::write(root.join("sub/b"), b"").unwrap();
+
+    let label = rsguard::LabelFile::open_default().expect("open file_contexts");
+    let spec: Vec<(std::path::PathBuf, String)> = labels_under(&root)
+        .into_iter()
+        .map(|(p, _)| {
+            let mode =
+                std::os::unix::fs::MetadataExt::mode(&std::fs::symlink_metadata(&p).unwrap());
+            let want = label.lookup(&p, mode).expect("spec for the tree");
+            (p, want.raw().to_owned())
+        })
+        .collect();
+    // The starting label of each entry: `etc_t`, and a user the spec
+    // does not name.
+    let start: Vec<(std::path::PathBuf, String)> = spec
+        .iter()
+        .map(|(p, want)| {
+            let want = rsguard::SecurityContext::parse_raw(want).unwrap();
+            let user = if want.user().unwrap() == "system_u" {
+                "unconfined_u"
+            } else {
+                "system_u"
+            };
+            let ctx = want.with_type("etc_t").and_then(|c| c.with_user(user));
+            (p.clone(), ctx.unwrap().raw().to_owned())
+        })
+        .collect();
+    let set_start = || {
+        for (p, raw) in &start {
+            let ctx = rsguard::SecurityContext::parse_raw(raw).expect("starting context");
+            Symlink(p).set_label(&ctx).map(|()| true).or_else(|e| {
+                eprintln!(
+                    "SKIP restorecon_flags_match_libselinux: relabel {}: {e}",
+                    p.display()
+                );
+                Ok::<_, ()>(false)
+            })?;
+        }
+        Ok::<_, ()>(true)
+    };
+    // Without the sehash cache, as rsguard's `run` below.
+    let libselinux = |flags: &F| {
+        let flags =
+            F::from_bits_retain(flags.bits()) | F::RECURSE | F::SKIP_DIGEST | F::IGNORE_DIGEST;
+        let mut labeler =
+            selinux::label::Labeler::<selinux::label::back_end::File>::restorecon_default(true)
+                .expect("selabel_open for restorecon");
+        selinux::context_restore::ContextRestore::with_labeler(&mut labeler)
+            .restore_context_of_file_system_entry(&root, 1, flags)
+            .expect("selinux_restorecon")
+    };
+    let run = || {
+        label
+            .restorecon([&root])
+            .use_digest(false)
+            .write_digest(false)
+    };
+
+    let modes = [
+        ("type only", F::empty()),
+        ("SET_SPECFILE_CTX", F::SET_SPEC_FILE_CTX),
+    ];
+    for (name, flag) in modes {
+        if set_start() != Ok(true) {
+            let _ = std::fs::remove_dir_all(&base);
+            return;
+        }
+        let stats = run()
+            .set_specfile_ctx(flag.contains(F::SET_SPEC_FILE_CTX))
+            .run()
+            .expect("rsguard restorecon");
+        // root, a, sub, sub/b.
+        assert_eq!((stats.changed, stats.errors), (4, 0), "{name}: {stats:?}");
+        let ours = labels_under(&root);
+        let _ = set_start();
+        libselinux(&flag);
+        let theirs = labels_under(&root);
+        for ((p, o), (_, t)) in ours.iter().zip(&theirs) {
+            eprintln!("{name} {}: rsguard={o} libselinux={t}", p.display());
+        }
+        assert_eq!(ours, theirs, "{name}");
+        if !flag.is_empty() {
+            assert_eq!(ours, spec, "{name}");
+        }
+    }
+
+    // The tree holds the spec contexts now; neither side writes. A
+    // write changes the ctime even when it sets the same value, which
+    // the last check confirms, so an unchanged ctime means no write.
+    assert_eq!(labels_under(&root), spec);
+    let ctimes = || -> Vec<(i64, i64)> {
+        use std::os::unix::fs::MetadataExt;
+        spec.iter()
+            .map(|(p, _)| {
+                let m = std::fs::symlink_metadata(p).unwrap();
+                (m.ctime(), m.ctime_nsec())
+            })
+            .collect()
+    };
+    let before = ctimes();
+    let pause = || std::thread::sleep(std::time::Duration::from_millis(20));
+    pause();
+    let again = run().set_specfile_ctx(true).run().unwrap();
+    assert_eq!((again.changed, again.skipped), (0, 4), "{again:?}");
+    assert_eq!(ctimes(), before, "rsguard wrote a label it had");
+    libselinux(&F::SET_SPEC_FILE_CTX);
+    assert_eq!(ctimes(), before, "libselinux wrote a label it had");
+    let (p, raw) = &spec[0];
+    Symlink(p)
+        .set_label(&rsguard::SecurityContext::parse_raw(raw).unwrap())
+        .unwrap();
+    assert_ne!(
+        ctimes()[0],
+        before[0],
+        "setting the same label kept the ctime"
+    );
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// `set_specfile_ctx` keeps the sehash check, as `SET_SPECFILE_CTX`
+/// does in libselinux, which skips it only for `IGNORE_DIGEST`: once
+/// the digest is written, a mislabeled file below is left alone.
+/// Writing `security.sehash` needs `CAP_SYS_ADMIN`.
+#[test]
+fn specfile_ctx_keeps_the_sehash_check_as_root() {
+    use rsguard::xattr::{SelinuxXattr, Symlink};
+
+    if !rsguard::Selinux::is_enabled() {
+        return;
+    }
+    if !rustix::process::geteuid().is_root() {
+        eprintln!("SKIP specfile_ctx_keeps_the_sehash_check_as_root: needs root");
+        return;
+    }
+    let base = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("specfile_sehash-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let root = base.join("root");
+    std::fs::create_dir_all(&root).unwrap();
+    let file = root.join("f");
+    std::fs::write(&file, b"").unwrap();
+    let label = rsguard::LabelFile::open_default().expect("open file_contexts");
+
+    let written = label.restorecon([&root]).run().unwrap();
+    assert_eq!(written.digest_written, 1, "{written:?}");
+    assert!(mislabel_under(&root));
+    let wrong = Symlink(&file).get_label().unwrap();
+
+    let skipped = label
+        .restorecon([&root])
+        .set_specfile_ctx(true)
+        .run()
+        .unwrap();
+    assert_eq!(
+        (skipped.digest_skipped_trees, skipped.changed),
+        (1, 0),
+        "{skipped:?}"
+    );
+    assert_eq!(Symlink(&file).get_label().unwrap(), wrong);
+    let walked = label
+        .restorecon([&root])
+        .set_specfile_ctx(true)
+        .use_digest(false)
+        .run()
+        .unwrap();
+    assert_eq!(walked.changed, 2, "{walked:?}");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 /// rsguard skips `/proc`, which is mounted without `seclabel`, unless
 /// told not to, as libselinux does without `IGNORE_MOUNTS`.
 #[test]

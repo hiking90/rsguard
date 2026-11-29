@@ -93,10 +93,15 @@ println!("{:?}", props.lookup("ro.build.fingerprint"));
 `cargo install rsguard` installs three binaries:
 
 - `rsrestorecon`, a `restorecon(8)`-like front end (`-R`, `-n`, `-v`,
-  `-F`, `-e`, `-T <threads>`, `-p`, `-m`, …; `--hardlinks` and `-E`
-  as in setfiles; `-j` to leave files with several hard links alone, as
-  libselinux 3.11's `SKIP_MULTILINK`; `--sehash-libselinux X.Y` and `--sehash-sha256` to
-  share `security.sehash` with the system's libselinux);
+  `-F`, `-I`, `-e`, `-T <threads>`, `-p`, `-m`, …;
+  `--hardlinks` and `-E` as in setfiles; `-j` to leave files with
+  several hard links alone, as libselinux 3.11's `SKIP_MULTILINK`;
+  `--sehash-libselinux X.Y` and `--sehash-sha256` to share
+  `security.sehash` with the system's libselinux). `-F` writes the
+  whole spec context, and on Android also ignores `security.sehash`,
+  as toybox `restorecon -F` does. Unlike restorecon(8), which
+  uses `security.sehash` only with `-D` or `-I`, it reads and writes it
+  by default; `-X` (or `-I`) ignores it and `-W` leaves it unwritten;
 - `rsrestorecon_xattr`, which lists and removes `security.sehash`
   with the options and output of `restorecon_xattr(8)`;
 - `rsfcontext_compile`, which writes the `.bin.ra` archive that

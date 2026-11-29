@@ -298,8 +298,10 @@ pub(crate) struct RestoreconOptions {
     /// Recurse into subdirectories. When false, only the named paths
     /// themselves are processed.
     pub recursive: bool,
-    /// Always re-set the context even when xattr already matches.
-    pub force: bool,
+    /// Write the whole spec context to a file whose label differs, and
+    /// relabel files whose type is customizable too
+    /// (`SET_SPECFILE_CTX`). Off: only the type is changed.
+    pub set_specfile_ctx: bool,
     /// Emit a log::info! for every file that gets changed.
     pub verbose: bool,
     /// Don't cross filesystem boundaries (analogous to find -xdev).
@@ -363,7 +365,7 @@ impl Default for RestoreconOptions {
     fn default() -> Self {
         Self {
             recursive: true,
-            force: false,
+            set_specfile_ctx: false,
             verbose: false,
             xdev: false,
             dry_run: false,
@@ -426,7 +428,8 @@ impl RestoreconStats {
 /// chain option setters, then call [`run`](Self::run) to walk.
 ///
 /// Defaults match libselinux's `selinux_restorecon`: recursive walk,
-/// symlinks never followed, no force, no dry-run, sehash subtree cache
+/// symlinks never followed, only the type of a mislabeled file reset,
+/// no dry-run, sehash subtree cache
 /// enabled and refreshed.
 ///
 /// ```no_run
@@ -463,8 +466,16 @@ where
         self.opts.recursive = v;
         self
     }
-    pub fn force(mut self, v: bool) -> Self {
-        self.opts.force = v;
+    /// For a file whose label differs from its spec, write the whole
+    /// spec context, and relabel it even when its type is listed in
+    /// `customizable_types`. Mirrors libselinux's `SET_SPECFILE_CTX`
+    /// (restorecon(8) `-F`).
+    ///
+    /// Off, only the type is reset: the user, role and range on disk
+    /// are kept, and a customizable type is left alone. A file whose label already
+    /// equals the spec is not written either way. Default off.
+    pub fn set_specfile_ctx(mut self, v: bool) -> Self {
+        self.opts.set_specfile_ctx = v;
         self
     }
     pub fn verbose(mut self, v: bool) -> Self {
@@ -479,6 +490,10 @@ where
         self.opts.dry_run = v;
         self
     }
+    /// Skip a directory whose `security.sehash` matches the digest of
+    /// the specs that can apply below it. Default on. Turning it off
+    /// walks every directory, as restorecon(8) `-I` and Android's
+    /// `restorecon -F` do.
     pub fn use_digest(mut self, v: bool) -> Self {
         self.opts.use_digest = v;
         self
@@ -1562,7 +1577,7 @@ impl<'s> Shared<'_> {
                 .is_ok_and(|d| d == stored),
             None => false,
         };
-        if opts.use_digest && !opts.force && read_sehash(dir).is_some_and(current) {
+        if opts.use_digest && read_sehash(dir).is_some_and(current) {
             stats.digest_skipped_trees += 1;
             if opts.verbose {
                 log::info!(
@@ -1708,26 +1723,21 @@ fn relabel_to(
     // still want to set the new context — that's exactly the case
     // restorecon is meant to fix.
     let current = target.get_label();
+    let cur = current.as_ref().ok();
 
-    // Decide what to write, mirroring libselinux's `restorecon_sb` +
-    // `compare_portions`: by *default* a relabel only resets the **type**
-    // field and preserves any admin-set user, role and MLS range, and
-    // never touches a file whose current type is `customizable`. Writing
-    // the full spec context (`want`) only happens when the file has no
-    // readable label yet, or when `force` is requested.
-    let ctx = match &current {
-        Ok(cur) if cur.raw() == want.raw() => {
-            // Already exactly the policy-default context.
-            if !opts.force {
-                stats.skipped += 1;
-                return Ok(());
-            }
-            want.into_context()
-        }
-        Ok(cur) => {
-            // A different label is present. Leave admin-customized types
-            // alone (unless forcing), then reset only the type component.
-            if !opts.force && cur.is_customizable().unwrap_or(false) {
+    // libselinux's `restorecon_sb`: a file already labeled with the
+    // spec context is left alone, whatever the flags. Otherwise the
+    // whole spec context is written when the file has no readable
+    // label or `set_specfile_ctx` is on; else a customizable type is
+    // kept, and only the type of the label on disk is reset, as
+    // `compare_portions` does.
+    if cur.is_some_and(|c| c.raw() == want.raw()) {
+        stats.skipped += 1;
+        return Ok(());
+    }
+    let ctx = match cur {
+        Some(cur) if !opts.set_specfile_ctx => {
+            if cur.is_customizable().unwrap_or(false) {
                 if opts.verbose {
                     log::info!(
                         "restorecon: {} not reset, customized by admin to {}",
@@ -1738,26 +1748,19 @@ fn relabel_to(
                 stats.skipped += 1;
                 return Ok(());
             }
-            if opts.force {
-                // Force overrides portion-preservation: apply the whole
-                // policy-default context.
-                want.into_context()
-            } else {
-                let want_type = crate::context::split_context(want.raw())?
-                    .type_
-                    .ok_or(Error::UnexpectedSecurityContextFormat)?;
-                let merged = cur.with_type(want_type)?;
-                if merged.raw() == cur.raw() {
-                    // Only the type could change and it already matches;
-                    // user/role/range are deliberately preserved.
-                    stats.skipped += 1;
-                    return Ok(());
-                }
-                merged
+            let want_type = crate::context::split_context(want.raw())?
+                .type_
+                .ok_or(Error::UnexpectedSecurityContextFormat)?;
+            let merged = cur.with_type(want_type)?;
+            if merged.raw() == cur.raw() {
+                // Only the type could change and it already matches;
+                // user/role/range are deliberately preserved.
+                stats.skipped += 1;
+                return Ok(());
             }
+            merged
         }
-        // No readable current label — write the full spec context.
-        Err(_) => want.into_context(),
+        _ => want.into_context(),
     };
 
     if opts.dry_run {
@@ -1794,9 +1797,10 @@ mod tests {
         assert!(opts.use_digest);
         assert!(opts.write_digest);
         // Sanity: bumping the defaults shouldn't silently flip the
-        // legacy behavior (recursive on, force off, dry_run off).
+        // legacy behavior (recursive on, dry_run off, type-only
+        // relabel).
         assert!(opts.recursive);
-        assert!(!opts.force);
+        assert!(!opts.set_specfile_ctx);
         assert!(!opts.dry_run);
     }
 
