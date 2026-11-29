@@ -2197,8 +2197,10 @@ mod tests {
         let Ok(scon) = SecurityContext::current() else {
             return;
         };
-        let tcon = crate::xattr::SelinuxXattr::get_label(std::path::Path::new("/tmp"))
-            .expect("label of /tmp");
+        // `/` exists and is labeled on Linux and Android alike; Android
+        // has no `/tmp`.
+        let tcon =
+            crate::xattr::SelinuxXattr::get_label(std::path::Path::new("/")).expect("label of /");
         let tclass = crate::string_to_security_class("file").expect("class file");
         let ssid = avc.context_to_sid(&scon).unwrap();
         let tsid = avc.context_to_sid(&tcon).unwrap();
