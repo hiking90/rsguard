@@ -2227,6 +2227,69 @@ fn setenforce_and_load_policy_as_root() {
     assert_eq!(status.policy_load_count(), loads + 1);
 }
 
+/// With the kernel permissive, `AvcMode::Enforcing` still denies, a
+/// kernel change is reported once while the mode is fixed, and
+/// `AvcMode::Kernel` follows the kernel again. Root only: the sudo pass
+/// runs one test at a time, so no other test sees the mode.
+#[test]
+fn avc_mode_overrides_a_permissive_kernel_as_root() {
+    let Ok(selinux) = rsguard::Selinux::as_self() else {
+        return;
+    };
+    if !rustix::process::geteuid().is_root() {
+        eprintln!("SKIP avc_mode_overrides_a_permissive_kernel_as_root: needs root");
+        return;
+    }
+    let before = selinux.is_enforcing().expect("read enforce");
+    let target = rsguard::SecurityContext::current().expect("current context");
+    // Denied without dontaudit by Fedora's targeted policy.
+    let Ok(source) = rsguard::SecurityContext::parse_raw("system_u:system_r:container_t:s0") else {
+        eprintln!("SKIP avc_mode_overrides_a_permissive_kernel_as_root: no container_t");
+        return;
+    };
+    let allowed = || source.check_access(&target, "process", "ptrace").unwrap();
+
+    // Put the kernel's mode and the AVC's back even if an assertion fails.
+    struct Restore<'a>(&'a rsguard::Selinux, bool);
+    impl Drop for Restore<'_> {
+        fn drop(&mut self) {
+            let _ = self.0.avc().set_mode(rsguard::AvcMode::Kernel);
+            self.0
+                .set_enforcing(self.1)
+                .expect("restore the enforcing mode");
+        }
+    }
+    let _restore = Restore(selinux, before);
+    selinux.set_enforcing(true).expect("set_enforcing");
+    let avc = selinux.avc();
+    if allowed() {
+        eprintln!("SKIP avc_mode_overrides_a_permissive_kernel_as_root: the policy allows it");
+        return;
+    }
+
+    let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = std::sync::Arc::clone(&events);
+    let handle = avc
+        .add_callback(move |e| {
+            if let rsguard::AvcEvent::SetEnforcing(on) = e {
+                seen.lock().unwrap().push(*on);
+            }
+        })
+        .unwrap();
+
+    avc.set_mode(rsguard::AvcMode::Enforcing).unwrap();
+    selinux.set_enforcing(false).expect("set_enforcing");
+    assert!(!allowed(), "Enforcing on a permissive kernel");
+    assert!(!allowed());
+    assert!(avc.is_enforcing());
+    assert_eq!(*events.lock().unwrap(), [false], "reported once");
+
+    avc.set_mode(rsguard::AvcMode::Kernel).unwrap();
+    assert!(allowed(), "the permissive kernel again");
+    assert!(!avc.is_enforcing());
+    avc.remove_callback(handle);
+}
+
 /// rsguard and libselinux agree on `security.sehash` values in both
 /// directions when rsguard uses libselinux's format: each lists the
 /// other's values as matching. Values of the other hash length (SHA-1

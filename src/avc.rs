@@ -20,7 +20,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
 use std::sync::{
-    atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering},
     Arc, Mutex,
 };
 
@@ -147,7 +147,7 @@ impl AvDecision {
     ///   when the caller is allowed to proceed (permissive case).
     /// - `permissive` — true when the request was let through despite
     ///   a real policy denial (process is in a permissive domain or
-    ///   the system is not enforcing).
+    ///   the AVC is not enforcing; see [`Avc::is_enforcing`]).
     fn process_allowed(
         &mut self,
         requested: AccessVector,
@@ -276,9 +276,9 @@ impl<'a> AvcCheck<'a> {
     }
 
     /// Whether the request may proceed: every requested bit is granted,
-    /// or the denial is permissive (the system is not enforcing, or the
-    /// source domain is permissive). An empty request is denied when
-    /// enforcing, as in libselinux.
+    /// or the denial is permissive (the AVC is not enforcing, see
+    /// [`Avc::is_enforcing`], or the source domain is permissive). An
+    /// empty request is denied when enforcing, as in libselinux.
     pub fn allowed(&self) -> bool {
         self.allowed
     }
@@ -323,6 +323,8 @@ impl<'a> AvcCheck<'a> {
 #[non_exhaustive]
 pub enum AvcEvent {
     /// Kernel changed the global enforcing flag. Payload is the new value.
+    /// Sent under every [`AvcMode`], once per change; under a fixed mode
+    /// the AVC's decisions do not change with it.
     SetEnforcing(bool),
     /// A new policy was loaded. Payload is the new sequence number.
     PolicyLoad(u32),
@@ -652,6 +654,11 @@ pub(crate) struct AvcTable {
     pub(crate) cache: Mutex<AvcCache>,
     pub(crate) cache_stats: AvcCacheStats,
     sidtab: Mutex<Sidtab>,
+    /// The kernel's enforcing mode as last seen, and the [`AvcMode`]
+    /// that may override it. Changed only with `cache` locked; see
+    /// [`AvcTable::change_enforcing`].
+    kernel_enforcing: AtomicBool,
+    mode: AtomicU8,
 }
 
 impl Default for AvcTable {
@@ -662,6 +669,44 @@ impl Default for AvcTable {
             cache: Mutex::default(),
             cache_stats: AvcCacheStats::default(),
             sidtab: Mutex::default(),
+            kernel_enforcing: AtomicBool::new(true),
+            mode: AtomicU8::new(AvcMode::Kernel as u8),
+        }
+    }
+}
+
+/// Whether the [`Avc`] decides as an enforcing or a permissive system;
+/// libselinux's `AVC_OPT_SETENFORCE`. See [`Avc::set_mode`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum AvcMode {
+    /// Follow the kernel's enforcing mode, as the status page and
+    /// [`crate::NetlinkListener`] report it. The default.
+    #[default]
+    Kernel = 0,
+    /// Deny what the policy denies, whatever the kernel's mode.
+    Enforcing = 1,
+    /// Let every request through and report denials as permissive,
+    /// whatever the kernel's mode.
+    Permissive = 2,
+}
+
+impl AvcMode {
+    fn from_u8(v: u8) -> AvcMode {
+        match v {
+            1 => AvcMode::Enforcing,
+            2 => AvcMode::Permissive,
+            _ => AvcMode::Kernel,
+        }
+    }
+
+    /// Whether the AVC enforces in this mode when the kernel's mode is
+    /// `kernel_enforcing`.
+    fn enforcing(self, kernel_enforcing: bool) -> bool {
+        match self {
+            AvcMode::Kernel => kernel_enforcing,
+            AvcMode::Enforcing => true,
+            AvcMode::Permissive => false,
         }
     }
 }
@@ -669,7 +714,6 @@ impl Default for AvcTable {
 pub struct Avc {
     pub(crate) table: AvcTable,
     pub(crate) status: Status,
-    enforcing: AtomicBool,
     /// Last policyload seqno we dispatched to user callbacks. Used to
     /// deduplicate events that arrive on both a `NetlinkListener`
     /// and the status-page polling path. `u32::MAX` is the
@@ -708,11 +752,13 @@ impl Avc {
         // it observed a *transition*, so a host that boots permissive and
         // never toggles setenforce would have rsguard enforce denials the
         // kernel itself permits.
-        let enforcing = status.is_enforcing();
+        let table = AvcTable::default();
+        table
+            .kernel_enforcing
+            .store(status.is_enforcing(), Ordering::Relaxed);
         Ok(Self {
-            table: AvcTable::default(),
+            table,
             status,
-            enforcing: AtomicBool::new(enforcing),
             last_dispatched_policyload: AtomicU32::new(u32::MAX),
             callbacks: Mutex::new(Vec::new()),
             next_callback_id: std::sync::atomic::AtomicU64::new(1),
@@ -773,8 +819,7 @@ impl Avc {
         tclass: SecurityClass,
         requested: AccessVector,
     ) -> Option<(AvDecision, bool, AccessVector, bool)> {
-        self.table
-            .lookup(ssid, tsid, tclass, requested, self.enforcing())
+        self.table.lookup(ssid, tsid, tclass, requested)
     }
 
     pub(crate) fn insert(
@@ -785,8 +830,7 @@ impl Avc {
         requested: AccessVector,
         ae: AvcEntry,
     ) -> Result<(AvDecision, bool, AccessVector, bool)> {
-        self.table
-            .insert(ssid, tsid, tclass, requested, ae, self.enforcing())
+        self.table.insert(ssid, tsid, tclass, requested, ae)
     }
 
     /// Clear the cache
@@ -826,7 +870,6 @@ impl AvcTable {
         tsid: &SecurityId,
         tclass: SecurityClass,
         requested: AccessVector,
-        enforcing: bool,
     ) -> Option<(AvDecision, bool, AccessVector, bool)> {
         self.cache_stats.count(|s| &s.entry_lookups);
         let key = AvcKey::new(ssid, tsid, tclass);
@@ -834,7 +877,9 @@ impl AvcTable {
         // This thread's copy answers unless the answer would change the
         // shared node: a permissive denial ORs the requested bits into
         // it (below), which makes later lookups from every thread
-        // allowed and unaudited, as in libselinux.
+        // allowed and unaudited, as in libselinux. Read without the
+        // lock, the mode may be a moment old here; nothing is written.
+        let enforcing = self.enforcing();
         let generation = self.generation.load(Ordering::Acquire);
         // `try_with`: during thread exit the copy may be gone already;
         // the shared cache still answers.
@@ -859,6 +904,9 @@ impl AvcTable {
 
         let mut cache = self.cache.lock().ok()?;
         let generation = self.generation.load(Ordering::Acquire);
+        // Under the lock, so that no OR below follows a switch to
+        // enforcing that has already dropped the cache.
+        let enforcing = self.enforcing();
 
         if let Some(entry) = cache.entries.get_mut(&key) {
             // Check if the requested permissions are already decided
@@ -892,10 +940,11 @@ impl AvcTable {
         tclass: SecurityClass,
         requested: AccessVector,
         mut ae: AvcEntry,
-        enforcing: bool,
     ) -> Result<(AvDecision, bool, AccessVector, bool)> {
         // Check if the sequence number is outdated
         let mut cache = self.cache.lock().map_err(|_| Error::lock_poisoned())?;
+        // Read under the lock, as in `lookup`.
+        let enforcing = self.enforcing();
 
         if ae.avd.seqno < cache.latest_notif {
             log::warn!(
@@ -946,6 +995,47 @@ impl AvcTable {
         if let Ok(mut cache) = self.cache.lock() {
             self.drop_decisions(&mut cache);
         }
+    }
+
+    /// Whether decisions are taken as enforcing: the mode, over the
+    /// kernel's value under [`AvcMode::Kernel`].
+    pub(crate) fn enforcing(&self) -> bool {
+        self.mode()
+            .enforcing(self.kernel_enforcing.load(Ordering::Relaxed))
+    }
+
+    pub(crate) fn mode(&self) -> AvcMode {
+        AvcMode::from_u8(self.mode.load(Ordering::Relaxed))
+    }
+
+    /// Apply `change` to the kernel value and mode with the cache locked.
+    /// When decisions go from permissive to enforcing, the cache is
+    /// dropped as libselinux's `avc_ss_reset(0)` does: a permissive
+    /// denial ORed its bits into the cached node, which would stay
+    /// allowed otherwise. Lookups take the value under the same lock
+    /// before they OR, so none ORs after the drop with the old value.
+    fn change_enforcing<T>(&self, change: impl FnOnce(&Self) -> T) -> Result<T> {
+        let mut cache = self.cache.lock().map_err(|_| Error::lock_poisoned())?;
+        let before = self.enforcing();
+        let out = change(self);
+        if !before && self.enforcing() {
+            self.drop_decisions(&mut cache);
+            self.cache_stats.reset();
+        }
+        Ok(out)
+    }
+
+    /// Record the kernel's enforcing mode. `false` when it is the value
+    /// already recorded: the status page and a netlink listener report
+    /// the same change.
+    pub(crate) fn set_kernel_enforcing(&self, enforcing: bool) -> Result<bool> {
+        self.change_enforcing(|t| {
+            t.kernel_enforcing.swap(enforcing, Ordering::Relaxed) != enforcing
+        })
+    }
+
+    pub(crate) fn set_mode(&self, mode: AvcMode) -> Result<()> {
+        self.change_enforcing(|t| t.mode.store(mode as u8, Ordering::Relaxed))
     }
 
     fn stats(&self) -> AvcStats {
@@ -1020,24 +1110,58 @@ fn keep_local(owner: u64, generation: u64, key: AvcKey, avd: &AvDecision) {
 
 impl Avc {
     pub(crate) fn enforcing(&self) -> bool {
-        self.enforcing.load(Ordering::Relaxed)
+        self.table.enforcing()
+    }
+
+    /// The kernel's enforcing mode as the AVC last saw it, whatever
+    /// its [`mode`](Self::mode).
+    pub(crate) fn kernel_enforcing(&self) -> bool {
+        self.table.kernel_enforcing.load(Ordering::Relaxed)
+    }
+
+    /// Whether this AVC denies what the policy denies: its
+    /// [`mode`](Self::mode), or under [`AvcMode::Kernel`] the kernel's
+    /// mode as last seen. [`Selinux::is_enforcing`] and
+    /// [`Status::is_enforcing`] read the kernel's mode itself.
+    pub fn is_enforcing(&self) -> bool {
+        self.enforcing()
+    }
+
+    /// The mode set with [`set_mode`](Self::set_mode); [`AvcMode::Kernel`]
+    /// until then.
+    pub fn mode(&self) -> AvcMode {
+        self.table.mode()
+    }
+
+    /// Decide as an enforcing or a permissive system whatever the
+    /// kernel's mode, or follow it again with [`AvcMode::Kernel`];
+    /// libselinux's `avc_open` option `AVC_OPT_SETENFORCE`.
+    ///
+    /// The mode decides [`has_perm`](Self::has_perm) and its variants,
+    /// and so [`SecurityContext::check_access`]: whether a denial is
+    /// returned or let through as permissive, and whether a class or
+    /// permission the policy does not know is allowed. The kernel's own
+    /// checks of system calls do not change, nor do
+    /// [`Selinux::is_enforcing`] and [`Status::is_enforcing`].
+    ///
+    /// A change from permissive to enforcing decisions drops the cache,
+    /// whose nodes hold the permissive grants. No [`AvcEvent`] is sent.
+    /// While the mode is fixed, a kernel change is still reported as
+    /// [`AvcEvent::SetEnforcing`], once. libselinux reports it again on
+    /// every later status page change, and its `selinux_check_access`
+    /// clears the option the first time it is called; here the mode
+    /// stays until it is set again.
+    pub fn set_mode(&self, mode: AvcMode) -> Result<()> {
+        self.table.set_mode(mode)
     }
 
     pub(crate) fn process_set_enforcing(&self, enforcing: bool) -> Result<()> {
-        // Idempotent: status-page polling and a NetlinkListener
-        // can both deliver the same kernel transition. swap returns
-        // the previous value; if it equals the new value the event
-        // is a duplicate and we drop it before flushing the cache or
-        // firing user callbacks.
-        let prev = self.enforcing.swap(enforcing, Ordering::SeqCst);
-        if prev == enforcing {
-            return Ok(());
+        // Idempotent: status-page polling and a NetlinkListener can
+        // both deliver the same kernel transition; a duplicate neither
+        // flushes the cache nor fires the callbacks.
+        if self.table.set_kernel_enforcing(enforcing)? {
+            self.dispatch(AvcEvent::SetEnforcing(enforcing));
         }
-        if enforcing {
-            self.ss_reset(0)?;
-        }
-
-        self.dispatch(AvcEvent::SetEnforcing(enforcing));
         Ok(())
     }
 
@@ -1730,12 +1854,10 @@ mod tests {
             |t| t.reset(),
             |t| t.ss_reset(1).unwrap(),
         ] {
-            table
-                .insert(&s, &t, CLASS, 1, entry(1, 1, 0), true)
-                .unwrap();
-            assert!(table.lookup(&s, &t, CLASS, 1, true).is_some());
+            table.insert(&s, &t, CLASS, 1, entry(1, 1, 0)).unwrap();
+            assert!(table.lookup(&s, &t, CLASS, 1).is_some());
             drop_all(&table);
-            assert!(table.lookup(&s, &t, CLASS, 1, true).is_none());
+            assert!(table.lookup(&s, &t, CLASS, 1).is_none());
         }
     }
 
@@ -1748,9 +1870,9 @@ mod tests {
         // The same SID numbers in the second table.
         assert_eq!(two.context_to_sid(&ctx("u:r:a:s0")).unwrap().id(), s.id());
         assert_eq!(two.context_to_sid(&ctx("u:r:b:s0")).unwrap().id(), t.id());
-        one.insert(&s, &t, CLASS, 1, entry(1, 1, 0), true).unwrap();
-        assert!(two.lookup(&s, &t, CLASS, 1, true).is_none());
-        assert!(one.lookup(&s, &t, CLASS, 1, true).is_some());
+        one.insert(&s, &t, CLASS, 1, entry(1, 1, 0)).unwrap();
+        assert!(two.lookup(&s, &t, CLASS, 1).is_none());
+        assert!(one.lookup(&s, &t, CLASS, 1).is_some());
     }
 
     /// A permissive denial ORs the requested bits into the shared node,
@@ -1768,29 +1890,151 @@ mod tests {
                 CLASS,
                 0,
                 entry(0, 0b11, SELINUX_AVD_FLAGS_PERMISSIVE),
-                true,
             )
             .unwrap();
 
         // This thread: bit 0 denied, let through, ORed in; its copy now
         // allows bit 0 only.
-        let (_, allowed, denied, permissive) = table.lookup(&s, &t, CLASS, 0b01, true).unwrap();
+        let (_, allowed, denied, permissive) = table.lookup(&s, &t, CLASS, 0b01).unwrap();
         assert!(allowed && permissive);
         assert_eq!(denied, 0b01);
 
         // Another thread: bit 1 denied and ORed into the shared node.
         let (t2, s2, tt2) = (Arc::clone(&table), s.clone(), t.clone());
-        let other = std::thread::spawn(move || t2.lookup(&s2, &tt2, CLASS, 0b10, true).unwrap())
+        let other = std::thread::spawn(move || t2.lookup(&s2, &tt2, CLASS, 0b10).unwrap())
             .join()
             .unwrap();
         assert_eq!(other.2, 0b10);
 
         // Back here, bit 1 is already allowed in the shared node.
-        let (_, allowed, denied, permissive) = table.lookup(&s, &t, CLASS, 0b10, true).unwrap();
+        let (_, allowed, denied, permissive) = table.lookup(&s, &t, CLASS, 0b10).unwrap();
         assert!(allowed);
         assert_eq!((denied, permissive), (0, false));
-        let (_, _, denied, _) = table.lookup(&s, &t, CLASS, 0b01, true).unwrap();
+        let (_, _, denied, _) = table.lookup(&s, &t, CLASS, 0b01).unwrap();
         assert_eq!(denied, 0);
+    }
+
+    #[test]
+    fn modes_combine_with_the_kernel_value() {
+        for kernel in [true, false] {
+            assert_eq!(AvcMode::Kernel.enforcing(kernel), kernel);
+            assert!(AvcMode::Enforcing.enforcing(kernel));
+            assert!(!AvcMode::Permissive.enforcing(kernel));
+        }
+        for mode in [AvcMode::Kernel, AvcMode::Enforcing, AvcMode::Permissive] {
+            assert_eq!(AvcMode::from_u8(mode as u8), mode);
+        }
+        assert_eq!(AvcMode::default(), AvcMode::Kernel);
+    }
+
+    /// A permissive grant ORed into the cache does not outlive a switch
+    /// to enforcing decisions, by mode or by the kernel.
+    #[test]
+    fn switching_to_enforcing_drops_permissive_grants() {
+        let table = AvcTable::default();
+        let s = table.context_to_sid(&ctx("u:r:a:s0")).unwrap();
+        let t = table.context_to_sid(&ctx("u:r:b:s0")).unwrap();
+        let denied = || entry(0, 0b1, 0);
+
+        table.set_mode(AvcMode::Permissive).unwrap();
+        let (_, allowed, bits, permissive) = table.insert(&s, &t, CLASS, 1, denied()).unwrap();
+        assert!(allowed && permissive);
+        assert_eq!(bits, 1);
+        // The grant is in the cache now.
+        let (_, allowed, bits, _) = table.lookup(&s, &t, CLASS, 1).unwrap();
+        assert!(allowed);
+        assert_eq!(bits, 0);
+
+        table.set_mode(AvcMode::Enforcing).unwrap();
+        assert!(table.lookup(&s, &t, CLASS, 1).is_none());
+        let (_, allowed, bits, _) = table.insert(&s, &t, CLASS, 1, denied()).unwrap();
+        assert!(!allowed);
+        assert_eq!(bits, 1);
+
+        // The kernel: permissive, then enforcing again.
+        table.set_mode(AvcMode::Kernel).unwrap();
+        assert!(table.set_kernel_enforcing(false).unwrap());
+        assert!(!table.set_kernel_enforcing(false).unwrap(), "a duplicate");
+        let (_, allowed, _, _) = table.lookup(&s, &t, CLASS, 1).unwrap();
+        assert!(allowed);
+        assert!(table.set_kernel_enforcing(true).unwrap());
+        assert!(table.lookup(&s, &t, CLASS, 1).is_none());
+    }
+
+    /// Under a fixed mode a kernel change neither changes decisions nor
+    /// drops the cache; leaving permissive decisions drops nothing either.
+    #[test]
+    fn a_fixed_mode_ignores_kernel_changes() {
+        let table = AvcTable::default();
+        let s = table.context_to_sid(&ctx("u:r:a:s0")).unwrap();
+        let t = table.context_to_sid(&ctx("u:r:b:s0")).unwrap();
+        table.set_mode(AvcMode::Enforcing).unwrap();
+        table.insert(&s, &t, CLASS, 1, entry(0, 0b1, 0)).unwrap();
+
+        assert!(table.set_kernel_enforcing(false).unwrap());
+        assert!(table.enforcing());
+        assert!(table.set_kernel_enforcing(true).unwrap());
+        let (_, allowed, _, _) = table.lookup(&s, &t, CLASS, 1).unwrap();
+        assert!(!allowed, "still cached, still denied");
+
+        // Enforcing to permissive keeps the cached decision.
+        table.set_mode(AvcMode::Permissive).unwrap();
+        assert!(table.lookup(&s, &t, CLASS, 1).is_some());
+        assert_eq!(table.mode(), AvcMode::Permissive);
+    }
+
+    /// The mode on a detached [`Avc`]: `has_perm` lets a denial through
+    /// as permissive, and denies it again after the switch back.
+    #[test]
+    fn set_mode_decides_has_perm() {
+        let Some(avc) = make_avc() else {
+            return;
+        };
+        let ssid = SecurityId {
+            id: 1,
+            context: Arc::<str>::from("u:r:a:s0"),
+        };
+        let tsid = SecurityId {
+            id: 2,
+            context: Arc::<str>::from("u:r:b:s0"),
+        };
+        let tclass = SecurityClass::new(7);
+        let seed = || {
+            let mut avd = AvDecision::new(0);
+            avd.decided = 0b1;
+            avc.insert(&ssid, &tsid, tclass, 0, AvcEntry { avd })
+                .expect("seed cache entry");
+        };
+        let permissive = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&permissive);
+        let handle = avc
+            .add_callback(move |e| {
+                if let AvcEvent::Deny { permissive, .. } = e {
+                    seen.lock().unwrap().push(*permissive);
+                }
+            })
+            .unwrap();
+
+        avc.set_mode(AvcMode::Permissive).unwrap();
+        assert_eq!(avc.mode(), AvcMode::Permissive);
+        assert!(!avc.is_enforcing());
+        seed();
+        avc.has_perm(&ssid, &tsid, tclass, 0b1)
+            .expect("let through as permissive");
+        assert_eq!(*permissive.lock().unwrap(), [true]);
+
+        avc.set_mode(AvcMode::Enforcing).unwrap();
+        assert!(avc.is_enforcing());
+        seed();
+        assert!(matches!(
+            avc.has_perm(&ssid, &tsid, tclass, 0b1),
+            Err(Error::PermissionDenied { .. })
+        ));
+        assert_eq!(*permissive.lock().unwrap(), [true, false]);
+
+        avc.set_mode(AvcMode::Kernel).unwrap();
+        assert_eq!(avc.is_enforcing(), avc.kernel_enforcing());
+        avc.remove_callback(handle);
     }
 
     #[test]
@@ -1798,18 +2042,14 @@ mod tests {
         let table = Arc::new(AvcTable::default());
         let s = table.context_to_sid(&ctx("u:r:a:s0")).unwrap();
         let t = table.context_to_sid(&ctx("u:r:b:s0")).unwrap();
-        table
-            .insert(&s, &t, CLASS, 1, entry(1, 1, 0), true)
-            .unwrap();
+        table.insert(&s, &t, CLASS, 1, entry(1, 1, 0)).unwrap();
         let workers: Vec<_> = (0..4)
             .map(|_| {
                 let (table, s, t) = (Arc::clone(&table), s.clone(), t.clone());
                 std::thread::spawn(move || {
                     for _ in 0..100 {
-                        assert!(table.lookup(&s, &t, CLASS, 1, true).is_some());
-                        assert!(table
-                            .lookup(&s, &t, SecurityClass::new(7), 1, true)
-                            .is_none());
+                        assert!(table.lookup(&s, &t, CLASS, 1).is_some());
+                        assert!(table.lookup(&s, &t, SecurityClass::new(7), 1).is_none());
                     }
                 })
             })

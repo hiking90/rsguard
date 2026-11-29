@@ -285,7 +285,7 @@ impl Status {
         };
 
         let avc = selinux.avc();
-        if avc.enforcing() != enforcing {
+        if avc.kernel_enforcing() != enforcing {
             if let Err(e) = avc.process_set_enforcing(enforcing) {
                 log::error!("Failed to set enforcing mode: {}", e);
             }
@@ -316,6 +316,9 @@ impl Status {
     /// Infallible: the read is a seqlock loop over the kernel-mapped
     /// status page, which cannot fail. Only [`Status::new`] (the mmap)
     /// can return an error.
+    ///
+    /// This is the kernel's mode. The AVC may decide otherwise under an
+    /// [`AvcMode`](crate::AvcMode); see [`Avc::is_enforcing`](crate::Avc::is_enforcing).
     ///
     /// ```no_run
     /// use rsguard::status::Status;
