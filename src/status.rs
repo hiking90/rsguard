@@ -317,6 +317,9 @@ impl Status {
     /// status page, which cannot fail. Only [`Status::new`] (the mmap)
     /// can return an error.
     ///
+    /// This is the kernel's mode. The AVC may decide otherwise under an
+    /// [`AvcMode`](crate::AvcMode); see [`Avc::is_enforcing`](crate::Avc::is_enforcing).
+    ///
     /// ```no_run
     /// use rsguard::status::Status;
     ///

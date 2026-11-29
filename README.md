@@ -20,7 +20,7 @@ library.
 |---|---|
 | `Selinux` (`init`) | `is_selinux_enabled`, selinuxfs discovery, `security_compute_av_flags`, `security_compute_create`, `security_compute_create_name`, `security_getenforce`, `security_setenforce`, `security_load_policy` |
 | `SecurityContext` | `getcon`, `context_new` with `context_*_get` / `context_*_set`, `selinux_check_access` (with `auditdata`), `get_ordered_context_list` / `get_default_context` and their `_with_level` / `_with_role` / `_with_rolelevel` forms (with the `failsafe_context` fallback), `security_compute_av_flags`, `security_compute_create_name` |
-| `Avc` | `avc.c` (cache, `avc_has_perm` with `auditdata`, `avc_has_perm_noaudit` and `avc_audit`, audit decisions, callbacks); `NetlinkListener` for `SETENFORCE` / `POLICYLOAD` |
+| `Avc` | `avc.c` (cache, `avc_has_perm` with `auditdata`, `avc_has_perm_noaudit` and `avc_audit`, audit decisions, callbacks, `avc_open`'s `AVC_OPT_SETENFORCE` as `Avc::set_mode`); `NetlinkListener` for `SETENFORCE` / `POLICYLOAD` |
 | `Status` | `selinux_status_*` (kernel status page) |
 | `LabelFile` | `selabel_open(SELABEL_CTX_FILE)`, `selabel_lookup`, `selabel_lookup_best_match`, `selabel_partial_match`, digests |
 | `restorecon` | `selinux_restorecon`, `selinux_restorecon_parallel` (with hard-link tracking, progress, and skipping filesystems without `seclabel`), `selinux_restorecon_xattr` |
@@ -168,6 +168,13 @@ items separated by commas).
   so `REQUIRESEUSERS` is off; libselinux keeps the value of the config
   it read before. `selinux_*_path` and the default `file_contexts` do
   not need SELinux to be enabled, as in libselinux.
+- `Avc::set_mode` fixes the AVC's decisions as enforcing or permissive,
+  as `avc_open`'s `AVC_OPT_SETENFORCE` does, and can be changed at any
+  time. While the mode is fixed, a kernel `setenforce` is reported once
+  as `AvcEvent::SetEnforcing`; libselinux reports it again on every
+  later status page change. libselinux's `selinux_check_access` calls
+  `avc_open` without options the first time it runs, which clears the
+  option; `check_access` leaves the mode as it is.
 - restorecon's log lines name the path the policy is asked about; with
   `alternative_root`, libselinux names the path with the root in front.
 - When the newest of `file_contexts` / `file_contexts.bin` fails to parse
