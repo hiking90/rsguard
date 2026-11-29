@@ -173,6 +173,12 @@ items separated by commas).
   callback applies to every handle of the process. It is asked once per
   distinct context of the load, where libselinux's text path asks once
   per spec line.
+- `LabelFile`'s `PartialOrd` (`selabel_cmp`) compares the sets of
+  specs, each its pattern, file kind and context, the fields libselinux
+  3.7 and earlier compare. libselinux takes regex specs in file order,
+  so two stores that list them in another order are incomparable there
+  and equal here. From 3.8 libselinux leaves the context out, so stores
+  that differ only in contexts are equal there and incomparable here.
 - `Avc::set_mode` fixes the AVC's decisions as enforcing or permissive,
   as `avc_open`'s `AVC_OPT_SETENFORCE` does, and can be changed at any
   time. While the mode is fixed, a kernel `setenforce` is reported once

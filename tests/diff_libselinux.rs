@@ -446,6 +446,56 @@ const SELABEL_OPT_VALIDATE: std::ffi::c_int = 1;
 const SELABEL_OPT_BASEONLY: std::ffi::c_int = 2;
 const SELABEL_OPT_PATH: std::ffi::c_int = 3;
 
+// ---- selabel_cmp -----------------------------------------------------------
+
+/// `LabelFile`'s `PartialOrd` against libselinux's `selabel_cmp` (the
+/// selinux crate's `PartialOrd for Labeler`). Neither asks the kernel.
+/// Stores that differ only in a context are compared by release: 3.7 and
+/// earlier find them incomparable, as rsguard does, and 3.8 and later,
+/// which leave the context out, find them equal. Two regex specs of one
+/// stem in the other order are incomparable for libselinux (3.7 and 3.8
+/// alike) and equal for rsguard, which ignores the order.
+#[test]
+fn selabel_cmp_matches_libselinux() {
+    use std::cmp::Ordering;
+    const BASE: &str =
+        "/a/x.*\tu:object_r:x_t:s0\n/a/y.*\tu:object_r:y_t:s0\n/etc/passwd\tu:object_r:etc_t:s0\n";
+    const MORE: &str = "/a/x.*\tu:object_r:x_t:s0\n/a/y.*\tu:object_r:y_t:s0\n/etc/passwd\tu:object_r:etc_t:s0\n/etc/group\tu:object_r:etc_t:s0\n/b(/.*)?\tu:object_r:b_t:s0\n";
+    const OTHER: &str = "/srv/.*\tu:object_r:srv_t:s0\n";
+    const CONTEXT: &str = "/a/x.*\tu:object_r:x_t:s0\n/a/y.*\tu:object_r:y_t:s0\n/etc/passwd\tu:object_r:shadow_t:s0\n";
+    const REORDERED: &str =
+        "/a/y.*\tu:object_r:y_t:s0\n/a/x.*\tu:object_r:x_t:s0\n/etc/passwd\tu:object_r:etc_t:s0\n";
+
+    let compare = |name: &str, lhs: &str, rhs: &str| {
+        let ours = rsguard::LabelFile::from_bytes(lhs.as_bytes())
+            .unwrap()
+            .partial_cmp(&rsguard::LabelFile::from_bytes(rhs.as_bytes()).unwrap());
+        let theirs = file_labeler(&format!("{name}-l"), lhs.as_bytes())
+            .partial_cmp(&file_labeler(&format!("{name}-r"), rhs.as_bytes()));
+        eprintln!("selabel_cmp {name}: rsguard={ours:?} libselinux={theirs:?}");
+        (ours, theirs)
+    };
+    for (name, lhs, rhs, want) in [
+        ("equal", BASE, BASE, Some(Ordering::Equal)),
+        ("subset", BASE, MORE, Some(Ordering::Less)),
+        ("superset", MORE, BASE, Some(Ordering::Greater)),
+        ("disjoint", BASE, OTHER, None),
+    ] {
+        assert_eq!(compare(name, lhs, rhs), (want, want), "{name}");
+    }
+
+    let (ours, theirs) = compare("context", BASE, CONTEXT);
+    assert_eq!(ours, None);
+    match loaded_libselinux_release() {
+        Some(v) if v >= (3, 8) => assert_eq!(theirs, Some(Ordering::Equal), "{v:?}"),
+        Some(v) => assert_eq!(theirs, None, "{v:?}"),
+        None => eprintln!("selabel_cmp context: unknown libselinux release, not asserted"),
+    }
+
+    let (ours, theirs) = compare("reordered", BASE, REORDERED);
+    assert_eq!((ours, theirs), (Some(Ordering::Equal), None));
+}
+
 // ---- winner order ----------------------------------------------------------
 //
 // A policy whose specs are *not* in `fc_sort` order, so the rule that
