@@ -1127,6 +1127,77 @@ fn context_getters_match_libselinux() {
     assert!(compared >= 10, "only {compared} contexts compared");
 }
 
+/// `SecurityContext::compute_av` against libselinux's
+/// `security_compute_av_flags_raw`, for a grant and for a denial, and
+/// `Avc::has_perm_noaudit`'s decision for the same requests.
+#[test]
+fn compute_av_matches_libselinux() {
+    if !rsguard::Selinux::is_enabled() {
+        return;
+    }
+    let current = rsguard::SecurityContext::current().expect("current context");
+    let cases = [
+        (current.raw().to_owned(), "process", "getattr"),
+        // Denied without dontaudit by Fedora's targeted policy.
+        (
+            "system_u:system_r:container_t:s0".to_owned(),
+            "process",
+            "ptrace",
+        ),
+    ];
+    let selinux = rsguard::Selinux::as_self().unwrap();
+    let avc = selinux.avc();
+    for (source, class, perm) in &cases {
+        let scon = rsguard::SecurityContext::parse_raw(source).expect("source context");
+        let tclass = rsguard::string_to_security_class(class).expect("class");
+        let av = rsguard::string_to_av_perm(tclass, perm).expect("permission");
+        let ours = scon.compute_av(&current, tclass, av).expect("compute_av");
+
+        let c_source = std::ffi::CString::new(source.as_str()).unwrap();
+        let c_target = std::ffi::CString::new(current.raw()).unwrap();
+        let theirs_source = selinux::SecurityContext::from_c_str(&c_source, true);
+        let theirs_target = selinux::SecurityContext::from_c_str(&c_target, true);
+        let theirs_class = selinux::SecurityClass::from_name(class).expect("class");
+        let theirs_av = theirs_class.access_vector_bit(perm).expect("permission");
+        let theirs = theirs_source
+            .query_access_decision(&theirs_target, theirs_class, theirs_av)
+            .expect("security_compute_av_flags_raw");
+        let ours_fields = (
+            ours.allowed(),
+            ours.decided(),
+            ours.audit_allow(),
+            ours.audit_deny(),
+            ours.is_permissive(),
+        );
+        let theirs_fields = (
+            theirs.allowed,
+            theirs.decided,
+            theirs.auditallow,
+            theirs.auditdeny,
+            theirs.flags & 1 != 0,
+        );
+        eprintln!(
+            "{source} {class} {perm}: rsguard={ours_fields:x?} libselinux={theirs_fields:x?}"
+        );
+        assert_eq!(ours_fields, theirs_fields, "{source} {class} {perm}");
+
+        let ssid = avc.context_to_sid(&scon).expect("source SID");
+        let tsid = avc.context_to_sid(&current).expect("target SID");
+        let check = avc
+            .has_perm_noaudit(&ssid, &tsid, tclass, av)
+            .expect("has_perm_noaudit");
+        assert_eq!(
+            check.denied(),
+            av & !ours.allowed(),
+            "{source} {class} {perm}"
+        );
+        assert_eq!(
+            check.allowed(),
+            check.denied() == 0 || !selinux.is_enforcing().unwrap() || ours.is_permissive()
+        );
+    }
+}
+
 /// Every entry under `root` (root included) with its raw label, read
 /// without following symlinks.
 fn labels_under(root: &Path) -> Vec<(std::path::PathBuf, String)> {

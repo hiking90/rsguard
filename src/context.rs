@@ -608,6 +608,20 @@ impl SecurityContext {
         Ok(Self::from_raw(raw))
     }
 
+    /// The kernel's access decision for `self` doing `requested` on
+    /// `tcon` of `tclass`, without the AVC and without auditing.
+    /// Equivalent to libselinux's `security_compute_av_flags` and the
+    /// selinux crate's `SecurityContext::query_access_decision`. See
+    /// [`Selinux::compute_av_flags_raw`].
+    pub fn compute_av(
+        &self,
+        tcon: &Self,
+        tclass: SecurityClass,
+        requested: crate::AccessVector,
+    ) -> Result<crate::AvDecision> {
+        Selinux::as_self()?.compute_av_flags_raw(&self.raw, &tcon.raw, tclass, requested)
+    }
+
     /// Labeling decision: the context a new object of `tclass` gets
     /// when `self` creates it in `tcon` (typically the parent
     /// directory). Equivalent to libselinux's `security_compute_create`.

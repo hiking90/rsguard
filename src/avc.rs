@@ -1161,7 +1161,12 @@ impl Avc {
                 let mut attempts = 0;
                 loop {
                     attempts += 1;
-                    let avd = match selinux.compute_av_flags_raw(ssid, tsid, tclass, requested) {
+                    let avd = match selinux.compute_av_flags_raw(
+                        ssid.context(),
+                        tsid.context(),
+                        tclass,
+                        requested,
+                    ) {
                         Ok(avd) => avd,
                         // The kernel rejects queries for classes/perms
                         // it does not know with EINVAL. When not
