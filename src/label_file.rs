@@ -78,17 +78,19 @@ impl FileKind {
     /// `Option` (mode strings come from a closed set, so absence ==
     /// "no recognized prefix").
     pub fn from_mode_str(mode: &str) -> Option<Self> {
-        if mode.chars().nth(0) != Some('-') || mode.len() < 2 {
+        // Exactly two bytes, as libselinux's `string_to_file_kind`
+        // checks `mode[2] == '\0'`: `-dx` is not `-d`.
+        let &[b'-', kind] = mode.as_bytes() else {
             return None;
-        }
-        match mode.chars().nth(1) {
-            Some('d') => Some(Self::Directory),
-            Some('b') => Some(Self::BlockDevice),
-            Some('c') => Some(Self::CharDevice),
-            Some('s') => Some(Self::Socket),
-            Some('l') => Some(Self::Symlink),
-            Some('p') => Some(Self::Fifo),
-            Some('-') => Some(Self::Regular),
+        };
+        match kind {
+            b'd' => Some(Self::Directory),
+            b'b' => Some(Self::BlockDevice),
+            b'c' => Some(Self::CharDevice),
+            b's' => Some(Self::Socket),
+            b'l' => Some(Self::Symlink),
+            b'p' => Some(Self::Fifo),
+            b'-' => Some(Self::Regular),
             _ => None,
         }
     }
@@ -1667,16 +1669,15 @@ impl LabelFile {
             let (file_kind, context) = if entries.len() == 2 {
                 (FileKind::All, entries[1])
             } else {
-                let file_kind = match FileKind::from_mode_str(entries[1]) {
-                    Some(kind) => kind,
-                    None => {
-                        log::warn!(
-                            "process_text: invalid file kind {} at {}:{lineno}",
-                            entries[1],
-                            path.display()
-                        );
-                        continue;
-                    }
+                // An unknown file kind fails the whole load, as in
+                // libselinux's `process_line` and AOSP's.
+                let Some(file_kind) = FileKind::from_mode_str(entries[1]) else {
+                    log::error!(
+                        "{}: line {lineno} has invalid file type {}",
+                        path.display(),
+                        entries[1]
+                    );
+                    return Err(Error::invalid_data("process_text: invalid file kind."));
                 };
                 (file_kind, entries[2])
             };
@@ -4620,6 +4621,27 @@ mod tests {
         assert_eq!(lf.lookup("/a", 0).unwrap().raw(), CTX);
         let err = load_err(b"/a\0 system_u:object_r:etc_t:s0\n", "one field left");
         assert!(err.contains("not enough entries"), "got {err}");
+    }
+
+    /// A file kind that libselinux's `string_to_file_kind` does not know
+    /// fails the whole load, as its `process_line` does; the marker must
+    /// be exactly two bytes.
+    #[test]
+    fn an_invalid_file_kind_fails_the_load() {
+        assert_eq!(FileKind::from_mode_str("-d"), Some(FileKind::Directory));
+        assert_eq!(FileKind::from_mode_str("--"), Some(FileKind::Regular));
+        for bad in ["-dx", "-x", "d", "-", "", "-é"] {
+            assert_eq!(FileKind::from_mode_str(bad), None, "{bad:?}");
+        }
+        for body in [
+            "/a system_u:object_r:etc_t:s0\n/b -x system_u:object_r:etc_t:s0\n",
+            "/a -dx system_u:object_r:etc_t:s0\n",
+        ] {
+            match LabelFile::from_bytes(body.as_bytes()) {
+                Ok(_) => panic!("{body:?} loaded"),
+                Err(e) => assert!(e.to_string().contains("file kind"), "got {e}"),
+            }
+        }
     }
 
     #[test]
