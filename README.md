@@ -20,7 +20,7 @@ library.
 |---|---|
 | `Selinux` (`init`) | `is_selinux_enabled`, selinuxfs discovery, `security_compute_av_flags`, `security_compute_create`, `security_compute_create_name`, `security_getenforce`, `security_setenforce`, `security_load_policy` |
 | `SecurityContext` | `getcon`, `context_new` with `context_*_get` / `context_*_set`, `selinux_check_access` (with `auditdata`), `get_ordered_context_list` / `get_default_context` and their `_with_level` / `_with_role` / `_with_rolelevel` forms (with the `failsafe_context` fallback), `security_compute_av_flags`, `security_compute_create_name` |
-| `Avc` | `avc.c` (cache, `avc_has_perm` with `auditdata`, `avc_has_perm_noaudit` and `avc_audit`, audit decisions, callbacks, `avc_open`'s `AVC_OPT_SETENFORCE` as `Avc::set_mode`); `NetlinkListener` for `SETENFORCE` / `POLICYLOAD` |
+| `Avc` | `avc.c` (cache, `avc_has_perm` with `auditdata`, `avc_has_perm_noaudit` and `avc_audit`, audit decisions, callbacks, `avc_open`'s `AVC_OPT_SETENFORCE` as `Avc::set_mode`, `avc_compute_create` with its cached SID, `avc_compute_member`); `NetlinkListener` for `SETENFORCE` / `POLICYLOAD` |
 | `Status` | `selinux_status_*` (kernel status page) |
 | `LabelFile` | `selabel_open(SELABEL_CTX_FILE)`, `selabel_lookup`, `selabel_lookup_best_match`, `selabel_partial_match`, digests; `SELINUX_CB_VALIDATE` as `LabelFileBuilder::validate_with`, with setfiles' canonicalizing check as `canonicalize_spec_context` |
 | `restorecon` | `selinux_restorecon`, `selinux_restorecon_parallel` (with hard-link tracking, progress, and skipping filesystems without `seclabel`), `selinux_restorecon_xattr` |
@@ -179,6 +179,9 @@ items separated by commas).
   so two stores that list them in another order are incomparable there
   and equal here. From 3.8 libselinux leaves the context out, so stores
   that differ only in contexts are equal there and incomparable here.
+- `Avc::compute_create` keeps its answer in the AVC entry, as
+  `avc_compute_create` does, but not an answer computed under a policy
+  that a load has replaced since; libselinux keeps that one too.
 - `Avc::set_mode` fixes the AVC's decisions as enforcing or permissive,
   as `avc_open`'s `AVC_OPT_SETENFORCE` does, and can be changed at any
   time. While the mode is fixed, a kernel `setenforce` is reported once

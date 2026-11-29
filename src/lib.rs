@@ -157,7 +157,7 @@ pub mod __bench {
                 seqno: 0,
                 flags: 0,
             };
-            let entry = crate::avc::AvcEntry { avd };
+            let entry = crate::avc::AvcEntry::new(avd);
             self.table
                 .insert(ssid, tsid, tclass, allowed, entry)
                 .map(|_| ())
