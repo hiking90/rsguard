@@ -3,40 +3,34 @@
 
 //! Filesystem paths for SELinux's configuration directory.
 //!
-//! Reach for [`SelinuxPaths`] via
-//! [`Selinux::paths()`](crate::Selinux::paths). Every accessor is
-//! infallible and returns `&Path` — by the time the caller holds the
-//! [`Selinux`] handle the config singleton has already been probed.
+//! [`SelinuxPaths`] holds the paths below a [`PolicyRoot`]:
+//! [`PolicyRoot::paths`], or [`Selinux::paths()`](crate::Selinux::paths)
+//! for the system's root. Every accessor is infallible and returns
+//! `&Path`; none of them reads the file.
 //!
 //! Mirrors libselinux's `selinux_*_path` family in `selinux_config.c`.
 
 use std::path::Path;
 
+pub use crate::config::PolicyRoot;
 use crate::config::*;
 use crate::init::Selinux;
 
-/// Handle to the SELinux config singleton's resolved paths.
-///
-/// Returned by [`Selinux::paths()`](crate::Selinux::paths). Every
-/// accessor is infallible — by the time the caller holds this
-/// handle, the [`Selinux`] init has already cached the config layout
-/// for the running policy.
+/// The paths of the configuration files below a [`PolicyRoot`].
 ///
 /// ```no_run
-/// use rsguard::Selinux;
+/// use rsguard::PolicyRoot;
 ///
-/// let selinux = Selinux::as_self()?;
-/// let fc = selinux.paths().file_context();
+/// let fc = PolicyRoot::system().paths().file_context();
 /// println!("file_contexts lives at {}", fc.display());
-/// # Ok::<(), rsguard::Error>(())
 /// ```
 #[derive(Debug, Clone, Copy)]
 pub struct SelinuxPaths<'a> {
-    config: &'a Config,
+    config: &'a PolicyRoot,
 }
 
 impl<'a> SelinuxPaths<'a> {
-    pub(crate) fn from_config(config: &'a Config) -> Self {
+    pub(crate) fn from_config(config: &'a PolicyRoot) -> Self {
         Self { config }
     }
 
@@ -137,20 +131,10 @@ impl<'a> SelinuxPaths<'a> {
 }
 
 impl Selinux {
-    /// Borrow a handle to the configured paths. See [`SelinuxPaths`].
-    ///
-    /// Infallible — once a [`Selinux`] handle is alive the
-    /// configuration singleton is guaranteed to have been probed
-    /// successfully. The returned handle borrows from the static
-    /// config cache, so it can be passed across function boundaries
-    /// without lifetime gymnastics.
+    /// The paths of [`PolicyRoot::system`], the root
+    /// `/etc/selinux/config` names. See [`SelinuxPaths`].
     pub fn paths(&self) -> SelinuxPaths<'static> {
-        let cfg = Config::as_self().unwrap_or_else(|_| {
-            // Selinux init already succeeded, so Config must too.
-            // If this ever fires the init invariant is broken.
-            unreachable!("Config::as_self() failed while Selinux handle is alive")
-        });
-        SelinuxPaths::from_config(cfg)
+        PolicyRoot::system().paths()
     }
 }
 

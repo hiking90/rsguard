@@ -101,7 +101,7 @@ pub fn get_boolean_names() -> Result<Vec<String>> {
 /// Read the active (and pending) values of a single boolean.
 fn read_pair(name: &str) -> Result<(bool, bool)> {
     // Validate before alias resolution: resolve_alias touches the
-    // filesystem (via crate::path::booleans_subs → Config::as_self).
+    // filesystem (the system policy root's booleans.subs_dist).
     // We want a clean Err on bad input regardless of host state.
     validate_name(name)?;
     let real = resolve_alias(name);
@@ -236,7 +236,7 @@ mod tests {
     fn get_boolean_rejects_traversal_even_without_selinux() {
         // Critical: the validation must run BEFORE any filesystem or
         // SELinux config access. On a host without /etc/selinux/config
-        // (this is one), a buggy ordering would panic via Config
+        // (this is one), a buggy ordering would fail on the config
         // before validation got a chance to reject the bad name.
         let err = get_boolean_active("../enforce");
         assert!(err.is_err());

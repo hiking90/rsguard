@@ -34,7 +34,7 @@ use std::ffi::{CStr, CString};
 use std::path::{Path, PathBuf};
 
 use crate::android_contexts::{read_regular, MEMORY_SOURCE};
-use crate::config::{Config, FilePathIndex};
+use crate::config::{FilePathIndex, PolicyRoot};
 use crate::errors::Result;
 
 macro_rules! object_kinds {
@@ -323,7 +323,7 @@ macro_rules! object_contexts {
                 "SELinux need not be enabled.",
             )]
             pub fn open_default() -> Result<Self> {
-                Self::open(Config::as_self()?.path($index))
+                Self::open(PolicyRoot::system().path($index))
             }
 
             /// Parse one file's worth of lines held in memory.

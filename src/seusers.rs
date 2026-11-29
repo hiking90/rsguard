@@ -28,7 +28,7 @@ use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 
-use crate::config::{Config, FilePathIndex};
+use crate::config::{FilePathIndex, PolicyRoot};
 use crate::errors::*;
 
 /// SELinux user mapping returned by [`getseuserbyname`] and
@@ -59,10 +59,7 @@ pub fn getseuserbyname(linux_user: &str) -> Result<SeUserEntry> {
     // Resolving the seusers path requires the SELinux config. If
     // SELinux isn't configured at all, libselinux returns the
     // identity fallback — match that.
-    let cfg = match Config::as_self() {
-        Ok(c) => c,
-        Err(_) => return Ok(identity(linux_user)),
-    };
+    let cfg = PolicyRoot::system();
     let mls = crate::init::Selinux::is_mls_enabled();
     let gid = nss::primary_gid(linux_user);
     let in_group = |group: &str| nss::in_group(group, linux_user, gid);
@@ -83,13 +80,11 @@ pub fn getseuserbyname(linux_user: &str) -> Result<SeUserEntry> {
 /// as in libselinux 3.12 (1f8db318): such a name, which NSS can return
 /// from LDAP, would otherwise name a file outside `logins/`.
 pub fn getseuser(linux_user: &str, service: Option<&str>) -> Result<SeUserEntry> {
-    if let Ok(cfg) = Config::as_self() {
-        if is_file_name(linux_user) {
-            let path = cfg.policy_root().join("logins").join(linux_user);
-            if let Ok(data) = std::fs::read(&path) {
-                if let Some(entry) = login_entry(&data, service) {
-                    return Ok(entry);
-                }
+    if is_file_name(linux_user) {
+        let path = PolicyRoot::system().dir().join("logins").join(linux_user);
+        if let Ok(data) = std::fs::read(&path) {
+            if let Some(entry) = login_entry(&data, service) {
+                return Ok(entry);
             }
         }
     }
