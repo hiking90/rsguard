@@ -285,7 +285,7 @@ impl Status {
         };
 
         let avc = selinux.avc();
-        if avc.enforcing() != enforcing {
+        if avc.kernel_enforcing() != enforcing {
             if let Err(e) = avc.process_set_enforcing(enforcing) {
                 log::error!("Failed to set enforcing mode: {}", e);
             }

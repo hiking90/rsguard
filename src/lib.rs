@@ -159,7 +159,7 @@ pub mod __bench {
             };
             let entry = crate::avc::AvcEntry { avd };
             self.table
-                .insert(ssid, tsid, tclass, allowed, entry, true)
+                .insert(ssid, tsid, tclass, allowed, entry)
                 .map(|_| ())
         }
 
@@ -172,7 +172,7 @@ pub mod __bench {
             requested: crate::AccessVector,
         ) -> Option<bool> {
             self.table
-                .lookup(ssid, tsid, tclass, requested, true)
+                .lookup(ssid, tsid, tclass, requested)
                 .map(|(_, allowed, _, _)| allowed)
         }
 
