@@ -97,9 +97,9 @@ println!("{:?}", props.lookup("ro.build.fingerprint"));
   `--hardlinks` and `-E` as in setfiles; `-j` to leave files with
   several hard links alone, as libselinux 3.11's `SKIP_MULTILINK`;
   `--sehash-libselinux X.Y` and `--sehash-sha256` to share
-  `security.sehash` with the system's libselinux). `-F` writes the
-  whole spec context, and on Android also ignores `security.sehash`,
-  as toybox `restorecon -F` does. Unlike restorecon(8), which
+  `security.sehash` with the system's libselinux). `-F` means what the
+  platform's restorecon means by it: the whole spec context on Linux,
+  ignoring `security.sehash` on Android. Unlike restorecon(8), which
   uses `security.sehash` only with `-D` or `-I`, it reads and writes it
   by default; `-X` (or `-I`) ignores it and `-W` leaves it unwritten;
 - `rsrestorecon_xattr`, which lists and removes `security.sehash`
@@ -136,6 +136,13 @@ items separated by commas).
   it. restorecon computes and writes the input of one release
   (`SehashFormat`, `rsrestorecon --sehash-libselinux X.Y`): 3.11 on
   Linux, and on Android the one the device's init uses (AOSP's 3.7).
+- On Android, restorecon writes the whole spec context to a file whose
+  label differs (`RestoreconRun::set_specfile_ctx` defaults to on), as
+  `selinux_android_restorecon` does; libselinux elsewhere resets only
+  the type. It does not handle app data directories (`/data/data`,
+  `/data/user/N`, …) apart: `selinux_android_restorecon` leaves them
+  to `installd` and labels them from `seapp_contexts`, rsguard from
+  `file_contexts`.
 - When the newest of `file_contexts` / `file_contexts.bin` fails to parse
   and the other one loads, the failed attempt's specs are dropped;
   libselinux keeps them.

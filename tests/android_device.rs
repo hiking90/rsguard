@@ -336,14 +336,23 @@ fn restorecon_relabels_like_the_device() {
     for p in ["f", "a", "a/b/g"] {
         dir.join(p).as_path().set_label(&wrong).unwrap();
     }
-
     let label = LabelFile::open_default().expect("open file_contexts");
+    // `a/b` keeps the spec's type with another range. The device writes
+    // the whole spec context, where libselinux's type-only rule would
+    // leave it.
+    let b = dir.join("a/b");
+    let mode = std::fs::symlink_metadata(&b).unwrap().mode();
+    let spec_b = label.lookup(&b, mode).expect("spec of a/b").into_context();
+    let other_range = spec_b.with_range("s0:c1").unwrap();
+    let other_range = SecurityContext::parse_raw(other_range.raw()).expect("policy takes s0:c1");
+    b.as_path().set_label(&other_range).unwrap();
+
     let before = device_restorecon_plan(&[&dir], false);
-    assert_eq!(before.len(), 3, "device plan: {before:?}");
+    assert_eq!(before.len(), 4, "device plan: {before:?}");
     assert_eq!(rsguard_plan(&label, &[&dir]), before);
 
     let stats = label.restorecon([&dir]).run().expect("restorecon");
-    assert_eq!(stats.changed, 3, "{stats:?}");
+    assert_eq!(stats.changed, 4, "{stats:?}");
     assert_eq!(stats.errors, 0, "{stats:?}");
     assert!(stats.digest_written >= 1, "{stats:?}");
     assert!(device_restorecon_plan(&[&dir], true).is_empty());

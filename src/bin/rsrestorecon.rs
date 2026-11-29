@@ -19,10 +19,11 @@
 //! `realpath` first, so relative paths and paths through a symlinked
 //! directory work; the last component is not resolved.
 //!
-//! `-F` writes the whole spec context to a mislabeled file, as
-//! restorecon(8) does (`SET_SPECFILE_CTX`); without it only the type is
-//! reset. On Android it also walks directories whose `security.sehash`
-//! matches, as toybox `restorecon -F` does.
+//! `-F` follows the platform's restorecon. On Linux it writes the whole
+//! spec context to a mislabeled file, as restorecon(8) does
+//! (`SET_SPECFILE_CTX`); without it only the type is reset. On Android,
+//! where the whole context is always written, it walks directories
+//! whose `security.sehash` matches, as toybox `restorecon -F` does.
 //!
 //! Unlike restorecon(8), which reads and writes `security.sehash` only
 //! with `-D` or `-I`, the digest is used by default; `-X` (or `-I`)
@@ -47,8 +48,8 @@ Options:
   -R, --recursive            walk subdirectories (default off, like restorecon(8))
   -v, --verbose              log every file changed
   -n, --dry-run              compute changes but don't write xattrs
-  -F, --force                write the whole spec context, also over customizable
-                             types; on Android also ignore security.sehash
+  -F, --force                Linux: write the whole spec context, also over
+                             customizable types; Android: ignore security.sehash
   -X, -I, --no-digest        ignore the security.sehash subtree cache
   -W, --no-write-digest      walk subtrees but don't refresh sehash
       --xdev                 don't cross filesystem boundaries
@@ -238,14 +239,16 @@ fn main() -> ExitCode {
     };
     let report = |n: u64| print_progress(n, total);
 
-    // Toybox `restorecon -F` also skips the sehash comparison.
+    // Android's `restorecon -F` is SELINUX_ANDROID_RESTORECON_FORCE,
+    // which only skips the sehash comparison; the library already
+    // writes whole spec contexts there.
     let android = cfg!(target_os = "android");
     let mut run = label
         .restorecon(&cli.paths)
         .recursive(cli.recursive)
         .verbose(cli.verbose)
         .dry_run(cli.dry_run)
-        .set_specfile_ctx(cli.force)
+        .set_specfile_ctx(android || cli.force)
         .xdev(cli.xdev)
         .use_digest(!cli.no_digest && !(android && cli.force))
         .write_digest(!cli.no_write_digest)

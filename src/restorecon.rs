@@ -300,7 +300,9 @@ pub(crate) struct RestoreconOptions {
     pub recursive: bool,
     /// Write the whole spec context to a file whose label differs, and
     /// relabel files whose type is customizable too
-    /// (`SET_SPECFILE_CTX`). Off: only the type is changed.
+    /// (`SET_SPECFILE_CTX`). Off: only the type is changed. On by
+    /// default on Android, whose restorecon always writes the whole
+    /// context.
     pub set_specfile_ctx: bool,
     /// Emit a log::info! for every file that gets changed.
     pub verbose: bool,
@@ -365,7 +367,7 @@ impl Default for RestoreconOptions {
     fn default() -> Self {
         Self {
             recursive: true,
-            set_specfile_ctx: false,
+            set_specfile_ctx: cfg!(target_os = "android"),
             verbose: false,
             xdev: false,
             dry_run: false,
@@ -428,8 +430,8 @@ impl RestoreconStats {
 /// chain option setters, then call [`run`](Self::run) to walk.
 ///
 /// Defaults match libselinux's `selinux_restorecon`: recursive walk,
-/// symlinks never followed, only the type of a mislabeled file reset,
-/// no dry-run, sehash subtree cache
+/// symlinks never followed, only the type of a mislabeled file reset
+/// (the whole context on Android), no dry-run, sehash subtree cache
 /// enabled and refreshed.
 ///
 /// ```no_run
@@ -473,7 +475,10 @@ where
     ///
     /// Off, only the type is reset: the user, role and range on disk
     /// are kept, and a customizable type is left alone. A file whose label already
-    /// equals the spec is not written either way. Default off.
+    /// equals the spec is not written either way.
+    ///
+    /// Default off on Linux and on on Android, whose
+    /// `selinux_android_restorecon` has no type-only rule.
     pub fn set_specfile_ctx(mut self, v: bool) -> Self {
         self.opts.set_specfile_ctx = v;
         self
@@ -1798,9 +1803,9 @@ mod tests {
         assert!(opts.write_digest);
         // Sanity: bumping the defaults shouldn't silently flip the
         // legacy behavior (recursive on, dry_run off, type-only
-        // relabel).
+        // relabel except on Android).
         assert!(opts.recursive);
-        assert!(!opts.set_specfile_ctx);
+        assert_eq!(opts.set_specfile_ctx, cfg!(target_os = "android"));
         assert!(!opts.dry_run);
     }
 
