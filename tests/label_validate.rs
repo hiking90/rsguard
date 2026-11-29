@@ -238,3 +238,127 @@ fn bin_ra_validate_rejects_fixture_without_text_fallback() {
     assert_eq!(load(&fc, false).expect("unvalidated load").num_specs(), 8);
     assert_fixture_rejected(&load_rejected(&fc), false);
 }
+
+// ---- validate_with: a check instead of the kernel's -------------------
+
+// `mode_t` is `u16` on 32-bit bionic and `u32` elsewhere.
+#[allow(clippy::unnecessary_cast)]
+const S_IFDIR: u32 = libc::S_IFDIR as u32;
+#[allow(clippy::unnecessary_cast)]
+const S_IFREG: u32 = libc::S_IFREG as u32;
+
+/// A check that replaces `dir_t` with `etc_t`, rejects `blk_t` when
+/// `reject` is set, keeps the rest, and counts its calls.
+fn rewrite_check(
+    reject: bool,
+    calls: &std::sync::Arc<std::sync::atomic::AtomicUsize>,
+) -> impl Fn(&str) -> rsguard::Result<rsguard::ContextValidation> + Send + Sync + 'static {
+    use rsguard::ContextValidation;
+    let calls = std::sync::Arc::clone(calls);
+    move |ctx| {
+        calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(if ctx.contains(":dir_t:") {
+            ContextValidation::Replace(ctx.replace(":dir_t:", ":etc_t:"))
+        } else if reject && ctx.contains(":blk_t:") {
+            ContextValidation::Invalid
+        } else {
+            ContextValidation::Valid
+        })
+    }
+}
+
+/// Every input format keeps the context the check gives, and asks it
+/// once per distinct context, on every host: the kernel is not asked.
+#[test]
+fn validate_with_replaces_contexts_in_every_format() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let dir = TempDir::new("with");
+    let fc = write_fixture_with_bin_ra(&dir);
+    let text_dir = TempDir::new("with-text");
+    let text = text_dir.write("file_contexts", TYPED_KINDS_FC);
+
+    let check_loaded = |label: LabelFile, calls: &AtomicUsize, what: &str| {
+        assert_eq!(label.num_specs(), 8, "{what}");
+        assert_eq!(
+            calls.load(Ordering::Relaxed),
+            8,
+            "{what}: one call per context"
+        );
+        let dir_spec = label.lookup("/test/dir", S_IFDIR).expect(what);
+        assert_eq!(dir_spec.raw(), "system_u:object_r:etc_t:s0", "{what}");
+        let reg_spec = label.lookup("/test/reg", S_IFREG).expect(what);
+        assert_eq!(reg_spec.raw(), "system_u:object_r:reg_t:s0", "{what}");
+    };
+    for (what, path) in [("text", &text), (".bin.ra", &fc)] {
+        let calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let label = LabelFile::builder()
+            .path(path)
+            .base_only(true)
+            .validate_with(rewrite_check(false, &calls))
+            .build()
+            .unwrap_or_else(|e| panic!("{what}: {e}"));
+        check_loaded(label, &calls, what);
+    }
+    for (what, bytes) in [("v6", TYPED_KINDS_V6_BIN), ("v5", TYPED_KINDS_V5_BIN)] {
+        let calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let label = LabelFile::builder()
+            .validate_with(rewrite_check(false, &calls))
+            .build_from_bytes(bytes)
+            .unwrap_or_else(|e| panic!("{what}: {e}"));
+        check_loaded(label, &calls, what);
+    }
+}
+
+/// `Invalid` fails the load as a kernel rejection does, with the line
+/// for text and without it for `.bin.ra`; the check's own error passes
+/// through unchanged.
+#[test]
+fn validate_with_rejects_and_passes_errors_through() {
+    use std::sync::atomic::AtomicUsize;
+    let dir = TempDir::new("with-reject");
+    let fc = write_fixture_with_bin_ra(&dir);
+    let text_dir = TempDir::new("with-reject-text");
+    let text = text_dir.write("file_contexts", TYPED_KINDS_FC);
+    for (path, lineno) in [(&text, Some(4)), (&fc, None)] {
+        let calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let result = LabelFile::builder()
+            .path(path)
+            .base_only(true)
+            .validate_with(rewrite_check(true, &calls))
+            .build();
+        match result {
+            Err(Error::InvalidSpecContext {
+                lineno: got,
+                context,
+                ..
+            }) => {
+                assert_eq!(got, lineno, "{}", path.display());
+                assert_eq!(context, "system_u:object_r:blk_t:s0");
+            }
+            Err(e) => panic!("{}: expected InvalidSpecContext, got {e:?}", path.display()),
+            Ok(_) => panic!("{}: blk_t must be rejected", path.display()),
+        }
+    }
+
+    let failing = LabelFile::builder()
+        .validate_with(|_| Err(Error::SelinuxNotEnabled))
+        .build_from_bytes(TYPED_KINDS_FC);
+    assert!(matches!(failing, Err(Error::SelinuxNotEnabled)));
+}
+
+/// The setfiles-style check keeps every context while SELinux is off,
+/// and with SELinux on rejects the fixture's made-up types.
+#[test]
+fn canonicalize_spec_context_follows_setfiles() {
+    let result = LabelFile::builder()
+        .validate_with(rsguard::canonicalize_spec_context)
+        .build_from_bytes(TYPED_KINDS_FC);
+    if Selinux::is_enabled() {
+        assert!(
+            matches!(result, Err(Error::InvalidSpecContext { .. })),
+            "made-up types must be rejected"
+        );
+    } else {
+        assert_eq!(result.expect("kept as is").num_specs(), 8);
+    }
+}

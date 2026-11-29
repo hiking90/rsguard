@@ -22,7 +22,7 @@ library.
 | `SecurityContext` | `getcon`, `context_new` with `context_*_get` / `context_*_set`, `selinux_check_access` (with `auditdata`), `get_ordered_context_list` / `get_default_context` and their `_with_level` / `_with_role` / `_with_rolelevel` forms (with the `failsafe_context` fallback), `security_compute_av_flags`, `security_compute_create_name` |
 | `Avc` | `avc.c` (cache, `avc_has_perm` with `auditdata`, `avc_has_perm_noaudit` and `avc_audit`, audit decisions, callbacks, `avc_open`'s `AVC_OPT_SETENFORCE` as `Avc::set_mode`); `NetlinkListener` for `SETENFORCE` / `POLICYLOAD` |
 | `Status` | `selinux_status_*` (kernel status page) |
-| `LabelFile` | `selabel_open(SELABEL_CTX_FILE)`, `selabel_lookup`, `selabel_lookup_best_match`, `selabel_partial_match`, digests |
+| `LabelFile` | `selabel_open(SELABEL_CTX_FILE)`, `selabel_lookup`, `selabel_lookup_best_match`, `selabel_partial_match`, digests; `SELINUX_CB_VALIDATE` as `LabelFileBuilder::validate_with`, with setfiles' canonicalizing check as `canonicalize_spec_context` |
 | `restorecon` | `selinux_restorecon`, `selinux_restorecon_parallel` (with hard-link tracking, progress, and skipping filesystems without `seclabel`), `selinux_restorecon_xattr` |
 | `android_contexts` | AOSP's per-partition context handles: service, hwservice, vndservice, tee_service and keystore2_key contexts; `property_contexts` as `init` resolves it |
 | `object_contexts` | `selabel_open(SELABEL_CTX_X)` (`x_contexts`) and `selabel_open(SELABEL_CTX_DB)` (`sepgsql_contexts`) with `selabel_lookup_raw` |
@@ -168,6 +168,11 @@ items separated by commas).
   so `REQUIRESEUSERS` is off; libselinux keeps the value of the config
   it read before. `selinux_*_path` and the default `file_contexts` do
   not need SELinux to be enabled, as in libselinux.
+- A validating load's check is given to one load
+  (`LabelFileBuilder::validate_with`); libselinux's `SELINUX_CB_VALIDATE`
+  callback applies to every handle of the process. It is asked once per
+  distinct context of the load, where libselinux's text path asks once
+  per spec line.
 - `Avc::set_mode` fixes the AVC's decisions as enforcing or permissive,
   as `avc_open`'s `AVC_OPT_SETENFORCE` does, and can be changed at any
   time. While the mode is fixed, a kernel `setenforce` is reported once
