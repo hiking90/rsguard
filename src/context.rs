@@ -51,31 +51,86 @@ fn cmp_ignoring_user(a: &str, b: &str) -> std::cmp::Ordering {
     }
 }
 
-/// Rebuild a raw context with a single `:`-separated segment replaced.
+/// The components of a raw context, split as libselinux's
+/// `context_new` splits them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ContextParts<'a> {
+    pub(crate) user: &'a str,
+    pub(crate) role: &'a str,
+    /// `None` when the string ends right after the second `:`
+    /// (`u:r:`), where `context_new` leaves the type `NULL`.
+    pub(crate) type_: Option<&'a str>,
+    /// Everything after the third `:`, which may contain `:` itself.
+    /// `None` when there is no third `:` or nothing follows it.
+    pub(crate) range: Option<&'a str>,
+}
+
+impl ContextParts<'_> {
+    /// The string libselinux's `context_str` builds: the components
+    /// joined by `:`, leaving out the missing ones.
+    fn join(&self) -> String {
+        let mut out = format!("{}:{}", self.user, self.role);
+        for part in [self.type_, self.range].into_iter().flatten() {
+            out.push(':');
+            out.push_str(part);
+        }
+        out
+    }
+}
+
+/// Split `raw` with libselinux's `context_new` rules: two to five `:`,
+/// no `\t`, `\n` or `\r`, and no space before the third `:`. The first
+/// three components end at a `:`; the rest is the range. Empty
+/// components (`u::t`) are accepted, as `context_new` accepts them.
+pub(crate) fn split_context(raw: &str) -> Result<ContextParts<'_>> {
+    let mut colons = 0;
+    for b in raw.bytes() {
+        match b {
+            b':' => colons += 1,
+            b'\t' | b'\n' | b'\r' => return Err(Error::UnexpectedSecurityContextFormat),
+            b' ' if colons < 3 => return Err(Error::UnexpectedSecurityContextFormat),
+            _ => {}
+        }
+    }
+    if !(2..=5).contains(&colons) {
+        return Err(Error::UnexpectedSecurityContextFormat);
+    }
+    let (user, rest) = raw
+        .split_once(':')
+        .ok_or(Error::UnexpectedSecurityContextFormat)?;
+    let (role, rest) = rest
+        .split_once(':')
+        .ok_or(Error::UnexpectedSecurityContextFormat)?;
+    let (type_, range) = match rest.split_once(':') {
+        Some((ty, range)) => (Some(ty), Some(range).filter(|r| !r.is_empty())),
+        None => (Some(rest).filter(|t| !t.is_empty()), None),
+    };
+    Ok(ContextParts {
+        user,
+        role,
+        type_,
+        range,
+    })
+}
+
+/// Rebuild a raw context with one component replaced, as libselinux's
+/// `context_*_set` followed by `context_str`.
 ///
-/// `idx` is the zero-based segment index (`0=user, 1=role, 2=type,
-/// 3=range`). `allow_extend = true` permits the call to append an
-/// otherwise-missing trailing segment (used by `with_range` for
-/// non-MLS contexts that the policy can legitimately augment).
+/// `idx` is the zero-based component index (`0=user, 1=role, 2=type,
+/// 3=range`). A missing range is added.
 ///
 /// Rejects:
+/// - `raw` that [`split_context`] rejects, or that has no type
+///   component, unless the type is the one being set
 /// - `new_value` empty
-/// - `new_value` containing `:` when replacing user/role/type — those
-///   are scalar fields and an embedded `:` would corrupt the
-///   subsequent split. The range field (`idx == 3`) is the tail and
-///   may legitimately contain `:` (e.g. `s0-s0:c0.c1023`).
-/// - input with fewer than 3 segments (not a valid SELinux context)
-/// - replacing/appending past segment 3 (no fifth field exists)
-/// - extending without `allow_extend` (caller asked to replace a
-///   segment that doesn't exist and the field doesn't permit append)
-fn replace_segment(raw: &str, idx: usize, new_value: &str, allow_extend: bool) -> Result<String> {
+/// - `new_value` containing `\t`, `\n` or `\r`, or, for user, role and
+///   type, `:` or a space — libselinux's `set_comp` rejects the same.
+///   The range may contain `:` (e.g. `s0-s0:c0.c1023`).
+fn replace_segment(raw: &str, idx: usize, new_value: &str) -> Result<String> {
     if idx > 3 || new_value.is_empty() {
         return Err(Error::UnexpectedSecurityContextFormat);
     }
-    // libselinux's `set_comp` (libselinux/src/context.c) rejects
-    // \t, \n, \r in any component, and rejects ':' and ' ' for
-    // non-RANGE components (idx < 3). Mirror that here so the error
-    // is raised at the API boundary rather than later by the kernel.
+    // Raised here rather than later by the kernel.
     if new_value
         .bytes()
         .any(|b| b == b'\t' || b == b'\n' || b == b'\r')
@@ -85,22 +140,19 @@ fn replace_segment(raw: &str, idx: usize, new_value: &str, allow_extend: bool) -
     if idx < 3 && (new_value.contains(':') || new_value.contains(' ')) {
         return Err(Error::UnexpectedSecurityContextFormat);
     }
-    let mut parts: Vec<&str> = raw.splitn(4, ':').collect();
-    if parts.len() < 3 {
+    let mut parts = split_context(raw)?;
+    match idx {
+        0 => parts.user = new_value,
+        1 => parts.role = new_value,
+        2 => parts.type_ = Some(new_value),
+        _ => parts.range = Some(new_value),
+    }
+    // libselinux's `context_str` would drop the missing type and shift
+    // the range into its place.
+    if parts.type_.is_none() {
         return Err(Error::UnexpectedSecurityContextFormat);
     }
-    if idx == parts.len() {
-        if !allow_extend {
-            return Err(Error::UnexpectedSecurityContextFormat);
-        }
-        parts.push(new_value);
-    } else if idx < parts.len() {
-        parts[idx] = new_value;
-    } else {
-        // idx > parts.len() — would skip a segment; reject.
-        return Err(Error::UnexpectedSecurityContextFormat);
-    }
-    Ok(parts.join(":"))
+    Ok(parts.join())
 }
 
 impl PartialEq for SecurityContext {
@@ -273,43 +325,86 @@ impl SecurityContext {
         Ok(Self::from_raw(canon_raw))
     }
 
-    /// Return a copy of this context with the *type* component (the
-    /// third `:` -separated field) replaced by `new_type`. The user,
-    /// role, and any MLS-level suffix are preserved.
+    /// The *user* component (the text before the first `:`). Equivalent
+    /// to libselinux's `context_new` followed by `context_user_get`, and
+    /// the selinux crate's `OpaqueSecurityContext::user`.
+    ///
+    /// The raw form is split as `context_new` splits it: two to five
+    /// `:`, no `\t`, `\n` or `\r`, and no space before the third `:`.
+    /// Returns [`Error::UnexpectedSecurityContextFormat`] for any other
+    /// string. A `SecurityContext` read from an xattr or a
+    /// `file_contexts` line has not been checked against these rules.
+    pub fn user(&self) -> Result<&str> {
+        split_context(&self.raw).map(|p| p.user)
+    }
+
+    /// The *role* component. Equivalent to libselinux's
+    /// `context_role_get`; fails as [`user`](Self::user) does.
+    pub fn role(&self) -> Result<&str> {
+        split_context(&self.raw).map(|p| p.role)
+    }
+
+    /// The *type* component. Equivalent to libselinux's
+    /// `context_type_get` and the selinux crate's
+    /// `OpaqueSecurityContext::the_type`.
+    ///
+    /// Fails as [`user`](Self::user) does, and also for a raw form that
+    /// ends right after the second `:` (`u:r:`), which has no type.
+    pub fn type_(&self) -> Result<&str> {
+        split_context(&self.raw)?
+            .type_
+            .ok_or(Error::UnexpectedSecurityContextFormat)
+    }
+
+    /// The *range* component: everything after the third `:`, so an MLS
+    /// range keeps its own `:` (`s0-s0:c0.c1023`). `None` for a context
+    /// without one (`u:r:t`, or `u:r:t:` with nothing after the `:`).
+    /// Equivalent to libselinux's `context_range_get`; fails as
+    /// [`user`](Self::user) does.
+    ///
+    /// This is the raw range. For the form mcstrans displays, pass it
+    /// to [`raw_to_trans_context`](crate::raw_to_trans_context).
+    pub fn range(&self) -> Result<Option<&str>> {
+        split_context(&self.raw).map(|p| p.range)
+    }
+
+    /// Return a copy of this context with the *type* component replaced
+    /// by `new_type`. The user, role, and any range are preserved.
+    /// Mirrors libselinux's `context_type_set`.
     ///
     /// Used by `setexecfilecon`-style flows to synthesize a fallback
     /// transition context when the policy declares no automatic
     /// transition for the target binary.
     ///
     /// Returns [`Error::UnexpectedSecurityContextFormat`] when the raw
-    /// form has fewer than three colon-separated components. No policy
-    /// validation is performed on the result — pair with
-    /// [`validate`](Self::validate) if the result will cross a
-    /// kernel boundary.
-    pub fn with_type(&self, new_type: &str) -> Result<Self> {
-        replace_segment(&self.raw, 2, new_type, /* allow_extend = */ false).map(Self::from_raw)
-    }
-
-    /// Return a copy of this context with the *user* component (the
-    /// first `:`-separated field) replaced. Mirrors libselinux's
-    /// `context_user_set` and the selinux crate's `set_user_str`.
-    ///
-    /// Returns [`Error::UnexpectedSecurityContextFormat`] for raw
-    /// forms with fewer than three colon-separated components, an
-    /// empty `new_user`, or a `new_user` containing `:`. No policy
-    /// validation is performed — pair with [`validate`](Self::validate)
+    /// form fails as in [`user`](Self::user), or when `new_type` is
+    /// empty or contains `:` or a space. No policy validation is
+    /// performed on the result — pair with [`validate`](Self::validate)
     /// if the result will cross a kernel boundary.
-    pub fn with_user(&self, new_user: &str) -> Result<Self> {
-        replace_segment(&self.raw, 0, new_user, /* allow_extend = */ false).map(Self::from_raw)
+    pub fn with_type(&self, new_type: &str) -> Result<Self> {
+        replace_segment(&self.raw, 2, new_type).map(Self::from_raw)
     }
 
-    /// Return a copy of this context with the *role* component (the
-    /// second `:`-separated field) replaced. Mirrors libselinux's
-    /// `context_role_set` and the selinux crate's `set_role_str`.
+    /// Return a copy of this context with the *user* component
+    /// replaced. Mirrors libselinux's `context_user_set` and the
+    /// selinux crate's `set_user_str`.
+    ///
+    /// Returns [`Error::UnexpectedSecurityContextFormat`] when the raw
+    /// form fails as in [`type_`](Self::type_), or when `new_user` is
+    /// empty or contains `:` or a space. No policy validation is
+    /// performed — pair with [`validate`](Self::validate) if the result
+    /// will cross a kernel boundary.
+    pub fn with_user(&self, new_user: &str) -> Result<Self> {
+        replace_segment(&self.raw, 0, new_user).map(Self::from_raw)
+    }
+
+    /// Return a copy of this context with the *role* component
+    /// replaced. Mirrors libselinux's `context_role_set` and the
+    /// selinux crate's `set_role_str`.
     ///
     /// Same error conditions as [`with_user`](Self::with_user).
     pub fn with_role(&self, new_role: &str) -> Result<Self> {
-        replace_segment(&self.raw, 1, new_role, /* allow_extend = */ false).map(Self::from_raw)
+        replace_segment(&self.raw, 1, new_role).map(Self::from_raw)
     }
 
     /// Return a copy of this context with the *range* component (the
@@ -323,9 +418,10 @@ impl SecurityContext {
     /// empty string and the call is rejected; the convention is to
     /// build a fresh context without the trailing `:level` instead.
     ///
-    /// Same other error conditions as [`with_user`](Self::with_user).
+    /// Same other error conditions as [`with_user`](Self::with_user),
+    /// except that the range may contain `:` and spaces.
     pub fn with_range(&self, new_range: &str) -> Result<Self> {
-        replace_segment(&self.raw, 3, new_range, /* allow_extend = */ true).map(Self::from_raw)
+        replace_segment(&self.raw, 3, new_range).map(Self::from_raw)
     }
 
     /// `true` if this context's type appears in the policy's
@@ -337,8 +433,7 @@ impl SecurityContext {
     /// always `Ok(false)` — the policy declares nothing customizable.
     /// Real IO failures propagate.
     pub fn is_customizable(&self) -> Result<bool> {
-        let ty = crate::policy_files::type_field_of(&self.raw)?;
-        crate::policy_files::is_customizable_type(ty)
+        crate::policy_files::is_customizable_type(self.type_()?)
     }
 
     /// `true` if this context's type appears in the policy's
@@ -351,8 +446,7 @@ impl SecurityContext {
     /// `securetty_types` file surface to the caller. Missing file is
     /// still `Ok(false)` (no enumerated TTY types ⇒ none secure).
     pub fn check_securetty(&self) -> Result<bool> {
-        let ty = crate::policy_files::type_field_of(&self.raw)?;
-        crate::policy_files::is_securetty_type(ty)
+        crate::policy_files::is_securetty_type(self.type_()?)
     }
 
     /// Compare two contexts ignoring the *user* field — useful for
@@ -426,12 +520,12 @@ impl SecurityContext {
         let paths = selinux.paths();
         let mut reachable: Vec<String> = Vec::new();
 
-        let parts: Vec<&str> = self.raw.splitn(4, ':').collect();
-        if parts.len() >= 3 {
-            let fromrole = parts[1];
-            let fromtype = parts[2];
-            let fromlevel = parts.get(3).copied().filter(|s| !s.is_empty());
-
+        // A starting context that `context_new` rejects, or one without
+        // a type, goes to the failsafe context, as in libselinux.
+        let from = split_context(&self.raw)
+            .ok()
+            .and_then(|p| Some((p.role, p.type_?, p.range)));
+        if let Some((fromrole, fromtype, fromlevel)) = from {
             // The per-user file <contexts>/users/<linux_user>, then the
             // global <contexts>/default_contexts. A name that is not a
             // plain file name skips the per-user file: `Path::join`
@@ -480,8 +574,7 @@ impl SecurityContext {
 
     fn default_with_role(&self, linux_user: &str, role: &str, level: Option<&str>) -> Result<Self> {
         for ctx in self.ordered_contexts(linux_user, level)? {
-            let rparts: Vec<&str> = ctx.raw.splitn(4, ':').collect();
-            if rparts.len() >= 3 && rparts[1] == role {
+            if ctx.role().is_ok_and(|r| r == role) {
                 return Ok(ctx);
             }
         }
@@ -961,6 +1054,104 @@ mod tests {
         assert!(short.with_user("x").is_err());
         assert!(short.with_role("x").is_err());
         assert!(short.with_range("s0").is_err());
+    }
+
+    /// `(user, role, type, range)` as the getters return them, `None`
+    /// for a getter that fails.
+    type Parts<'a> = (
+        Option<&'a str>,
+        Option<&'a str>,
+        Option<&'a str>,
+        Option<Option<&'a str>>,
+    );
+
+    fn getters(ctx: &SecurityContext) -> Parts<'_> {
+        (
+            ctx.user().ok(),
+            ctx.role().ok(),
+            ctx.type_().ok(),
+            ctx.range().ok(),
+        )
+    }
+
+    /// The getters split as libselinux's `context_new` does
+    /// (`context.c`): two to five `:`, the rest after the third `:` is
+    /// the range, and an empty component is kept.
+    #[test]
+    fn getters_follow_context_new() {
+        let cases: &[(&str, Parts<'_>)] = &[
+            ("u:r:t", (Some("u"), Some("r"), Some("t"), Some(None))),
+            (
+                "u:r:t:s0",
+                (Some("u"), Some("r"), Some("t"), Some(Some("s0"))),
+            ),
+            (
+                "u:r:t:s0-s0:c0.c1023",
+                (
+                    Some("u"),
+                    Some("r"),
+                    Some("t"),
+                    Some(Some("s0-s0:c0.c1023")),
+                ),
+            ),
+            // Five `:`, the most `context_new` takes.
+            (
+                "u:r:t:s0:c0-s1:c1",
+                (Some("u"), Some("r"), Some("t"), Some(Some("s0:c0-s1:c1"))),
+            ),
+            ("u:r:t:", (Some("u"), Some("r"), Some("t"), Some(None))),
+            // `context_new` leaves the type NULL.
+            ("u:r:", (Some("u"), Some("r"), None, Some(None))),
+            ("u::t", (Some("u"), Some(""), Some("t"), Some(None))),
+            (
+                "u:r::s0",
+                (Some("u"), Some("r"), Some(""), Some(Some("s0"))),
+            ),
+            // A space is allowed in the range only.
+            (
+                "u:r:t:s0 x",
+                (Some("u"), Some("r"), Some("t"), Some(Some("s0 x"))),
+            ),
+        ];
+        for (raw, want) in cases {
+            let ctx = SecurityContext::from_raw((*raw).into());
+            assert_eq!(getters(&ctx), *want, "{raw}");
+        }
+        for raw in [
+            "",
+            "u",
+            "u:r",
+            "u:r:t:s0:c0:c1:c2",
+            "u r:r:t",
+            "u:r:t x:s0",
+            "u:r:t:s0\t",
+            "u:r:t\n",
+            "u:r:t:s0\r",
+        ] {
+            let ctx = SecurityContext::from_raw(raw.into());
+            assert_eq!(getters(&ctx), (None, None, None, None), "{raw:?}");
+        }
+    }
+
+    /// The `with_*` methods take the same starting contexts the getters
+    /// do, and fill in a missing range or type.
+    #[test]
+    fn mutators_follow_context_new() {
+        let ctx = SecurityContext::from_raw("u:r:t:".into());
+        assert_eq!(ctx.with_range("s0").unwrap().raw(), "u:r:t:s0");
+        assert_eq!(ctx.with_user("x").unwrap().raw(), "x:r:t");
+
+        let no_type = SecurityContext::from_raw("u:r:".into());
+        assert_eq!(no_type.with_type("t").unwrap().raw(), "u:r:t");
+        // libselinux's `context_str` would give `x:r` and `u:r:s0`.
+        assert!(no_type.with_user("x").is_err());
+        assert!(no_type.with_range("s0").is_err());
+
+        for raw in ["u:r:t:s0:c0:c1:c2", "u r:r:t", "u:r:t\n"] {
+            let ctx = SecurityContext::from_raw(raw.into());
+            assert!(ctx.with_type("x").is_err(), "{raw:?}");
+            assert!(ctx.with_range("s0").is_err(), "{raw:?}");
+        }
     }
 
     fn write_fixture(tag: &str, contents: &str) -> std::path::PathBuf {

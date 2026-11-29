@@ -1067,6 +1067,66 @@ fn default_context_and_failsafe_match_libselinux() {
     }
 }
 
+/// `SecurityContext`'s getters against libselinux's `context_new` and
+/// `context_*_get`. The contexts come from a `file_contexts` that is
+/// not validated, the public way to hold a context the policy has not
+/// checked; whitespace cannot appear there, so the unit tests cover it.
+/// Needs libselinux only, not SELinux.
+#[test]
+fn context_getters_match_libselinux() {
+    let contexts = [
+        "u:r:t",
+        "u:r:t:s0",
+        "u:r:t:s0-s0:c0.c1023",
+        "u:r:t:s0:c0-s1:c1",
+        "u:r:t:",
+        "u:r:",
+        "u::t",
+        "u:r::s0",
+        "::",
+        "u",
+        "u:r",
+        "u:r:t:s0:c0:c1:c2",
+    ];
+    let fc: String = contexts
+        .iter()
+        .enumerate()
+        .map(|(i, c)| format!("/p{i} {c}\n"))
+        .collect();
+    let label = rsguard_with("getters", fc.as_bytes(), &[]);
+    let mut compared = 0;
+    for (i, raw) in contexts.iter().enumerate() {
+        let Ok(rec) = label.lookup(format!("/p{i}"), 0) else {
+            eprintln!("{raw}: not loaded by rsguard");
+            continue;
+        };
+        let ours = rec.into_context();
+        assert_eq!(ours.raw(), *raw);
+        let text = |r: selinux::errors::Result<std::ffi::CString>| {
+            r.ok().map(|c| c.into_string().expect("UTF-8 component"))
+        };
+        let theirs = selinux::OpaqueSecurityContext::new(raw).ok();
+        let theirs = (
+            theirs.as_ref().and_then(|c| text(c.user())),
+            theirs.as_ref().and_then(|c| text(c.role())),
+            theirs.as_ref().and_then(|c| text(c.the_type())),
+            // `context_range_get` is NULL both for a context without a
+            // range and for a failed `context_new`.
+            theirs.as_ref().map(|c| text(c.range())),
+        );
+        let ours = (
+            ours.user().ok().map(str::to_owned),
+            ours.role().ok().map(str::to_owned),
+            ours.type_().ok().map(str::to_owned),
+            ours.range().ok().map(|r| r.map(str::to_owned)),
+        );
+        eprintln!("{raw}: rsguard={ours:?} libselinux={theirs:?}");
+        assert_eq!(ours, theirs, "{raw}");
+        compared += 1;
+    }
+    assert!(compared >= 10, "only {compared} contexts compared");
+}
+
 /// Every entry under `root` (root included) with its raw label, read
 /// without following symlinks.
 fn labels_under(root: &Path) -> Vec<(std::path::PathBuf, String)> {

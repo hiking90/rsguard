@@ -1743,7 +1743,9 @@ fn relabel_to(
                 // policy-default context.
                 want.into_context()
             } else {
-                let want_type = crate::policy_files::type_field_of(want.raw())?;
+                let want_type = crate::context::split_context(want.raw())?
+                    .type_
+                    .ok_or(Error::UnexpectedSecurityContextFormat)?;
                 let merged = cur.with_type(want_type)?;
                 if merged.raw() == cur.raw() {
                     // Only the type could change and it already matches;

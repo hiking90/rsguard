@@ -19,7 +19,7 @@ library.
 | rsguard | libselinux counterpart |
 |---|---|
 | `Selinux` (`init`) | `is_selinux_enabled`, selinuxfs discovery, `security_compute_av_flags`, `security_compute_create`, `security_compute_create_name`, `security_getenforce`, `security_setenforce`, `security_load_policy` |
-| `SecurityContext` | `getcon`, `selinux_check_access` (with `auditdata`), `get_ordered_context_list` / `get_default_context` (with the `failsafe_context` fallback), `security_compute_create_name` |
+| `SecurityContext` | `getcon`, `context_new` with `context_*_get` / `context_*_set`, `selinux_check_access` (with `auditdata`), `get_ordered_context_list` / `get_default_context` (with the `failsafe_context` fallback), `security_compute_create_name` |
 | `Avc` | `avc.c` (cache, `avc_has_perm` with `auditdata`, audit decisions, callbacks); `NetlinkListener` for `SETENFORCE` / `POLICYLOAD` |
 | `Status` | `selinux_status_*` (kernel status page) |
 | `LabelFile` | `selabel_open(SELABEL_CTX_FILE)`, `selabel_lookup`, `selabel_lookup_best_match`, `selabel_partial_match`, digests |
