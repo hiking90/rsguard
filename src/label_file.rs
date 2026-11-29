@@ -2869,12 +2869,21 @@ impl LabelFile {
     }
 }
 
-/// Set-comparison between two loaded label stores, mirroring libselinux's
+/// Set-comparison between two loaded label stores, libselinux's
 /// `selabel_cmp`. The four `selabel_cmp` outcomes map losslessly onto a
 /// partial order: `Equal` ⇒ same spec set, `Less` ⇒ proper subset,
 /// `Greater` ⇒ proper superset, `None` ⇒ incomparable (neither contains
 /// the other). This matches how the `selinux` crate exposes `selabel_cmp`
 /// (`impl PartialOrd for Labeler`).
+///
+/// A spec is its pattern, file kind and context, the fields libselinux
+/// 3.7 and earlier compare. The order of the specs and the file each
+/// came from (base, `.homedirs`, `.local`) do not count. libselinux
+/// takes regex specs in file order in every release, so two stores that
+/// list them in another order are incomparable there and equal here.
+/// From 3.8 (`92306daf`, still so on its main branch) libselinux leaves
+/// the context out, so two stores whose specs differ only in context
+/// are equal there and incomparable here.
 impl PartialOrd for LabelFile {
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
         use std::cmp::Ordering;
@@ -2902,12 +2911,12 @@ impl PartialEq for LabelFile {
     }
 }
 
-/// Identity of one spec for [`LabelFile`]'s `PartialOrd`. Field order matches
-/// `Hash + Eq` semantics — every field that defines whether two specs
-/// represent the same rule is included, nothing more. Borrows directly
-/// into the originating [`LabelFile`]'s spec tree, so set assembly does
-/// not allocate per-spec strings (the old approach formatted each spec
-/// into `"L|<rs>|<ctx>|<fk>|<in>"` and stored that in a `BTreeSet`).
+/// Identity of one spec for [`LabelFile`]'s `PartialOrd`: every field
+/// that defines whether two specs are the same rule, nothing more. The
+/// input number is left out, as libselinux leaves it out: where a spec
+/// was loaded from is not part of the configuration's contents. Borrows
+/// directly into the originating [`LabelFile`]'s spec tree, so set
+/// assembly does not allocate per-spec strings.
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct SpecKey<'a> {
     /// `true` for literal specs, `false` for regex specs. Discriminates
@@ -2917,7 +2926,6 @@ struct SpecKey<'a> {
     regex_str: &'a str,
     ctx_raw: &'a str,
     file_kind: FileKind,
-    inputno: usize,
 }
 
 /// Snapshot of a [`LabelFile`]'s load state, returned by
@@ -2960,7 +2968,6 @@ impl LabelFile {
                     regex_str: &lit.regex_str,
                     ctx_raw: &lit.lookup_rec.ctx_raw,
                     file_kind: lit.file_kind,
-                    inputno: lit.inputno,
                 });
             }
             for spec in &node.regex_specs {
@@ -2969,7 +2976,6 @@ impl LabelFile {
                     regex_str: &spec.regex_str,
                     ctx_raw: &spec.lookup_rec.ctx_raw,
                     file_kind: spec.file_kind,
-                    inputno: spec.inputno,
                 });
             }
             for child in &node.children {
@@ -4649,6 +4655,42 @@ mod tests {
         assert_eq!(sub.partial_cmp(&sup), Some(std::cmp::Ordering::Less));
         assert_eq!(sup.partial_cmp(&sub), Some(std::cmp::Ordering::Greater));
         assert!(sub != sup);
+    }
+
+    /// A spec is its pattern, file kind and context: a different context
+    /// makes the stores incomparable, as in libselinux 3.7 (3.8 and later
+    /// leave the context out), while the order of the specs and the file
+    /// each came from do not count.
+    #[test]
+    fn compare_takes_the_context_but_not_order_or_input() {
+        let a = label_from_text("/bin/.*\tsystem_u:object_r:bin_t:s0\n");
+        let b = label_from_text("/bin/.*\tsystem_u:object_r:etc_t:s0\n");
+        assert_eq!(a.partial_cmp(&b), None);
+        let a = label_from_text("/bin/.*\tsystem_u:object_r:bin_t:s0\n/etc/.*\tu:r:etc_t:s0\n");
+        let b = label_from_text("/etc/.*\tu:r:etc_t:s0\n/bin/.*\tsystem_u:object_r:bin_t:s0\n");
+        assert_eq!(a.partial_cmp(&b), Some(std::cmp::Ordering::Equal));
+        let kinds = label_from_text("/dev/x\t-c\tu:r:dev_t:s0\n");
+        let other_kind = label_from_text("/dev/x\t-b\tu:r:dev_t:s0\n");
+        assert_eq!(kinds.partial_cmp(&other_kind), None);
+
+        // The same spec as the second input of a two-file load.
+        let dir = std::env::temp_dir().join(format!("rsguard-cmp-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let empty = dir.join("empty");
+        let spec = dir.join("spec");
+        std::fs::write(&empty, "").unwrap();
+        std::fs::write(&spec, "/x\tu:r:x_t:s0\n").unwrap();
+        let load = |paths: &[&Path]| {
+            LabelFile::builder()
+                .paths(paths)
+                .base_only(true)
+                .build()
+                .unwrap()
+        };
+        let first = load(&[&spec]);
+        let second = load(&[&empty, &spec]);
+        assert_eq!(first.partial_cmp(&second), Some(std::cmp::Ordering::Equal));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
