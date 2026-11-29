@@ -316,16 +316,18 @@ impl RegexSpec {
                 // `RegexSpec`, enforced by field-drop order
                 // (`root` declared above `mmap_regions`).
                 //
-                // `from_bytes_unchecked`'s `unsafe` covers two things:
-                //   1. The archive's `src_sha256` stamp was already
-                //      matched against the live text at load time, so
-                //      structural validation can be skipped.
-                //   2. The slice we pass in is on the correct alignment
-                //      boundary — FORMAT_VERS 3's writer-side padding
-                //      guarantees an 8-byte multiple from the archive
-                //      base, and mmap base is page-aligned, so absolute
-                //      addresses are aligned (dense DFAs require 4-byte
-                //      alignment per `align_of::<StateID>()`).
+                // The checked `from_bytes` validates the transition
+                // table. The archive's `src_sha256` stamp only ties it
+                // to the text it was built from (and is not checked at
+                // all when that text is missing); nothing vouches for
+                // the archive's own bytes, and regex-automata documents
+                // an invalid table as undefined behavior under
+                // `from_bytes_unchecked`. The check runs once per DFA,
+                // on its first use. Alignment: the writer puts each blob
+                // on an 8-byte multiple from the archive base and the
+                // mmap base is page-aligned, which covers the 4-byte
+                // `StateID` a dense DFA needs; a misaligned blob is an
+                // error here, not UB.
                 if let Some(bytes) = self.dfa_bytes.as_ref() {
                     // Lifetime laundering: the `Cow::Borrowed` variant
                     // already pretends `'static`; relaunder through the
@@ -342,10 +344,7 @@ impl RegexSpec {
                         unsafe { crate::mmap::launder_static(bytes.as_ref()) };
                     match self.dfa_kind {
                         DfaBytesKind::Dense => {
-                            // SAFETY: archive validated by sha256 stamp;
-                            // alignment guaranteed by FORMAT_VERS 3
-                            // writer padding + page-aligned mmap base.
-                            let view = unsafe { DFA::from_bytes_unchecked(static_bytes) };
+                            let view = DFA::from_bytes(static_bytes);
                             match view {
                                 Ok((dfa, _)) => return Ok(CompiledDfa::DenseBorrowed(dfa)),
                                 Err(e) => {
@@ -359,11 +358,8 @@ impl RegexSpec {
                             }
                         }
                         DfaBytesKind::Sparse => {
-                            // SAFETY: archive validated by sha256 stamp;
-                            // sparse DFAs have alignment 1 (no padding
-                            // requirement) — any borrow into the archive
-                            // is well-formed.
-                            let view = unsafe { SparseDFA::from_bytes_unchecked(static_bytes) };
+                            // Sparse DFAs have alignment 1.
+                            let view = SparseDFA::from_bytes(static_bytes);
                             match view {
                                 Ok((dfa, _)) => return Ok(CompiledDfa::SparseBorrowed(dfa)),
                                 Err(e) => {
@@ -782,7 +778,14 @@ where
     T: AsRef<[u32]>,
 {
     match encoding {
-        BinRaEncoding::Dense => Ok(dense.to_bytes_little_endian().0),
+        // Without the leading padding regex-automata adds for the
+        // address of its own buffer: the archive places the blob on an
+        // 8-byte boundary itself, so padding sized for another address
+        // would move the DFA off the 4-byte alignment it needs.
+        BinRaEncoding::Dense => {
+            let (bytes, padding) = dense.to_bytes_little_endian();
+            Ok(bytes[padding..].to_vec())
+        }
         BinRaEncoding::Sparse => dense
             .to_sparse()
             .map_err(|e| {
@@ -4625,6 +4628,56 @@ mod tests {
         // libselinux 3.11 rejects any other byte.
         assert!(FileKind::try_from(8u8).is_err());
         assert!(FileKind::try_from(255u8).is_err());
+    }
+
+    /// A `.bin.ra` load answers regex lookups with the archive's DFAs,
+    /// dense and sparse, not with a text compile. The fallback to the
+    /// text gives the same answers, so lookups alone would not show it.
+    #[test]
+    fn archive_dfas_are_used_for_lookups() {
+        const FC: &str = "/bin(/.*)?\tu:object_r:bin_t:s0\n\
+                          /usr/lib/[^/]+\\.so.*\tu:object_r:lib_t:s0\n\
+                          /var/(log|spool)(/.*)?\tu:object_r:var_t:s0\n";
+        fn walk(node: &SpecNode, seen: &mut Vec<bool>, want_sparse: bool) {
+            for rx in &node.regex_specs {
+                assert!(
+                    rx.dfa_bytes.is_some(),
+                    "{} has no archived DFA",
+                    rx.regex_str
+                );
+                let from_archive = match rx.regex() {
+                    Ok(CompiledDfa::DenseBorrowed(_)) => !want_sparse,
+                    Ok(CompiledDfa::SparseBorrowed(_)) => want_sparse,
+                    _ => false,
+                };
+                seen.push(from_archive);
+            }
+            for child in &node.children {
+                walk(child, seen, want_sparse);
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("rsguard-binra-dfa-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fc = dir.join("file_contexts");
+        std::fs::write(&fc, FC).unwrap();
+        for encoding in [BinRaEncoding::Dense, BinRaEncoding::Sparse] {
+            let text = LabelFile::open(&fc).unwrap();
+            let archive = text.to_bin_ra_with(FC.as_bytes(), encoding).unwrap();
+            std::fs::write(crate::fcontext_bin_ra::candidate_path(&fc), archive).unwrap();
+            let loaded = LabelFile::builder()
+                .path(&fc)
+                .base_only(true)
+                .build()
+                .unwrap();
+            assert_eq!(
+                loaded.lookup("/var/log/x", 0).unwrap().raw(),
+                "u:object_r:var_t:s0"
+            );
+            let mut seen = Vec::new();
+            walk(&loaded.root, &mut seen, encoding == BinRaEncoding::Sparse);
+            assert_eq!(seen, [true; 3], "{encoding:?}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
