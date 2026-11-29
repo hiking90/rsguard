@@ -241,6 +241,12 @@ fn bin_ra_validate_rejects_fixture_without_text_fallback() {
 
 // ---- validate_with: a check instead of the kernel's -------------------
 
+// `mode_t` is `u16` on 32-bit bionic and `u32` elsewhere.
+#[allow(clippy::unnecessary_cast)]
+const S_IFDIR: u32 = libc::S_IFDIR as u32;
+#[allow(clippy::unnecessary_cast)]
+const S_IFREG: u32 = libc::S_IFREG as u32;
+
 /// A check that replaces `dir_t` with `etc_t`, rejects `blk_t` when
 /// `reject` is set, keeps the rest, and counts its calls.
 fn rewrite_check(
@@ -278,9 +284,9 @@ fn validate_with_replaces_contexts_in_every_format() {
             8,
             "{what}: one call per context"
         );
-        let dir_spec = label.lookup("/test/dir", libc::S_IFDIR).expect(what);
+        let dir_spec = label.lookup("/test/dir", S_IFDIR).expect(what);
         assert_eq!(dir_spec.raw(), "system_u:object_r:etc_t:s0", "{what}");
-        let reg_spec = label.lookup("/test/reg", libc::S_IFREG).expect(what);
+        let reg_spec = label.lookup("/test/reg", S_IFREG).expect(what);
         assert_eq!(reg_spec.raw(), "system_u:object_r:reg_t:s0", "{what}");
     };
     for (what, path) in [("text", &text), (".bin.ra", &fc)] {
