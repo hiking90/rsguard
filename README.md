@@ -35,6 +35,7 @@ library.
 | `trans` | `setrans_client.c` (`mcstransd` translation and colors) |
 | `seusers` | `getseuserbyname` (with `%group` lines and `REQUIRESEUSERS`), `getseuser` |
 | `policy_files` | `is_context_customizable`, `selinux_check_securetty_context`, `get_default_type`, `matchmediacon` |
+| `PolicyRoot`, `SelinuxPaths` | `selinux_policy_root`, `selinux_getpolicytype`, the `selinux_*_path` family; `PolicyRoot::at` builds the root `selinux_set_policy_root` sets, as a value |
 
 `LabelFile` reads text `file_contexts` with its `.local` / `.homedirs`
 overlays and `.subs` tables, compiled `file_contexts.bin` (v5 and v6;

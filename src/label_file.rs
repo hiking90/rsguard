@@ -2801,9 +2801,10 @@ type SubsTable = Vec<(PathBuf, PathBuf)>;
 /// and load the `*.subs_dist` / `*.subs` tables. The result always
 /// holds at least one path.
 ///
-/// On Linux the default is the policy's `file_contexts` with the
-/// policy-wide subs tables; given paths each bring their own sibling
-/// subs tables, as AOSP's libselinux reads them on non-Android builds.
+/// On Linux the default is the system policy root's `file_contexts`
+/// with its policy-wide subs tables; given paths each bring their own
+/// sibling subs tables, as AOSP's libselinux reads them on non-Android
+/// builds. Neither needs SELinux to be enabled, as in libselinux.
 #[cfg(not(target_os = "android"))]
 fn resolve_default_paths_and_subs(
     paths: Vec<PathBuf>,
@@ -2812,7 +2813,7 @@ fn resolve_default_paths_and_subs(
     let mut dist_subs = SubsTable::new();
     let mut subs = SubsTable::new();
     if paths.is_empty() {
-        let config = crate::init::Selinux::as_self()?.paths();
+        let config = crate::PolicyRoot::system().paths();
         subs_init(config.file_context_subs_dist(), digest, &mut dist_subs)?;
         subs_init(config.file_context_subs(), digest, &mut subs)?;
         return Ok((vec![config.file_context().to_owned()], dist_subs, subs));

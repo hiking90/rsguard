@@ -47,14 +47,32 @@ pub(crate) enum FilePathIndex {
     OpenrcContexts = 29,
 }
 
-#[derive(Debug)]
-pub struct Config {
-    /// `[setype]` line from `/etc/selinux/config`, or
-    /// `DEFAULT_POLICY_TYPE` ("targeted") when the file is absent.
+/// A policy root directory (`/etc/selinux/<type>`) and the paths of the
+/// configuration files below it, as libselinux's `selinux_*_path`
+/// functions give them.
+///
+/// [`system`](Self::system) is the one `/etc/selinux/config` names,
+/// which every lookup that takes no root uses. [`at`](Self::at) and
+/// [`under`](Self::under) build another one, for a chroot, an image or
+/// a policy store, without changing what other lookups read; libselinux
+/// changes its process-wide root instead (`selinux_set_policy_root`).
+///
+/// ```no_run
+/// use rsguard::{LabelFile, PolicyRoot};
+///
+/// // The file_contexts of an image mounted at /mnt/image.
+/// let root = PolicyRoot::under("/mnt/image");
+/// let label = LabelFile::open(root.paths().file_context())?;
+/// # Ok::<(), rsguard::Error>(())
+/// ```
+#[derive(Debug, Clone)]
+pub struct PolicyRoot {
+    /// `SELINUXTYPE`, or `DEFAULT_POLICY_TYPE` ("targeted") when the
+    /// config says nothing; for [`PolicyRoot::at`], the last component.
     policy_type: String,
-    /// `[enforce_mode]` line from `/etc/selinux/config`.
+    /// `SELINUX` from the config.
     enforce_mode: String,
-    /// `[policy_root]` (typically `/etc/selinux/<setype>`).
+    /// The policy root directory.
     policy_root: PathBuf,
     /// Resolved policy-relative paths indexed by `FilePathIndex`.
     file_paths: Vec<PathBuf>,
@@ -149,35 +167,40 @@ impl Settings {
     }
 }
 
-impl Config {
-    pub fn path(&self, idx: FilePathIndex) -> &Path {
+impl PolicyRoot {
+    pub(crate) fn path(&self, idx: FilePathIndex) -> &Path {
         self.file_paths[idx as usize].as_path()
     }
 
-    /// `SELINUXTYPE` from `/etc/selinux/config`, or
-    /// `DEFAULT_POLICY_TYPE` ("targeted") when the file is absent.
+    /// `SELINUXTYPE` from the config, or `"targeted"` when it names
+    /// none. For [`at`](Self::at), the directory's last component.
     pub fn policy_type(&self) -> &str {
         &self.policy_type
     }
 
-    /// `SELINUX` mode word from `/etc/selinux/config`
-    /// (`"enforcing"`, `"permissive"`, `"disabled"`), or an empty
-    /// string when the file is absent.
+    /// `SELINUX` mode word from the config (`"enforcing"`,
+    /// `"permissive"`, `"disabled"`), or an empty string when it names
+    /// none. Always empty for [`at`](Self::at).
     pub fn enforce_mode(&self) -> &str {
         &self.enforce_mode
     }
 
-    /// `/etc/selinux/<setype>` — the on-disk root of the loaded policy.
-    pub fn policy_root(&self) -> &Path {
+    /// The policy root directory, typically `/etc/selinux/<type>`.
+    pub fn dir(&self) -> &Path {
         self.policy_root.as_path()
     }
 
-    /// `REQUIRESEUSERS` from `/etc/selinux/config`: whether
+    /// `REQUIRESEUSERS` from the config: whether
     /// [`getseuserbyname`](crate::getseuserbyname) fails instead of
     /// mapping a user to itself when no seusers line applies. Off when
-    /// the file or the key is absent.
+    /// the config or the key is absent, and for [`at`](Self::at).
     pub fn require_seusers(&self) -> bool {
         self.require_seusers
+    }
+
+    /// The paths of the files below this root.
+    pub fn paths(&self) -> crate::path::SelinuxPaths<'_> {
+        crate::path::SelinuxPaths::from_config(self)
     }
 
     /// libselinux's compile-time fallback when `SELINUXTYPE` is
@@ -187,38 +210,34 @@ impl Config {
     /// running policy.
     const DEFAULT_POLICY_TYPE: &'static str = "targeted";
 
-    /// Load `/etc/selinux/config` and derive every policy-relative
-    /// path. Missing config / missing `SELINUXTYPE` no longer panic:
-    /// they fall back to `DEFAULT_POLICY_TYPE` so downstream `path::*`
-    /// callers receive well-known paths (matching libselinux's
-    /// `selinux_*_path()` family), even when SELinux isn't actually
-    /// installed. Actual policy presence is gated separately by
-    /// `Selinux::as_self`.
-    ///
-    /// Result is cached process-wide via `OnceLock<Result<...>>`.
-    pub fn as_self() -> Result<&'static Self> {
-        static INSTANCE: OnceLock<Result<Config>> = OnceLock::new();
-        INSTANCE
-            .get_or_init(Self::load)
-            .as_ref()
-            .map_err(Clone::clone)
+    /// The root `/etc/selinux/config` names, read once per process.
+    /// A missing or unreadable config, or one without `SELINUXTYPE`,
+    /// gives `/etc/selinux/targeted`, as in libselinux. SELinux need
+    /// not be enabled.
+    pub fn system() -> &'static PolicyRoot {
+        static INSTANCE: OnceLock<PolicyRoot> = OnceLock::new();
+        INSTANCE.get_or_init(|| Self::under("/"))
     }
 
-    fn load() -> Result<Config> {
+    /// The root `<sysroot>/etc/selinux/config` names, under `sysroot`:
+    /// `<sysroot>/etc/selinux/<type>`. For a chroot or an image; the
+    /// config is read as [`system`](Self::system) reads its own, and
+    /// libselinux has no counterpart.
+    pub fn under(sysroot: impl AsRef<Path>) -> PolicyRoot {
+        let sysroot = sysroot.as_ref();
+        let selinux_dir = sysroot.join(SELINUXDIR.trim_start_matches('/'));
+        let config = sysroot.join(SELINUXCONFIG.trim_start_matches('/'));
         // As in libselinux, a config that cannot be opened or read leaves
         // the defaults: `init_selinux_config` ignores a failed `fopen`,
         // and a `getline` error only ends its loop.
-        let settings = match std::fs::read(SELINUXCONFIG) {
+        let settings = match std::fs::read(&config) {
             Ok(data) => Settings::parse(&data),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                log::debug!(
-                    "Config: {} missing, using DEFAULT_POLICY_TYPE",
-                    SELINUXCONFIG
-                );
+                log::debug!("{} missing, using the defaults", config.display());
                 Settings::default()
             }
             Err(e) => {
-                log::warn!("Config: cannot read {SELINUXCONFIG} ({e}), using the defaults");
+                log::warn!("cannot read {} ({e}), using the defaults", config.display());
                 Settings::default()
             }
         };
@@ -227,13 +246,44 @@ impl Config {
             enforce_mode,
             require_seusers,
         } = settings;
-
         if policy_type.is_empty() {
             policy_type = Self::DEFAULT_POLICY_TYPE.to_owned();
         }
+        // Concatenated, as libselinux's `%s%s` does: `Path::join` would
+        // let an absolute type replace the directory. A type with `..`
+        // leaves the directory in both.
+        let mut policy_root = selinux_dir.into_os_string();
+        policy_root.push("/");
+        policy_root.push(&policy_type);
+        let policy_root = PathBuf::from(policy_root);
+        Self::with_root(policy_root, policy_type, enforce_mode, require_seusers)
+    }
 
-        let policy_root = PathBuf::from(format!("{}/{}", SELINUXDIR, policy_type));
+    /// The policy root `dir`, as libselinux's `selinux_set_policy_root`
+    /// sets it: the type is the last component of `dir`, and no config
+    /// is read, so [`enforce_mode`](Self::enforce_mode) is empty and
+    /// [`require_seusers`](Self::require_seusers) off. Fails when `dir`
+    /// has no last component (`/`, or a path ending in `..`), where
+    /// libselinux fails a path without `/`.
+    pub fn at(dir: impl Into<PathBuf>) -> Result<PolicyRoot> {
+        let dir = dir.into();
+        let Some(policy_type) = dir.file_name() else {
+            return Err(Error::from_io_path(
+                "PolicyRoot::at",
+                &dir,
+                std::io::ErrorKind::InvalidInput.into(),
+            ));
+        };
+        let policy_type = policy_type.to_string_lossy().into_owned();
+        Ok(Self::with_root(dir, policy_type, String::new(), false))
+    }
 
+    fn with_root(
+        policy_root: PathBuf,
+        policy_type: String,
+        enforce_mode: String,
+        require_seusers: bool,
+    ) -> PolicyRoot {
         // Each row: (index, path components relative to policy_root). The
         // table mirrors libselinux's `selinux_*_path()` family one-to-one
         // — adding a new path-kind here means adding one row, not another
@@ -332,11 +382,7 @@ impl Config {
             ),
         ];
 
-        if TABLE.len() != NEL {
-            return Err(Error::invalid_data(
-                "Config: FilePathIndex table size mismatch",
-            ));
-        }
+        const _: () = assert!(TABLE.len() == NEL);
 
         let mut file_paths = vec![PathBuf::new(); NEL];
         for &(idx, segments) in TABLE.iter() {
@@ -347,13 +393,13 @@ impl Config {
             file_paths[idx as usize] = p;
         }
 
-        Ok(Self {
+        Self {
             policy_type,
             enforce_mode,
             policy_root,
             file_paths,
             require_seusers,
-        })
+        }
     }
 }
 
@@ -398,7 +444,7 @@ mod tests {
     use super::*;
 
     /// True when `/etc/selinux/config` carries a `SELINUXTYPE=` line,
-    /// using the same tag match as `Config::load`.
+    /// using the same tag match as `Settings::parse`.
     fn config_file_sets_policy_type() -> bool {
         let Ok(content) = std::fs::read_to_string(SELINUXCONFIG) else {
             return false;
@@ -412,9 +458,7 @@ mod tests {
 
     #[test]
     fn test_config() {
-        let Ok(config) = Config::as_self() else {
-            return;
-        };
+        let config = PolicyRoot::system();
 
         // Without a `SELINUXTYPE=` line both sides fall back to a
         // compile-time default, and that default is distro-specific:
@@ -449,8 +493,73 @@ mod tests {
         }
 
         assert_eq!(
-            config.policy_root(),
+            config.dir(),
             selinux::policy::root_path().expect("root_path failed")
         );
+    }
+}
+
+#[cfg(test)]
+mod root_tests {
+    use super::*;
+
+    /// `at` takes the type from the last component, as
+    /// `selinux_set_policy_root` does, and reads no config.
+    #[test]
+    fn at_names_the_type_after_the_directory() {
+        let root = PolicyRoot::at("/srv/store/mls").unwrap();
+        assert_eq!(root.policy_type(), "mls");
+        assert_eq!(root.dir(), Path::new("/srv/store/mls"));
+        assert_eq!(root.enforce_mode(), "");
+        assert!(!root.require_seusers());
+        assert_eq!(
+            root.path(FilePathIndex::FileContexts),
+            Path::new("/srv/store/mls/contexts/files/file_contexts")
+        );
+        assert_eq!(
+            root.path(FilePathIndex::Seusers),
+            Path::new("/srv/store/mls/seusers")
+        );
+        // `Path` drops a trailing `/`; libselinux would take an empty type.
+        assert_eq!(PolicyRoot::at("/srv/mls/").unwrap().policy_type(), "mls");
+        assert!(PolicyRoot::at("/").is_err());
+        assert!(PolicyRoot::at("/srv/..").is_err());
+    }
+
+    /// `under` reads the sysroot's config and roots every path there.
+    #[test]
+    fn under_reads_the_sysroot_config() {
+        let sysroot = std::env::temp_dir().join(format!("rsguard-under-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&sysroot);
+        std::fs::create_dir_all(sysroot.join("etc/selinux")).unwrap();
+
+        // No config: the default type, under the sysroot.
+        let root = PolicyRoot::under(&sysroot);
+        assert_eq!(root.policy_type(), "targeted");
+        assert_eq!(root.dir(), sysroot.join("etc/selinux/targeted"));
+
+        std::fs::write(
+            sysroot.join("etc/selinux/config"),
+            "SELINUX=permissive\nSELINUXTYPE=mls\nREQUIRESEUSERS=1\n",
+        )
+        .unwrap();
+        let root = PolicyRoot::under(&sysroot);
+        assert_eq!(root.policy_type(), "mls");
+        assert_eq!(root.enforce_mode(), "permissive");
+        assert!(root.require_seusers());
+        assert_eq!(
+            root.paths().file_context(),
+            sysroot.join("etc/selinux/mls/contexts/files/file_contexts")
+        );
+
+        // An absolute type stays below etc/selinux, as libselinux's
+        // `%s%s` keeps it.
+        std::fs::write(sysroot.join("etc/selinux/config"), "SELINUXTYPE=/abs\n").unwrap();
+        let root = PolicyRoot::under(&sysroot);
+        assert!(
+            root.dir().starts_with(sysroot.join("etc/selinux")),
+            "{root:?}"
+        );
+        std::fs::remove_dir_all(&sysroot).unwrap();
     }
 }

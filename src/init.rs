@@ -217,12 +217,11 @@ impl Selinux {
     }
 
     /// `SELINUXTYPE` from `/etc/selinux/config`, or `"targeted"` when
-    /// the config file is absent. Cached at init time — cheap to call.
-    pub fn policy_type(&self) -> &str {
-        match crate::config::Config::as_self() {
-            Ok(c) => c.policy_type(),
-            Err(_) => "",
-        }
+    /// the config file is absent. [`PolicyRoot::system`]'s, read once.
+    ///
+    /// [`PolicyRoot::system`]: crate::PolicyRoot::system
+    pub fn policy_type(&self) -> &'static str {
+        crate::PolicyRoot::system().policy_type()
     }
 
     /// `SELINUX` mode word from `/etc/selinux/config`
@@ -230,21 +229,18 @@ impl Selinux {
     /// when the config file is absent. Distinct from
     /// [`is_enforcing`](Self::is_enforcing) which reads the kernel's
     /// live flag — this returns the *boot-time intent* recorded on disk.
-    pub fn enforce_mode(&self) -> &str {
-        match crate::config::Config::as_self() {
-            Ok(c) => c.enforce_mode(),
-            Err(_) => "",
-        }
+    pub fn enforce_mode(&self) -> &'static str {
+        crate::PolicyRoot::system().enforce_mode()
     }
 
-    /// `/etc/selinux/<setype>` — on-disk root of the loaded policy.
-    /// Use [`paths`](Self::paths) for the policy-relative file paths
+    /// `/etc/selinux/<setype>` — on-disk root of the loaded policy;
+    /// [`PolicyRoot::system`]'s [`dir`](crate::PolicyRoot::dir). Use
+    /// [`paths`](Self::paths) for the policy-relative file paths
     /// derived from this root.
-    pub fn policy_root(&self) -> &std::path::Path {
-        match crate::config::Config::as_self() {
-            Ok(c) => c.policy_root(),
-            Err(_) => std::path::Path::new(""),
-        }
+    ///
+    /// [`PolicyRoot::system`]: crate::PolicyRoot::system
+    pub fn policy_root(&self) -> &'static std::path::Path {
+        crate::PolicyRoot::system().dir()
     }
 
     /// Read `<mount>/enforce`. `Ok(true)` if the kernel reports

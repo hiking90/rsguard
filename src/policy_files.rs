@@ -34,7 +34,7 @@ use std::io::{self, BufRead, BufReader};
 use std::path::Path;
 use std::sync::{Arc, RwLock};
 
-use crate::config::Config;
+use crate::config::{FilePathIndex, PolicyRoot};
 use crate::errors::*;
 use crate::SecurityContext;
 
@@ -182,11 +182,7 @@ fn securetty_list(path: &Path) -> Result<Arc<Vec<String>>> {
 /// successful context-type extraction. `SecurityContext::is_customizable`
 /// is the public entry point.
 pub(crate) fn is_customizable_type(type_name: &str) -> Result<bool> {
-    let cfg = match Config::as_self() {
-        Ok(c) => c,
-        Err(_) => return Ok(false),
-    };
-    let list = customizable_list(cfg.path(crate::config::FilePathIndex::CustomizableTypes))?;
+    let list = customizable_list(PolicyRoot::system().path(FilePathIndex::CustomizableTypes))?;
     Ok(list.iter().any(|t| t == type_name))
 }
 
@@ -195,11 +191,7 @@ pub(crate) fn is_customizable_type(type_name: &str) -> Result<bool> {
 /// `selinux_check_securetty_context` after type extraction.
 /// `SecurityContext::check_securetty` is the public entry point.
 pub(crate) fn is_securetty_type(type_name: &str) -> Result<bool> {
-    let cfg = match Config::as_self() {
-        Ok(c) => c,
-        Err(_) => return Ok(false),
-    };
-    let list = securetty_list(cfg.path(crate::config::FilePathIndex::SecurettyTypes))?;
+    let list = securetty_list(PolicyRoot::system().path(FilePathIndex::SecurettyTypes))?;
     Ok(list.iter().any(|t| t == type_name))
 }
 
@@ -210,11 +202,7 @@ pub(crate) fn is_securetty_type(type_name: &str) -> Result<bool> {
 ///
 /// Equivalent to libselinux's `get_default_type`.
 pub fn default_type_for_role(role: &str) -> Result<Option<String>> {
-    let cfg = match Config::as_self() {
-        Ok(c) => c,
-        Err(_) => return Ok(None),
-    };
-    default_type_for_role_in(cfg.path(crate::config::FilePathIndex::DefaultType), role)
+    default_type_for_role_in(PolicyRoot::system().path(FilePathIndex::DefaultType), role)
 }
 
 fn default_type_for_role_in(path: &Path, role: &str) -> Result<Option<String>> {
@@ -244,11 +232,10 @@ fn default_type_for_role_in(path: &Path, role: &str) -> Result<Option<String>> {
 /// Returns `Ok(None)` when the file is missing or no entry matches.
 /// Equivalent to libselinux's `matchmediacon`.
 pub fn context_for_media(media: &str) -> Result<Option<SecurityContext>> {
-    let cfg = match Config::as_self() {
-        Ok(c) => c,
-        Err(_) => return Ok(None),
-    };
-    context_for_media_in(cfg.path(crate::config::FilePathIndex::MediaContexts), media)
+    context_for_media_in(
+        PolicyRoot::system().path(FilePathIndex::MediaContexts),
+        media,
+    )
 }
 
 fn context_for_media_in(path: &Path, media: &str) -> Result<Option<SecurityContext>> {
