@@ -30,7 +30,7 @@ library.
 | `procattr` | `ProcAttr::get`/`set` for the `get*con`/`set*con` family (exec, fscreate, keycreate, sockcreate, …), `getpidcon`, `getprevcon`, `getpidprevcon`, `setexecfilecon` |
 | `getpeercon` | `getpeercon` |
 | `check` | `security_check_context`, `security_canonicalize_context` |
-| `booleans` | `security_get_boolean_*`, `security_set_boolean*`, `security_commit_booleans` |
+| `booleans` | `security_get_boolean_*`, `security_set_boolean*`, `security_commit_booleans`, `selinux_boolean_sub` |
 | `stringrep` | `string_to_security_class`, `security_av_string` and friends |
 | `trans` | `setrans_client.c` (`mcstransd` translation and colors) |
 | `seusers` | `getseuserbyname` (with `%group` lines and `REQUIRESEUSERS`), `getseuser` |
@@ -158,12 +158,13 @@ items separated by commas).
 - A file on a read-only filesystem is skipped with an info line, as in
   libselinux 3.11, on Android too.
 - A policy root other than the system's is a value (`PolicyRoot::at`,
-  `PolicyRoot::under`) passed to `LabelFileBuilder::policy_root` and
-  `RestoreconRun::policy_root`; libselinux's `selinux_set_policy_root`
-  and `selinux_reset_config` change the root of the whole process, and
-  are not provided. The other lookups (context lists, seusers,
-  `securetty_types`, media, default type, boolean subs, x and db
-  contexts) read the system's root only. `PolicyRoot::at` takes the
+  `PolicyRoot::under`) passed to `LabelFileBuilder::policy_root`,
+  `RestoreconRun::policy_root` and `XContexts`/`DbContexts::open_in`,
+  or asked directly: `PolicyRoot` has the context list, seusers,
+  `customizable_types`, `securetty_types`, media, default type and
+  boolean subs lookups, reading its own files. libselinux's
+  `selinux_set_policy_root` and `selinux_reset_config` change the root
+  of the whole process, and are not provided. `PolicyRoot::at` takes the
   type from the last component as libselinux does, but reads no config,
   so `REQUIRESEUSERS` is off; libselinux keeps the value of the config
   it read before. `selinux_*_path` and the default `file_contexts` do

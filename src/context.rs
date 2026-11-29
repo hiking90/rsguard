@@ -509,15 +509,21 @@ impl SecurityContext {
     /// is tried, also as in libselinux. `Err` only when the failsafe
     /// context fails too.
     pub fn ordered_contexts_for_se_user(&self, linux_user: &str) -> Result<Vec<Self>> {
-        self.ordered_contexts(linux_user, None)
+        self.ordered_contexts_in(crate::PolicyRoot::system(), linux_user, None)
     }
 
-    /// [`Self::ordered_contexts_for_se_user`], with `level` (a lookup
-    /// that names one) also applied to the failsafe context, as
-    /// libselinux 3.12 does (fb81f2f5).
-    fn ordered_contexts(&self, linux_user: &str, level: Option<&str>) -> Result<Vec<Self>> {
+    /// [`Self::ordered_contexts_for_se_user`] from the files of `root`,
+    /// with `level` (a lookup that names one) also applied to the
+    /// failsafe context, as libselinux 3.12 does (fb81f2f5). The
+    /// candidates are checked against the running policy either way.
+    pub(crate) fn ordered_contexts_in(
+        &self,
+        root: &crate::PolicyRoot,
+        linux_user: &str,
+        level: Option<&str>,
+    ) -> Result<Vec<Self>> {
         let selinux = Selinux::as_self()?;
-        let paths = selinux.paths();
+        let paths = root.paths();
         let mut reachable: Vec<String> = Vec::new();
 
         // A starting context that `context_new` rejects, or one without
@@ -569,11 +575,17 @@ impl SecurityContext {
     /// first one libselinux's ordering would prefer. Equivalent to
     /// libselinux's `get_default_context_with_role`.
     pub fn default_for_se_user_with_role(&self, linux_user: &str, role: &str) -> Result<Self> {
-        self.default_with_role(linux_user, role, None)
+        self.default_with_role_in(crate::PolicyRoot::system(), linux_user, role, None)
     }
 
-    fn default_with_role(&self, linux_user: &str, role: &str, level: Option<&str>) -> Result<Self> {
-        for ctx in self.ordered_contexts(linux_user, level)? {
+    pub(crate) fn default_with_role_in(
+        &self,
+        root: &crate::PolicyRoot,
+        linux_user: &str,
+        role: &str,
+        level: Option<&str>,
+    ) -> Result<Self> {
+        for ctx in self.ordered_contexts_in(root, linux_user, level)? {
             if ctx.role().is_ok_and(|r| r == role) {
                 return Ok(ctx);
             }
@@ -596,8 +608,12 @@ impl SecurityContext {
         role: &str,
         level: &str,
     ) -> Result<Self> {
-        self.with_range(level)?
-            .default_with_role(linux_user, role, Some(level))
+        self.with_range(level)?.default_with_role_in(
+            crate::PolicyRoot::system(),
+            linux_user,
+            role,
+            Some(level),
+        )
     }
 
     /// [`Self::ordered_contexts_for_se_user`] with the MLS level of
@@ -615,8 +631,11 @@ impl SecurityContext {
         linux_user: &str,
         level: &str,
     ) -> Result<Vec<Self>> {
-        self.with_range(level)?
-            .ordered_contexts(linux_user, Some(level))
+        self.with_range(level)?.ordered_contexts_in(
+            crate::PolicyRoot::system(),
+            linux_user,
+            Some(level),
+        )
     }
 
     /// The first context of
