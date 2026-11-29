@@ -17,7 +17,6 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::fs::{metadata, File, Metadata};
-use std::io::{BufRead, BufReader};
 use std::sync::Arc;
 // `Read` is only used by `subs_init`, which is itself
 // `#[cfg(not(target_os = "android"))]`.
@@ -79,17 +78,19 @@ impl FileKind {
     /// `Option` (mode strings come from a closed set, so absence ==
     /// "no recognized prefix").
     pub fn from_mode_str(mode: &str) -> Option<Self> {
-        if mode.chars().nth(0) != Some('-') || mode.len() < 2 {
+        // Exactly two bytes, as libselinux's `string_to_file_kind`
+        // checks `mode[2] == '\0'`: `-dx` is not `-d`.
+        let &[b'-', kind] = mode.as_bytes() else {
             return None;
-        }
-        match mode.chars().nth(1) {
-            Some('d') => Some(Self::Directory),
-            Some('b') => Some(Self::BlockDevice),
-            Some('c') => Some(Self::CharDevice),
-            Some('s') => Some(Self::Socket),
-            Some('l') => Some(Self::Symlink),
-            Some('p') => Some(Self::Fifo),
-            Some('-') => Some(Self::Regular),
+        };
+        match kind {
+            b'd' => Some(Self::Directory),
+            b'b' => Some(Self::BlockDevice),
+            b'c' => Some(Self::CharDevice),
+            b's' => Some(Self::Socket),
+            b'l' => Some(Self::Symlink),
+            b'p' => Some(Self::Fifo),
+            b'-' => Some(Self::Regular),
             _ => None,
         }
     }
@@ -1649,23 +1650,15 @@ impl LabelFile {
             }
         }
 
-        let reader = BufReader::new(buf);
-
-        for (idx, line) in reader.lines().enumerate() {
-            let line =
-                line.map_err(|e| Error::from_io_path("process_text::BufReader::lines", path, e))?;
+        for (idx, line) in buf.split(|&b| b == b'\n').enumerate() {
             let lineno = idx + 1; // 1-based for diagnostics
-
-            // Skip blank lines and `# ...` comments. libselinux's
-            // process_line() applies the same rule. Without this the
-            // parser would treat every comment as a malformed spec
-            // and refuse the entire file.
-            let trimmed = line.trim_start();
-            if trimmed.is_empty() || trimmed.starts_with('#') {
+            let Some(entries) = spec_fields(line).map_err(|e| {
+                log::error!("{}: line {lineno} error due to: {e}", path.display());
+                Error::invalid_data("process_text: invalid UTF-8 in a spec field.")
+            })?
+            else {
                 continue;
-            }
-
-            let entries = line.split_whitespace().collect::<Vec<&str>>();
+            };
 
             if entries.len() < 2 {
                 return Err(Error::invalid_data(
@@ -1676,12 +1669,15 @@ impl LabelFile {
             let (file_kind, context) = if entries.len() == 2 {
                 (FileKind::All, entries[1])
             } else {
-                let file_kind = match FileKind::from_mode_str(entries[1]) {
-                    Some(kind) => kind,
-                    None => {
-                        log::warn!("process_text: invalid file kind in line: {}", line);
-                        continue;
-                    }
+                // An unknown file kind fails the whole load, as in
+                // libselinux's `process_line` and AOSP's.
+                let Some(file_kind) = FileKind::from_mode_str(entries[1]) else {
+                    log::error!(
+                        "{}: line {lineno} has invalid file type {}",
+                        path.display(),
+                        entries[1]
+                    );
+                    return Err(Error::invalid_data("process_text: invalid file kind."));
                 };
                 (file_kind, entries[2])
             };
@@ -3107,6 +3103,38 @@ fn parse_subs(buffer: &[u8], subs: &mut Vec<(PathBuf, PathBuf)>) {
         ));
     }
     subs[first..].reverse();
+}
+
+/// `isspace` in the C locale: space, `\t`, `\n`, `\v`, `\f` and `\r`.
+/// Unlike [`u8::is_ascii_whitespace`] it includes `\v`.
+fn is_c_space(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r')
+}
+
+/// The first three fields of a text `file_contexts` line, as
+/// libselinux 3.12's `read_spec_entries` reads them; `Ok(None)` for a
+/// blank line or a comment.
+///
+/// The line ends at its first NUL byte, since libselinux handles it as
+/// a C string. Fields are split on [`is_c_space`] bytes. A comment or
+/// blank line is skipped before any field is checked, and only the
+/// three fields read must be UTF-8 (bc9969fc): a comment, or a fourth
+/// field, may hold any bytes.
+fn spec_fields(line: &[u8]) -> std::result::Result<Option<Vec<&str>>, std::str::Utf8Error> {
+    let line = line.split(|&b| b == 0).next().unwrap_or_default();
+    let mut fields = line.split(|&b| is_c_space(b)).filter(|f| !f.is_empty());
+    let Some(first) = fields.next() else {
+        return Ok(None);
+    };
+    if first.starts_with(b"#") {
+        return Ok(None);
+    }
+    std::iter::once(first)
+        .chain(fields)
+        .take(3)
+        .map(std::str::from_utf8)
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map(Some)
 }
 
 /// `path` with `.<suffix>` appended, as libselinux's `rolling_append`
@@ -4547,6 +4575,73 @@ mod tests {
         // One byte under the limit still loads.
         let ok = format!("/{}\tsystem_u:object_r:etc_t:s0\n", &long[2..]);
         assert_eq!(LabelFile::from_bytes(ok.as_bytes()).unwrap().num_specs(), 1);
+    }
+
+    /// Lines are read as libselinux 3.12's `read_spec_entries` reads
+    /// them (bc9969fc): only the three fields read must be UTF-8, fields
+    /// are split on C `isspace` bytes, and a NUL ends the line.
+    #[test]
+    fn spec_fields_are_read_as_libselinux_3_12_does() {
+        const CTX: &str = "system_u:object_r:etc_t:s0";
+        let load = |body: &[u8]| LabelFile::from_bytes(body);
+        let load_err = |body: &[u8], why: &str| match load(body) {
+            Ok(_) => panic!("{why}: {:?} loaded", String::from_utf8_lossy(body)),
+            Err(e) => e.to_string(),
+        };
+
+        // A comment, a blank line and a fourth field may hold any bytes.
+        let lf = load(b"# \xff\xfe\n \t\n/a -- system_u:object_r:etc_t:s0 \xff\n").unwrap();
+        assert_eq!(lf.num_specs(), 1);
+        assert_eq!(lf.lookup("/a", 0).unwrap().raw(), CTX);
+
+        // Bytes that are not UTF-8 in one of the three fields fail the
+        // load, in whichever field they are.
+        for body in [
+            &b"/\xff system_u:object_r:etc_t:s0\n"[..],
+            b"/a -\xff system_u:object_r:etc_t:s0\n",
+            b"/a system_u:object_r:etc_\xc0\xaf:s0\n",
+            b"/a system_u:object_r:etc_\xed\xa0\x80:s0\n",
+        ] {
+            let err = load_err(body, "invalid UTF-8 in a field");
+            assert!(err.contains("UTF-8"), "got {err}");
+        }
+
+        // UTF-8 in a field is kept, and U+3000 (Unicode whitespace, not
+        // C `isspace`) stays inside it.
+        let lf = load("/opt/a\u{3000}b system_u:object_r:etc_t:s0\n".as_bytes()).unwrap();
+        assert_eq!(lf.lookup("/opt/a\u{3000}b", 0).unwrap().raw(), CTX);
+
+        // `\v` and `\f` separate fields; `\r` before the newline is space.
+        let lf = load(b"/a\x0b--\x0csystem_u:object_r:etc_t:s0\r\n").unwrap();
+        let rec = lf.lookup("/a", crate::stringrep::S_IFREG).unwrap();
+        assert_eq!(rec.raw(), CTX);
+
+        // A NUL ends the line: what follows it is not read.
+        let lf = load(b"/a system_u:object_r:etc_t:s0\0 \xff junk\n").unwrap();
+        assert_eq!(lf.lookup("/a", 0).unwrap().raw(), CTX);
+        let err = load_err(b"/a\0 system_u:object_r:etc_t:s0\n", "one field left");
+        assert!(err.contains("not enough entries"), "got {err}");
+    }
+
+    /// A file kind that libselinux's `string_to_file_kind` does not know
+    /// fails the whole load, as its `process_line` does; the marker must
+    /// be exactly two bytes.
+    #[test]
+    fn an_invalid_file_kind_fails_the_load() {
+        assert_eq!(FileKind::from_mode_str("-d"), Some(FileKind::Directory));
+        assert_eq!(FileKind::from_mode_str("--"), Some(FileKind::Regular));
+        for bad in ["-dx", "-x", "d", "-", "", "-é"] {
+            assert_eq!(FileKind::from_mode_str(bad), None, "{bad:?}");
+        }
+        for body in [
+            "/a system_u:object_r:etc_t:s0\n/b -x system_u:object_r:etc_t:s0\n",
+            "/a -dx system_u:object_r:etc_t:s0\n",
+        ] {
+            match LabelFile::from_bytes(body.as_bytes()) {
+                Ok(_) => panic!("{body:?} loaded"),
+                Err(e) => assert!(e.to_string().contains("file kind"), "got {e}"),
+            }
+        }
     }
 
     #[test]
