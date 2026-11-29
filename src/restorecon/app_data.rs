@@ -41,8 +41,14 @@ pub(crate) enum Rules {
     /// Android 14: `<N>` is read with `strtoul` and must be at most
     /// 1000.
     Android14,
-    /// Android 15 and later: also `/data/storage_area/<N>/<pkg>`. Built
-    /// without `RELEASE_SELINUX_DATA_DATA_IGNORE`.
+    /// Android 15 and later: also `/data/storage_area/<N>/<pkg>`.
+    ///
+    /// `/data/data` is walked, as in a build without
+    /// `RELEASE_SELINUX_DATA_DATA_IGNORE`. The API 36 emulator image is
+    /// built with it and does not descend into `/data/data`; the labels
+    /// are the same, since every path below it is a package path. Only
+    /// a walk started at `/data/data` differs: AOSP writes no
+    /// `security.sehash` on it.
     Android15,
 }
 

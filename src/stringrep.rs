@@ -252,6 +252,9 @@ struct ClassCache {
 static DISCOVER_CLASS_CACHE: OnceLock<Published<ClassCache>> = OnceLock::new();
 
 thread_local! {
+    // clippy 0.1.100 reports this already `const` initializer on Android
+    // targets only; 0.1.85 does not.
+    #[allow(clippy::missing_const_for_thread_local)]
     static CLASS_CACHE_COPY: LocalCopy<ClassCache> = const { RefCell::new(None) };
 }
 

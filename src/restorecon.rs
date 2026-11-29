@@ -205,15 +205,11 @@ impl Default for SehashInput {
 /// The value of the system property `name`, empty when it is unset.
 #[cfg(target_os = "android")]
 fn system_property(name: &CStr) -> String {
-    let mut buf = [0 as std::ffi::c_char; libc::PROP_VALUE_MAX as usize];
+    let mut buf = [0u8; libc::PROP_VALUE_MAX as usize];
     // SAFETY: `name` is NUL-terminated and `buf` holds
     // PROP_VALUE_MAX bytes, the most the call writes.
-    let n = unsafe { libc::__system_property_get(name.as_ptr(), buf.as_mut_ptr()) };
-    let bytes = buf[..n.clamp(0, libc::PROP_VALUE_MAX) as usize]
-        .iter()
-        .map(|&c| c as u8)
-        .collect::<Vec<u8>>();
-    String::from_utf8_lossy(&bytes).into_owned()
+    let n = unsafe { libc::__system_property_get(name.as_ptr(), buf.as_mut_ptr().cast()) };
+    String::from_utf8_lossy(&buf[..n.clamp(0, libc::PROP_VALUE_MAX) as usize]).into_owned()
 }
 
 /// The [`SehashInput`] of the device's init; see [`SehashInput`].
