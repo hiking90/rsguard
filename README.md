@@ -206,6 +206,10 @@ items separated by commas).
   - a `file_contexts` regex matches the whole path as `^(?:re)$`
     (3.11 and earlier compiled `^re$`, so `/a|/b` also matched `/abc`
     and `/x/b`);
+  - the first three fields of a `file_contexts` line may hold UTF-8
+    (3.11 and earlier accepted only ASCII); a comment or a later field
+    may hold any bytes, and fields are split on C `isspace` bytes, so
+    a Unicode space stays inside a field;
   - any number of input files may be loaded (3.11 and earlier failed
     past eight when a digest was requested; rsguard always keeps one);
   - `getseuser` skips the `logins/` file for a user name that starts
