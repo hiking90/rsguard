@@ -1788,7 +1788,20 @@ fn relabel_to(
         return Ok(());
     }
 
-    target.set_label(&ctx)?;
+    match target.set_label(&ctx) {
+        Ok(()) => {}
+        // As libselinux 3.11 (fd411d50): a read-only filesystem is not
+        // an error.
+        Err(e) if e.errno() == Some(rustix::io::Errno::ROFS) => {
+            log::info!(
+                "Read only filesystem, relabel not possible: {}",
+                logical.display()
+            );
+            stats.skipped += 1;
+            return Ok(());
+        }
+        Err(e) => return Err(e),
+    }
     stats.changed += 1;
     if opts.verbose {
         log::info!(
