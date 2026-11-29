@@ -102,7 +102,10 @@ println!("{:?}", props.lookup("ro.build.fingerprint"));
   platform's restorecon means by it: the whole spec context on Linux,
   ignoring `security.sehash` on Android. Unlike restorecon(8), which
   uses `security.sehash` only with `-D` or `-I`, it reads and writes it
-  by default; `-X` (or `-I`) ignores it and `-W` leaves it unwritten;
+  by default; `-X` (or `-I`) ignores it and `-W` leaves it unwritten.
+  On Linux, `-P <dir>` takes the policy from another policy root, as
+  `matchpathcon -P` does, and `--root <sysroot>` relabels the tree
+  under a sysroot with the policy its `etc/selinux/config` names;
 - `rsrestorecon_xattr`, which lists and removes `security.sehash`
   with the options and output of `restorecon_xattr(8)`;
 - `rsfcontext_compile`, which writes the `.bin.ra` archive that
@@ -154,6 +157,17 @@ items separated by commas).
   it.
 - A file on a read-only filesystem is skipped with an info line, as in
   libselinux 3.11, on Android too.
+- A policy root other than the system's is a value (`PolicyRoot::at`,
+  `PolicyRoot::under`) passed to `LabelFileBuilder::policy_root` and
+  `RestoreconRun::policy_root`; libselinux's `selinux_set_policy_root`
+  and `selinux_reset_config` change the root of the whole process, and
+  are not provided. The other lookups (context lists, seusers,
+  `securetty_types`, media, default type, boolean subs, x and db
+  contexts) read the system's root only. `PolicyRoot::at` takes the
+  type from the last component as libselinux does, but reads no config,
+  so `REQUIRESEUSERS` is off; libselinux keeps the value of the config
+  it read before. `selinux_*_path` and the default `file_contexts` do
+  not need SELinux to be enabled, as in libselinux.
 - restorecon's log lines name the path the policy is asked about; with
   `alternative_root`, libselinux names the path with the root in front.
 - When the newest of `file_contexts` / `file_contexts.bin` fails to parse

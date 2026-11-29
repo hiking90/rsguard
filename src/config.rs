@@ -60,9 +60,9 @@ pub(crate) enum FilePathIndex {
 /// ```no_run
 /// use rsguard::{LabelFile, PolicyRoot};
 ///
-/// // The file_contexts of an image mounted at /mnt/image.
+/// // The policy of an image mounted at /mnt/image.
 /// let root = PolicyRoot::under("/mnt/image");
-/// let label = LabelFile::open(root.paths().file_context())?;
+/// let label = LabelFile::builder().policy_root(&root).build()?;
 /// # Ok::<(), rsguard::Error>(())
 /// ```
 #[derive(Debug, Clone)]

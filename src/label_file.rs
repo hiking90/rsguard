@@ -830,6 +830,9 @@ pub struct LabelFileBuilder {
     subset: Option<String>,
     base_only: bool,
     validate: bool,
+    /// Where the default paths come from; `None` is
+    /// [`PolicyRoot::system`](crate::PolicyRoot::system).
+    policy_root: Option<crate::PolicyRoot>,
 }
 
 /// Most `file_contexts` paths one [`LabelFile`] loads. Each path, and
@@ -859,6 +862,20 @@ impl LabelFileBuilder {
     /// on Android.
     pub fn paths<P: AsRef<Path>, I: IntoIterator<Item = P>>(mut self, paths: I) -> Self {
         self.paths = paths.into_iter().map(|p| p.as_ref().to_owned()).collect();
+        self
+    }
+
+    /// Without [`paths`](Self::paths), load the `file_contexts` of
+    /// `root`, with its `.subs_dist` and `.subs`, instead of those of
+    /// [`PolicyRoot::system`](crate::PolicyRoot::system). libselinux's
+    /// `selinux_set_policy_root` changes the same default for the whole
+    /// process.
+    ///
+    /// Linux only: on Android the default files are the partitions'
+    /// ([`ContextKind::File`](crate::android_contexts::ContextKind::File)).
+    #[cfg(not(target_os = "android"))]
+    pub fn policy_root(mut self, root: &crate::PolicyRoot) -> Self {
+        self.policy_root = Some(root.clone());
         self
     }
 
@@ -899,7 +916,13 @@ impl LabelFileBuilder {
     /// `file_contexts` propagate as [`Error::Io`] /
     /// [`Error::InvalidData`].
     pub fn build(self) -> Result<LabelFile> {
-        LabelFile::load(self.paths, self.subset, self.base_only, self.validate)
+        LabelFile::load(
+            self.paths,
+            self.policy_root.as_ref(),
+            self.subset,
+            self.base_only,
+            self.validate,
+        )
     }
 
     /// Load the specs from `data` instead of from a file. `data` is read
@@ -1005,6 +1028,7 @@ impl LabelFile {
 
     fn load(
         paths: Vec<PathBuf>,
+        policy_root: Option<&crate::PolicyRoot>,
         subset: Option<String>,
         baseonly: bool,
         validating: bool,
@@ -1016,7 +1040,8 @@ impl LabelFile {
         }
         let prefix = subset;
         let mut digest = Digest::default();
-        let (paths, dist_subs, subs) = resolve_default_paths_and_subs(paths, &mut digest)?;
+        let (paths, dist_subs, subs) =
+            resolve_default_paths_and_subs(paths, policy_root, &mut digest)?;
 
         let mut thiz = Self::empty(paths.clone(), dist_subs, subs, validating);
 
@@ -2801,19 +2826,23 @@ type SubsTable = Vec<(PathBuf, PathBuf)>;
 /// and load the `*.subs_dist` / `*.subs` tables. The result always
 /// holds at least one path.
 ///
-/// On Linux the default is the system policy root's `file_contexts`
-/// with its policy-wide subs tables; given paths each bring their own
-/// sibling subs tables, as AOSP's libselinux reads them on non-Android
-/// builds. Neither needs SELinux to be enabled, as in libselinux.
+/// On Linux the default is the `file_contexts` of `policy_root` (the
+/// system's when `None`) with its policy-wide subs tables; given paths
+/// each bring their own sibling subs tables, as AOSP's libselinux reads
+/// them on non-Android builds. Neither needs SELinux to be enabled, as
+/// in libselinux.
 #[cfg(not(target_os = "android"))]
 fn resolve_default_paths_and_subs(
     paths: Vec<PathBuf>,
+    policy_root: Option<&crate::PolicyRoot>,
     digest: &mut Digest,
 ) -> Result<(Vec<PathBuf>, SubsTable, SubsTable)> {
     let mut dist_subs = SubsTable::new();
     let mut subs = SubsTable::new();
     if paths.is_empty() {
-        let config = crate::PolicyRoot::system().paths();
+        let config = policy_root
+            .unwrap_or_else(|| crate::PolicyRoot::system())
+            .paths();
         subs_init(config.file_context_subs_dist(), digest, &mut dist_subs)?;
         subs_init(config.file_context_subs(), digest, &mut subs)?;
         return Ok((vec![config.file_context().to_owned()], dist_subs, subs));
@@ -2831,6 +2860,7 @@ fn resolve_default_paths_and_subs(
 #[cfg(target_os = "android")]
 fn resolve_default_paths_and_subs(
     paths: Vec<PathBuf>,
+    _policy_root: Option<&crate::PolicyRoot>,
     _digest: &mut Digest,
 ) -> Result<(Vec<PathBuf>, SubsTable, SubsTable)> {
     let paths = if paths.is_empty() {

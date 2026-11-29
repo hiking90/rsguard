@@ -182,8 +182,21 @@ fn securetty_list(path: &Path) -> Result<Arc<Vec<String>>> {
 /// successful context-type extraction. `SecurityContext::is_customizable`
 /// is the public entry point.
 pub(crate) fn is_customizable_type(type_name: &str) -> Result<bool> {
-    let list = customizable_list(PolicyRoot::system().path(FilePathIndex::CustomizableTypes))?;
+    let list = customizable_types(PolicyRoot::system())?;
     Ok(list.iter().any(|t| t == type_name))
+}
+
+/// The `customizable_types` of `root`. The system root's list is read
+/// once and kept until a policy load, as libselinux keeps its own;
+/// another root's is read on every call.
+pub(crate) fn customizable_types(root: &PolicyRoot) -> Result<Arc<Vec<String>>> {
+    let path = root.path(FilePathIndex::CustomizableTypes);
+    if std::ptr::eq(root, PolicyRoot::system()) {
+        return customizable_list(path);
+    }
+    Ok(Arc::new(
+        read_lines(path)?.map_or_else(Vec::new, parse_customizable),
+    ))
 }
 
 /// `true` iff `type_name` appears in `securetty_types`. Missing file

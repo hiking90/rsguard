@@ -13,7 +13,14 @@
 //! rsrestorecon -RmE /mnt/image            # walk filesystems without seclabel,
 //!                                          # fail on hard-link conflicts
 //! rsrestorecon -Rj /home                  # leave hard-linked files alone
+//! rsrestorecon -R --root /mnt/image /     # relabel an image with its policy
 //! ```
+//!
+//! `--root <SYSROOT>` reads `<SYSROOT>/etc/selinux/config` and takes the
+//! file_contexts and customizable types from the policy root it names
+//! below SYSROOT; the paths are looked up as given and opened below
+//! SYSROOT, as `alternative_root` does. `-P <DIR>` only changes the
+//! policy root, as `matchpathcon -P` does.
 //!
 //! As in restorecon(8), each path's directory part is resolved with
 //! `realpath` first, so relative paths and paths through a symlinked
@@ -37,6 +44,8 @@ use std::process::ExitCode;
 
 use rsguard::label_file::LabelFile;
 use rsguard::restorecon::{SehashAlgorithm, SehashFormat, SehashInput};
+#[cfg(not(target_os = "android"))]
+use rsguard::PolicyRoot;
 
 mod common;
 
@@ -57,6 +66,10 @@ Options:
       --xdev                 don't cross filesystem boundaries
   -e, --exclude <PATH>       skip this prefix; may repeat
   -f, --file-contexts <PATH> alternate file_contexts to load
+  -P, --policy-root <DIR>    Linux: take file_contexts and customizable_types from
+                             this policy root, as matchpathcon -P
+      --root <SYSROOT>       Linux: relabel the tree under SYSROOT with the policy
+                             its etc/selinux/config names; paths are inside SYSROOT
   -T, --threads <N>          walk with N threads, 0 = one per CPU (default 1)
   -p, --progress             print a count every 1024 files (a percentage for /)
   -m, --ignore-mounts        also walk filesystems mounted without seclabel
@@ -82,6 +95,8 @@ struct Cli {
     paths: Vec<PathBuf>,
     excludes: Vec<PathBuf>,
     fc_path: Option<PathBuf>,
+    policy_root: Option<PathBuf>,
+    sysroot: Option<PathBuf>,
     recursive: bool,
     verbose: bool,
     dry_run: bool,
@@ -146,6 +161,21 @@ fn parse_args() -> Cli {
                 });
                 cli.fc_path = Some(PathBuf::from(v));
             }
+            "-P" | "--policy-root" | "--root" => {
+                let v = args.next().unwrap_or_else(|| {
+                    eprintln!("missing value for {}", a);
+                    usage();
+                });
+                if cfg!(target_os = "android") {
+                    eprintln!("{a} is not supported on Android");
+                    usage();
+                }
+                if a == "--root" {
+                    cli.sysroot = Some(PathBuf::from(v));
+                } else {
+                    cli.policy_root = Some(PathBuf::from(v));
+                }
+            }
             "-T" | "--threads" => {
                 let v = args.next().unwrap_or_else(|| {
                     eprintln!("missing value for {}", a);
@@ -194,7 +224,20 @@ fn parse_args() -> Cli {
         eprintln!("Progress and Verbose mutually exclusive");
         usage();
     }
+    if cli.policy_root.is_some() && cli.sysroot.is_some() {
+        eprintln!("-P and --root are mutually exclusive");
+        usage();
+    }
     cli
+}
+
+/// The policy root `-P` or `--root` names; `None` for the system's.
+#[cfg(not(target_os = "android"))]
+fn policy_root(cli: &Cli) -> Result<Option<PolicyRoot>, rsguard::Error> {
+    if let Some(dir) = &cli.policy_root {
+        return PolicyRoot::at(dir).map(Some);
+    }
+    Ok(cli.sysroot.as_ref().map(PolicyRoot::under))
 }
 
 /// Print `n` the way libselinux's `PROGRESS` does: a percentage of
@@ -225,9 +268,21 @@ fn main() -> ExitCode {
         log::LevelFilter::Warn
     });
 
+    #[cfg(not(target_os = "android"))]
+    let root = match policy_root(&cli) {
+        Ok(root) => root,
+        Err(e) => {
+            eprintln!("rsrestorecon: {e}");
+            return ExitCode::from(2);
+        }
+    };
     let mut builder = LabelFile::builder();
     if let Some(p) = cli.fc_path.clone() {
         builder = builder.path(p);
+    }
+    #[cfg(not(target_os = "android"))]
+    if let Some(root) = &root {
+        builder = builder.policy_root(root);
     }
     let label = match builder.build() {
         Ok(l) => l,
@@ -238,8 +293,9 @@ fn main() -> ExitCode {
     };
 
     // As in setfiles, naming `/` makes it a mass relabel, which shows
-    // the progress as a percentage of the estimated total.
-    let mass_relabel = cli.paths.iter().any(|p| p.as_os_str() == "/");
+    // the progress as a percentage of the estimated total. The estimate
+    // counts the host's filesystems, so not under `--root`.
+    let mass_relabel = cli.sysroot.is_none() && cli.paths.iter().any(|p| p.as_os_str() == "/");
     let total = if cli.progress && mass_relabel {
         rsguard::restorecon::estimated_entries()
     } else {
@@ -282,6 +338,13 @@ fn main() -> ExitCode {
         ));
     if cli.progress {
         run = run.progress(PROGRESS_EVERY, &report);
+    }
+    #[cfg(not(target_os = "android"))]
+    if let Some(root) = &root {
+        run = run.policy_root(root);
+    }
+    if let Some(sysroot) = &cli.sysroot {
+        run = run.alternative_root(sysroot);
     }
     let result = run.run();
     if cli.progress {

@@ -323,6 +323,9 @@ pub(crate) struct RestoreconOptions {
     /// `selinux_android_restorecon` without `DATADATA` does. On by
     /// default on Android.
     pub skip_app_data: bool,
+    /// Policy root whose `customizable_types` the run reads; `None` is
+    /// the system's.
+    pub policy_root: Option<crate::PolicyRoot>,
     /// Emit a log::info! for every file that gets changed.
     pub verbose: bool,
     /// Don't cross filesystem boundaries (analogous to find -xdev).
@@ -391,6 +394,7 @@ impl Default for RestoreconOptions {
             log_matches: false,
             syslog_changes: false,
             skip_app_data: cfg!(target_os = "android"),
+            policy_root: None,
             verbose: false,
             xdev: false,
             dry_run: false,
@@ -558,6 +562,18 @@ where
     /// elsewhere, those of the latest release.
     pub fn skip_app_data(mut self, v: bool) -> Self {
         self.opts.skip_app_data = v;
+        self
+    }
+    /// Check customizable types against `root`'s `customizable_types`
+    /// instead of [`PolicyRoot::system`](crate::PolicyRoot::system)'s,
+    /// reading it once when the run starts. Pair it with a
+    /// [`LabelFile`] built with
+    /// [`LabelFileBuilder::policy_root`](crate::LabelFileBuilder::policy_root)
+    /// and with [`alternative_root`](Self::alternative_root) to relabel
+    /// an image with its own policy. libselinux's restorecon reads the
+    /// process-wide root, as without this option.
+    pub fn policy_root(mut self, root: &crate::PolicyRoot) -> Self {
+        self.opts.policy_root = Some(root.clone());
         self
     }
     pub fn verbose(mut self, v: bool) -> Self {
@@ -801,6 +817,19 @@ where
         progress,
         matched: AtomicU64::new(0),
         app_data: opts.skip_app_data.then(app_data::Rules::current),
+        customizable: match &opts.policy_root {
+            Some(root) if !opts.set_specfile_ctx => {
+                // As `is_customizable` does per file, an unreadable list
+                // makes no type customizable.
+                Some(
+                    crate::policy_files::customizable_types(root).unwrap_or_else(|e| {
+                        log::warn!("restorecon: {e}; no type is customizable");
+                        Arc::default()
+                    }),
+                )
+            }
+            _ => None,
+        },
     };
     let mut stats = RestoreconStats::default();
     for entry in paths {
@@ -821,6 +850,9 @@ struct RunState<'a> {
     matched: AtomicU64,
     /// The app data rules under [`RestoreconRun::skip_app_data`].
     app_data: Option<app_data::Rules>,
+    /// `customizable_types` of [`RestoreconRun::policy_root`], read at
+    /// the start of the run; `None` without one.
+    customizable: Option<Arc<Vec<String>>>,
 }
 
 /// The spec an inode got from the first path that reached it.
@@ -1843,16 +1875,20 @@ impl Shared<'_> {
         if self.opts.log_matches {
             log::info!("{} matched by {}", logical.display(), want.raw());
         }
-        relabel_to(want, logical, target, self.opts, stats)
+        let customizable = self.run.customizable.as_deref().map(Vec::as_slice);
+        relabel_to(want, logical, target, self.opts, customizable, stats)
     }
 }
 
 /// The part of [`Shared::relabel`] after the spec is known.
+/// `customizable` is the [`RestoreconRun::policy_root`]'s
+/// `customizable_types`; `None` asks the system's.
 fn relabel_to(
     want: crate::label::LookupRecord,
     logical: &Path,
     target: &XattrTarget<'_>,
     opts: &RestoreconOptions,
+    customizable: Option<&[String]>,
     stats: &mut RestoreconStats,
 ) -> Result<()> {
     // Compare with current xattr. If get fails (ENOTSUP / ENODATA) we
@@ -1873,7 +1909,11 @@ fn relabel_to(
     }
     let ctx = match cur {
         Some(cur) if !opts.set_specfile_ctx => {
-            if cur.is_customizable().unwrap_or(false) {
+            let customized = match customizable {
+                Some(list) => cur.type_().is_ok_and(|t| list.iter().any(|c| c == t)),
+                None => cur.is_customizable().unwrap_or(false),
+            };
+            if customized {
                 if opts.verbose {
                     log::info!(
                         "{} not reset as customized by admin to {}",
