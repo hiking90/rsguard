@@ -262,6 +262,68 @@ fn bind_mount_cycles_are_skipped() {
     }
 }
 
+/// On a read-only mount, a label that cannot be written is skipped with
+/// an info line rather than counted as an error, as libselinux 3.11
+/// does (fd411d50). `setxattr` checks the mount before any LSM, so this
+/// holds without SELinux too. Needs `mount`, so it runs as root or in
+/// `unshare -rm`.
+#[test]
+fn read_only_mount_is_skipped() {
+    let scratch = Scratch::new("erofs");
+    let label = match_all_policy(&scratch);
+    let root = scratch.0.join("ro");
+    std::fs::create_dir_all(root.join("d")).unwrap();
+    std::fs::write(root.join("f"), b"").unwrap();
+    std::fs::write(root.join("d/g"), b"").unwrap();
+
+    let dir = std::ffi::CString::new(root.as_os_str().as_bytes()).unwrap();
+    let mount = |flags| {
+        // SAFETY: `dir` is NUL-terminated and outlives the call.
+        let rc = unsafe {
+            libc::mount(
+                dir.as_ptr(),
+                dir.as_ptr(),
+                std::ptr::null(),
+                flags,
+                std::ptr::null(),
+            )
+        };
+        (rc == 0)
+            .then_some(())
+            .ok_or_else(std::io::Error::last_os_error)
+    };
+    if let Err(e) = mount(libc::MS_BIND) {
+        eprintln!("SKIP read_only_mount_is_skipped: mount: {e}");
+        return;
+    }
+    struct Unmount(std::ffi::CString);
+    impl Drop for Unmount {
+        fn drop(&mut self) {
+            // SAFETY: a NUL-terminated path.
+            unsafe { libc::umount2(self.0.as_ptr(), libc::MNT_DETACH) };
+        }
+    }
+    let _unmount = Unmount(dir.clone());
+    mount(libc::MS_REMOUNT | libc::MS_BIND | libc::MS_RDONLY).expect("remount read-only");
+
+    for threads in [1, 4] {
+        let stats = label
+            .restorecon([&root])
+            .use_digest(false)
+            .write_digest(false)
+            .skip_non_seclabel(false)
+            .threads(threads)
+            .run()
+            .expect("walk");
+        // ro, d, d/g, f: every label differs from etc_t or is missing.
+        assert_eq!(
+            (stats.examined, stats.changed, stats.skipped, stats.errors),
+            (4, 0, 4, 0),
+            "threads={threads} {stats:?}"
+        );
+    }
+}
+
 /// A wide, nested tree gives several workers entries to race over; the
 /// counters must come out the same for every thread count, `0` (one
 /// per CPU) included.

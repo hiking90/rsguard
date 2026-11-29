@@ -451,20 +451,6 @@ fn failsafe_line(data: &[u8]) -> Option<&str> {
     std::str::from_utf8(line).ok()
 }
 
-/// Extract the type field (third `:`-separated component) of a raw
-/// context. Used by [`is_customizable_type`] and [`is_securetty_type`]
-/// to mirror libselinux's `context_type_get`.
-pub(crate) fn type_field_of(raw: &str) -> Result<&str> {
-    let mut iter = raw.splitn(4, ':');
-    let _user = iter.next().ok_or(Error::UnexpectedSecurityContextFormat)?;
-    let _role = iter.next().ok_or(Error::UnexpectedSecurityContextFormat)?;
-    let ty = iter.next().ok_or(Error::UnexpectedSecurityContextFormat)?;
-    if ty.is_empty() {
-        return Err(Error::UnexpectedSecurityContextFormat);
-    }
-    Ok(ty)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -698,17 +684,5 @@ mod tests {
     fn build_user_context_fromlevel_empty_acts_as_none() {
         let r = build_user_context("alice", "user_r:user_t", Some(""));
         assert_eq!(r.as_deref(), Some("alice:user_r:user_t"));
-    }
-
-    #[test]
-    fn type_field_of_extracts_third_component() {
-        assert_eq!(
-            type_field_of("system_u:object_r:tmp_t:s0").unwrap(),
-            "tmp_t"
-        );
-        assert_eq!(type_field_of("user_u:user_r:user_t").unwrap(), "user_t");
-        assert!(type_field_of("only:two").is_err());
-        assert!(type_field_of("only_one").is_err());
-        assert!(type_field_of("u:r::s0").is_err());
     }
 }

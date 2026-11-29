@@ -386,23 +386,28 @@ impl Selinux {
         self.avc.status.updated()
     }
 
-    pub(crate) fn compute_av_flags_raw(
+    /// Ask the kernel whether subject `scon` may do `requested` on
+    /// object `tcon` of `tclass`, through `<selinuxfs>/access`.
+    /// Equivalent to libselinux's `security_compute_av_flags_raw`, and
+    /// to the selinux crate's `SecurityContext::query_access_decision`.
+    ///
+    /// The query goes to the kernel every time: it neither reads nor
+    /// fills the AVC, and nothing is audited. A denial is a decision
+    /// whose [`allowed`](crate::AvDecision::allowed) lacks the
+    /// requested bits, not an error. `tclass` and `requested` are in
+    /// the class mapping set with
+    /// [`set_class_mapping`](crate::set_class_mapping), if any.
+    pub fn compute_av_flags_raw(
         &self,
-        ssid: &crate::avc::SecurityId,
-        tsid: &crate::avc::SecurityId,
+        scon: &str,
+        tcon: &str,
         tclass: SecurityClass,
         requested: AccessVector,
     ) -> Result<crate::avc::AvDecision> {
         let kclass = crate::stringrep::unmap_class(tclass);
         let unmapped_perm = crate::stringrep::unmap_perm(tclass, requested);
 
-        let request = format!(
-            "{} {} {} {:x}",
-            ssid.context(),
-            tsid.context(),
-            kclass.value(),
-            unmapped_perm
-        );
+        let request = format!("{scon} {tcon} {} {unmapped_perm:x}", kclass.value());
 
         let buf =
             self.selinuxfs_write_read("access", request.as_bytes(), /* read_back = */ true)?;

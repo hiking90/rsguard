@@ -19,8 +19,8 @@ library.
 | rsguard | libselinux counterpart |
 |---|---|
 | `Selinux` (`init`) | `is_selinux_enabled`, selinuxfs discovery, `security_compute_av_flags`, `security_compute_create`, `security_compute_create_name`, `security_getenforce`, `security_setenforce`, `security_load_policy` |
-| `SecurityContext` | `getcon`, `selinux_check_access` (with `auditdata`), `get_ordered_context_list` / `get_default_context` (with the `failsafe_context` fallback), `security_compute_create_name` |
-| `Avc` | `avc.c` (cache, `avc_has_perm` with `auditdata`, audit decisions, callbacks); `NetlinkListener` for `SETENFORCE` / `POLICYLOAD` |
+| `SecurityContext` | `getcon`, `context_new` with `context_*_get` / `context_*_set`, `selinux_check_access` (with `auditdata`), `get_ordered_context_list` / `get_default_context` and their `_with_level` / `_with_role` / `_with_rolelevel` forms (with the `failsafe_context` fallback), `security_compute_av_flags`, `security_compute_create_name` |
+| `Avc` | `avc.c` (cache, `avc_has_perm` with `auditdata`, `avc_has_perm_noaudit` and `avc_audit`, audit decisions, callbacks); `NetlinkListener` for `SETENFORCE` / `POLICYLOAD` |
 | `Status` | `selinux_status_*` (kernel status page) |
 | `LabelFile` | `selabel_open(SELABEL_CTX_FILE)`, `selabel_lookup`, `selabel_lookup_best_match`, `selabel_partial_match`, digests |
 | `restorecon` | `selinux_restorecon`, `selinux_restorecon_parallel` (with hard-link tracking, progress, and skipping filesystems without `seclabel`), `selinux_restorecon_xattr` |
@@ -93,10 +93,15 @@ println!("{:?}", props.lookup("ro.build.fingerprint"));
 `cargo install rsguard` installs three binaries:
 
 - `rsrestorecon`, a `restorecon(8)`-like front end (`-R`, `-n`, `-v`,
-  `-F`, `-e`, `-T <threads>`, `-p`, `-m`, …; `--hardlinks` and `-E`
-  as in setfiles; `-j` to leave files with several hard links alone, as
-  libselinux 3.11's `SKIP_MULTILINK`; `--sehash-libselinux X.Y` and `--sehash-sha256` to
-  share `security.sehash` with the system's libselinux);
+  `-F`, `-U`, `-l`, `-I`, `-e`, `-T <threads>`, `-p`, `-m`, …;
+  `--hardlinks` and `-E` as in setfiles; `-j` to leave files with
+  several hard links alone, as libselinux 3.11's `SKIP_MULTILINK`;
+  `--sehash-libselinux X.Y` and `--sehash-sha256` to share
+  `security.sehash` with the system's libselinux). `-F` means what the
+  platform's restorecon means by it: the whole spec context on Linux,
+  ignoring `security.sehash` on Android. Unlike restorecon(8), which
+  uses `security.sehash` only with `-D` or `-I`, it reads and writes it
+  by default; `-X` (or `-I`) ignores it and `-W` leaves it unwritten;
 - `rsrestorecon_xattr`, which lists and removes `security.sehash`
   with the options and output of `restorecon_xattr(8)`;
 - `rsfcontext_compile`, which writes the `.bin.ra` archive that
@@ -131,6 +136,17 @@ items separated by commas).
   it. restorecon computes and writes the input of one release
   (`SehashFormat`, `rsrestorecon --sehash-libselinux X.Y`): 3.11 on
   Linux, and on Android the one the device's init uses (AOSP's 3.7).
+- On Android, restorecon writes the whole spec context to a file whose
+  label differs (`RestoreconRun::set_specfile_ctx` defaults to on), as
+  `selinux_android_restorecon` does; libselinux elsewhere resets only
+  the type. It does not handle app data directories (`/data/data`,
+  `/data/user/N`, …) apart: `selinux_android_restorecon` leaves them
+  to `installd` and labels them from `seapp_contexts`, rsguard from
+  `file_contexts`.
+- A file on a read-only filesystem is skipped with an info line, as in
+  libselinux 3.11, on Android too.
+- restorecon's log lines name the path the policy is asked about; with
+  `alternative_root`, libselinux names the path with the root in front.
 - When the newest of `file_contexts` / `file_contexts.bin` fails to parse
   and the other one loads, the failed attempt's specs are dropped;
   libselinux keeps them.
@@ -156,8 +172,10 @@ items separated by commas).
     rather than 3.11's `ENOTDIR`;
   - `check_access` fails when selinuxfs is mounted but the AVC cannot
     be set up, instead of allowing;
-  - with a requested level, `default_for_se_user_with_role_level`
-    applies it to the failsafe context too.
+  - with a requested level, `default_for_se_user_with_role_level`,
+    `default_for_se_user_with_level` and
+    `ordered_contexts_for_se_user_with_level` apply it to the failsafe
+    context too.
 - `Selinux::is_enabled` means that `Selinux::as_self` succeeds, which
   also needs the status page; libselinux's `is_selinux_enabled` looks
   only at the selinuxfs mount and `/etc/selinux/config`.

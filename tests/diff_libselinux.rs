@@ -115,10 +115,7 @@ struct Stats {
 
 #[test]
 fn host_file_contexts_lookup_matches_libselinux() {
-    let _ = env_logger::builder()
-        .is_test(true)
-        .filter_level(log::LevelFilter::Info)
-        .try_init();
+    init_logger();
 
     let fc_path = match find_system_file_contexts() {
         Some(p) => p,
@@ -289,10 +286,7 @@ fn finish_diff(stats: Stats, what: &str) {
 /// `file_contexts` to v6 with a v6-capable `sefcontext_compile` and
 /// points `RSGUARD_V6_BIN`/`RSGUARD_V5_BIN` at it.
 fn run_env_bin_diff(env_var: &str, what: &str) {
-    let _ = env_logger::builder()
-        .is_test(true)
-        .filter_level(log::LevelFilter::Info)
-        .try_init();
+    init_logger();
 
     let Ok(bin) = std::env::var(env_var) else {
         log::warn!("{env_var} unset; skipping {what} diff");
@@ -334,10 +328,7 @@ fn host_v5_bin_lookup_matches_libselinux() {
 /// agrees the file is absent (returns the "no match" variant).
 #[test]
 fn phase1a_simple_parsers_match_libselinux() {
-    let _ = env_logger::builder()
-        .is_test(true)
-        .filter_level(log::LevelFilter::Info)
-        .try_init();
+    init_logger();
 
     // is_customizable / check_securetty: feed the current process's
     // own context (always a valid 4-tuple on SELinux hosts).
@@ -587,10 +578,7 @@ fn validate_both(name: &str, contents: &[u8]) -> (bool, bool) {
 
 #[test]
 fn validate_duplicate_rules_match_libselinux() {
-    let _ = env_logger::builder()
-        .is_test(true)
-        .filter_level(log::LevelFilter::Info)
-        .try_init();
+    init_logger();
 
     // (name, expected success, file_contexts lines)
     let cases: &[(&str, bool, &[&str])] = &[
@@ -651,10 +639,7 @@ fn validate_duplicate_rules_match_libselinux() {
 /// file must pass.
 #[test]
 fn validate_contexts_match_libselinux() {
-    let _ = env_logger::builder()
-        .is_test(true)
-        .filter_level(log::LevelFilter::Info)
-        .try_init();
+    init_logger();
 
     let (ours, theirs) = validate_both("typed_kinds", include_bytes!("corpus/typed_kinds.fc"));
     assert_eq!((ours, theirs), (false, false), "typed_kinds.fc");
@@ -1067,6 +1052,224 @@ fn default_context_and_failsafe_match_libselinux() {
     }
 }
 
+/// `SecurityContext`'s getters against libselinux's `context_new` and
+/// `context_*_get`. The contexts come from a `file_contexts` that is
+/// not validated, the public way to hold a context the policy has not
+/// checked; whitespace cannot appear there, so the unit tests cover it.
+/// Needs libselinux only, not SELinux.
+#[test]
+fn context_getters_match_libselinux() {
+    let contexts = [
+        "u:r:t",
+        "u:r:t:s0",
+        "u:r:t:s0-s0:c0.c1023",
+        "u:r:t:s0:c0-s1:c1",
+        "u:r:t:",
+        "u:r:",
+        "u::t",
+        "u:r::s0",
+        "::",
+        "u",
+        "u:r",
+        "u:r:t:s0:c0:c1:c2",
+    ];
+    let fc: String = contexts
+        .iter()
+        .enumerate()
+        .map(|(i, c)| format!("/p{i} {c}\n"))
+        .collect();
+    let label = rsguard_with("getters", fc.as_bytes(), &[]);
+    let mut compared = 0;
+    for (i, raw) in contexts.iter().enumerate() {
+        let Ok(rec) = label.lookup(format!("/p{i}"), 0) else {
+            eprintln!("{raw}: not loaded by rsguard");
+            continue;
+        };
+        let ours = rec.into_context();
+        assert_eq!(ours.raw(), *raw);
+        let text = |r: selinux::errors::Result<std::ffi::CString>| {
+            r.ok().map(|c| c.into_string().expect("UTF-8 component"))
+        };
+        let theirs = selinux::OpaqueSecurityContext::new(raw).ok();
+        let theirs = (
+            theirs.as_ref().and_then(|c| text(c.user())),
+            theirs.as_ref().and_then(|c| text(c.role())),
+            theirs.as_ref().and_then(|c| text(c.the_type())),
+            // `context_range_get` is NULL both for a context without a
+            // range and for a failed `context_new`.
+            theirs.as_ref().map(|c| text(c.range())),
+        );
+        let ours = (
+            ours.user().ok().map(str::to_owned),
+            ours.role().ok().map(str::to_owned),
+            ours.type_().ok().map(str::to_owned),
+            ours.range().ok().map(|r| r.map(str::to_owned)),
+        );
+        eprintln!("{raw}: rsguard={ours:?} libselinux={theirs:?}");
+        assert_eq!(ours, theirs, "{raw}");
+        compared += 1;
+    }
+    assert!(compared >= 10, "only {compared} contexts compared");
+}
+
+/// `SecurityContext::compute_av` against libselinux's
+/// `security_compute_av_flags_raw`, for a grant and for a denial, and
+/// `Avc::has_perm_noaudit`'s decision for the same requests.
+#[test]
+fn compute_av_matches_libselinux() {
+    if !rsguard::Selinux::is_enabled() {
+        return;
+    }
+    let current = rsguard::SecurityContext::current().expect("current context");
+    let cases = [
+        (current.raw().to_owned(), "process", "getattr"),
+        // Denied without dontaudit by Fedora's targeted policy.
+        (
+            "system_u:system_r:container_t:s0".to_owned(),
+            "process",
+            "ptrace",
+        ),
+    ];
+    let selinux = rsguard::Selinux::as_self().unwrap();
+    let avc = selinux.avc();
+    for (source, class, perm) in &cases {
+        let scon = rsguard::SecurityContext::parse_raw(source).expect("source context");
+        let tclass = rsguard::string_to_security_class(class).expect("class");
+        let av = rsguard::string_to_av_perm(tclass, perm).expect("permission");
+        let ours = scon.compute_av(&current, tclass, av).expect("compute_av");
+
+        let c_source = std::ffi::CString::new(source.as_str()).unwrap();
+        let c_target = std::ffi::CString::new(current.raw()).unwrap();
+        let theirs_source = selinux::SecurityContext::from_c_str(&c_source, true);
+        let theirs_target = selinux::SecurityContext::from_c_str(&c_target, true);
+        let theirs_class = selinux::SecurityClass::from_name(class).expect("class");
+        let theirs_av = theirs_class.access_vector_bit(perm).expect("permission");
+        let theirs = theirs_source
+            .query_access_decision(&theirs_target, theirs_class, theirs_av)
+            .expect("security_compute_av_flags_raw");
+        let ours_fields = (
+            ours.allowed(),
+            ours.decided(),
+            ours.audit_allow(),
+            ours.audit_deny(),
+            ours.is_permissive(),
+        );
+        let theirs_fields = (
+            theirs.allowed,
+            theirs.decided,
+            theirs.auditallow,
+            theirs.auditdeny,
+            theirs.flags & 1 != 0,
+        );
+        eprintln!(
+            "{source} {class} {perm}: rsguard={ours_fields:x?} libselinux={theirs_fields:x?}"
+        );
+        assert_eq!(ours_fields, theirs_fields, "{source} {class} {perm}");
+
+        let ssid = avc.context_to_sid(&scon).expect("source SID");
+        let tsid = avc.context_to_sid(&current).expect("target SID");
+        let check = avc
+            .has_perm_noaudit(&ssid, &tsid, tclass, av)
+            .expect("has_perm_noaudit");
+        assert_eq!(
+            check.denied(),
+            av & !ours.allowed(),
+            "{source} {class} {perm}"
+        );
+        assert_eq!(
+            check.allowed(),
+            check.denied() == 0 || !selinux.is_enforcing().unwrap() || ours.is_permissive()
+        );
+    }
+}
+
+/// `ordered_contexts_for_se_user_with_level` and
+/// `default_for_se_user_with_level` against libselinux's
+/// `get_ordered_context_list_with_level` and
+/// `get_default_context_with_level`. From `etc_t` nothing is reachable,
+/// so the answer is the failsafe context: 3.12 (fb81f2f5) gives it the
+/// requested level, as rsguard does, and earlier releases keep the
+/// failsafe file's range.
+#[test]
+fn level_lookups_match_libselinux() {
+    if !rsguard::Selinux::is_enabled() {
+        return;
+    }
+    let release = loaded_libselinux_release();
+    let current = rsguard::SecurityContext::current().expect("current context");
+    let froms = [
+        current.raw().to_owned(),
+        "system_u:object_r:etc_t:s0".to_owned(),
+    ];
+    let to_string =
+        |c: &selinux::SecurityContext<'_>| String::from_utf8_lossy(c.as_bytes()).into_owned();
+    // What a release before 3.12 returns for rsguard's failsafe answer:
+    // the same context with the failsafe file's range.
+    let with_range_of = |ours: &str, theirs: &str| {
+        let theirs = selinux::OpaqueSecurityContext::new(theirs).ok()?;
+        let range = theirs.range().ok()?.into_string().ok()?;
+        let ours = selinux::OpaqueSecurityContext::new(ours).ok()?;
+        ours.set_range_str(&range).ok()?;
+        ours.to_c_string().ok()?.into_string().ok()
+    };
+    for user in ["unconfined_u", "staff_u", "user_u"] {
+        for from in &froms {
+            for level in ["s0", "s0:c1"] {
+                let scon = rsguard::SecurityContext::parse_raw(from).expect("from context");
+                let c_from = std::ffi::CString::new(from.as_str()).unwrap();
+                let theirs_from = selinux::SecurityContext::from_c_str(&c_from, true);
+
+                let ours: Result<Vec<String>, _> = scon
+                    .ordered_contexts_for_se_user_with_level(user, level)
+                    .map(|v| v.iter().map(|c| c.raw().to_owned()).collect());
+                let theirs: Result<Vec<String>, _> =
+                    selinux::SecurityContextList::of_se_user(user, Some(level), Some(&theirs_from))
+                        .map(|list| {
+                            (0..list.len())
+                                .filter_map(|i| list.get(i, true))
+                                .map(|c| to_string(&c))
+                                .collect()
+                        });
+                let ours_default = scon
+                    .default_for_se_user_with_level(user, level)
+                    .map(|c| c.raw().to_owned());
+                let theirs_default = selinux::SecurityContext::default_for_se_user(
+                    user,
+                    None,
+                    Some(level),
+                    Some(&theirs_from),
+                    true,
+                )
+                .map(|c| to_string(&c));
+                let what = format!("{user} from {from} at {level}");
+                eprintln!("{what}: rsguard={ours:?} libselinux={theirs:?}");
+                eprintln!("{what}: default rsguard={ours_default:?} libselinux={theirs_default:?}");
+
+                let (ours, theirs) = match (ours, theirs) {
+                    (Ok(a), Ok(b)) => (a, b),
+                    (Err(_), Err(_)) => continue,
+                    (a, b) => panic!("{what}: one side failed: {a:?} vs {b:?}"),
+                };
+                assert_eq!(ours.first(), ours_default.as_ref().ok(), "{what}");
+                assert_eq!(theirs.first(), theirs_default.as_ref().ok(), "{what}");
+                if ours == theirs {
+                    continue;
+                }
+                // Only the failsafe answer may differ, and only before 3.12.
+                assert!(
+                    release.is_some_and(|r| r < (3, 12)) && ours.len() == 1 && theirs.len() == 1,
+                    "{what}: {ours:?} vs {theirs:?}"
+                );
+                assert_eq!(
+                    with_range_of(&ours[0], &theirs[0]).as_ref(),
+                    Some(&theirs[0]),
+                    "{what}: the failsafe contexts differ in more than the range"
+                );
+            }
+        }
+    }
+}
+
 /// Every entry under `root` (root included) with its raw label, read
 /// without following symlinks.
 fn labels_under(root: &Path) -> Vec<(std::path::PathBuf, String)> {
@@ -1211,6 +1414,271 @@ fn tool(name: &str) -> Option<std::path::PathBuf> {
         .iter()
         .map(|d| Path::new(d).join(name))
         .find(|p| p.exists())
+}
+
+/// The logger of this test binary, installed by [`init_logger`]. It
+/// prints each line to stderr, which libtest captures per test, and
+/// also keeps the lines of a thread inside [`logged`].
+struct TestLog;
+
+std::thread_local! {
+    static CAPTURED: std::cell::RefCell<Option<Vec<String>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+impl log::Log for TestLog {
+    fn enabled(&self, _: &log::Metadata<'_>) -> bool {
+        true
+    }
+    fn log(&self, record: &log::Record<'_>) {
+        let line = record.args().to_string();
+        eprintln!("[{} {}] {line}", record.level(), record.target());
+        CAPTURED.with_borrow_mut(|c| {
+            if let Some(lines) = c {
+                lines.push(line);
+            }
+        });
+    }
+    fn flush(&self) {}
+}
+
+/// Install [`TestLog`] at `info`, once per process.
+fn init_logger() {
+    static INSTALL: std::sync::Once = std::sync::Once::new();
+    INSTALL.call_once(|| {
+        log::set_logger(&TestLog).expect("only init_logger sets the logger");
+        log::set_max_level(log::LevelFilter::Info);
+    });
+}
+
+/// Run `f` and return the lines rsguard logged on this thread meanwhile.
+/// A one-thread restorecon walks on the calling thread.
+fn logged<T>(f: impl FnOnce() -> T) -> (T, Vec<String>) {
+    init_logger();
+    CAPTURED.with_borrow_mut(|c| *c = Some(Vec::new()));
+    let out = f();
+    let lines = CAPTURED.with_borrow_mut(Option::take).unwrap_or_default();
+    (out, lines)
+}
+
+/// restorecon flags against libselinux's `selinux_restorecon` with the
+/// same flags, on a tree whose labels have the type `etc_t` and another
+/// user than the spec: type only (the default), `SET_USER_ROLE` and
+/// `SET_SPECFILE_CTX`. Then, on the relabeled tree, `SET_SPECFILE_CTX`
+/// writes nothing on either side, and the verbose and `LOG_MATCHES`
+/// lines use libselinux's text.
+#[test]
+fn restorecon_flags_match_libselinux() {
+    use rsguard::xattr::{SelinuxXattr, Symlink};
+    use selinux::context_restore::RestoreFlags as F;
+
+    if !rsguard::Selinux::is_enabled() {
+        return;
+    }
+    let release = loaded_libselinux_release();
+    let base = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("restorecon_flags-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let root = base.join("root");
+    std::fs::create_dir_all(root.join("sub")).unwrap();
+    std::fs::write(root.join("a"), b"").unwrap();
+    std::fs::write(root.join("sub/b"), b"").unwrap();
+
+    let label = rsguard::LabelFile::open_default().expect("open file_contexts");
+    let spec: Vec<(std::path::PathBuf, String)> = labels_under(&root)
+        .into_iter()
+        .map(|(p, _)| {
+            let mode =
+                std::os::unix::fs::MetadataExt::mode(&std::fs::symlink_metadata(&p).unwrap());
+            let want = label.lookup(&p, mode).expect("spec for the tree");
+            (p, want.raw().to_owned())
+        })
+        .collect();
+    // The starting label of each entry: `etc_t`, and a user the spec
+    // does not name.
+    let start: Vec<(std::path::PathBuf, String)> = spec
+        .iter()
+        .map(|(p, want)| {
+            let want = rsguard::SecurityContext::parse_raw(want).unwrap();
+            let user = if want.user().unwrap() == "system_u" {
+                "unconfined_u"
+            } else {
+                "system_u"
+            };
+            let ctx = want.with_type("etc_t").and_then(|c| c.with_user(user));
+            (p.clone(), ctx.unwrap().raw().to_owned())
+        })
+        .collect();
+    let set_start = || {
+        for (p, raw) in &start {
+            let ctx = rsguard::SecurityContext::parse_raw(raw).expect("starting context");
+            Symlink(p).set_label(&ctx).map(|()| true).or_else(|e| {
+                eprintln!(
+                    "SKIP restorecon_flags_match_libselinux: relabel {}: {e}",
+                    p.display()
+                );
+                Ok::<_, ()>(false)
+            })?;
+        }
+        Ok::<_, ()>(true)
+    };
+    // Without the sehash cache, as rsguard's `run` below.
+    let libselinux = |flags: &F| {
+        let flags =
+            F::from_bits_retain(flags.bits()) | F::RECURSE | F::SKIP_DIGEST | F::IGNORE_DIGEST;
+        let mut labeler =
+            selinux::label::Labeler::<selinux::label::back_end::File>::restorecon_default(true)
+                .expect("selabel_open for restorecon");
+        selinux::context_restore::ContextRestore::with_labeler(&mut labeler)
+            .restore_context_of_file_system_entry(&root, 1, flags)
+            .expect("selinux_restorecon")
+    };
+    let run = || {
+        label
+            .restorecon([&root])
+            .use_digest(false)
+            .write_digest(false)
+    };
+
+    type Mode<'a> = (&'a str, F, Option<(u32, u32)>);
+    let modes: [Mode<'_>; 3] = [
+        ("type only", F::empty(), None),
+        ("SET_USER_ROLE", F::SET_USER_ROLE, Some((3, 9))),
+        ("SET_SPECFILE_CTX", F::SET_SPEC_FILE_CTX, None),
+    ];
+    for (name, flag, since) in modes {
+        if set_start() != Ok(true) {
+            let _ = std::fs::remove_dir_all(&base);
+            return;
+        }
+        let stats = run()
+            .set_user_role(flag.contains(F::SET_USER_ROLE))
+            .set_specfile_ctx(flag.contains(F::SET_SPEC_FILE_CTX))
+            .run()
+            .expect("rsguard restorecon");
+        // root, a, sub, sub/b.
+        assert_eq!((stats.changed, stats.errors), (4, 0), "{name}: {stats:?}");
+        let ours = labels_under(&root);
+        let _ = set_start();
+        libselinux(&flag);
+        let theirs = labels_under(&root);
+        for ((p, o), (_, t)) in ours.iter().zip(&theirs) {
+            eprintln!("{name} {}: rsguard={o} libselinux={t}", p.display());
+        }
+        if since.is_some_and(|v| release.is_some_and(|r| r < v)) {
+            // This libselinux ignores the flag; the spec user and role
+            // are expected, and the range was the spec's already.
+            eprintln!("{name}: libselinux {release:?} predates it, comparing with the spec");
+            assert_eq!(ours, spec, "{name}");
+        } else {
+            assert_eq!(ours, theirs, "{name}");
+        }
+        if !flag.is_empty() {
+            assert_eq!(ours, spec, "{name}");
+        }
+    }
+
+    // The tree holds the spec contexts now; neither side writes. A
+    // write changes the ctime even when it sets the same value, which
+    // the last check confirms, so an unchanged ctime means no write.
+    assert_eq!(labels_under(&root), spec);
+    let ctimes = || -> Vec<(i64, i64)> {
+        use std::os::unix::fs::MetadataExt;
+        spec.iter()
+            .map(|(p, _)| {
+                let m = std::fs::symlink_metadata(p).unwrap();
+                (m.ctime(), m.ctime_nsec())
+            })
+            .collect()
+    };
+    let before = ctimes();
+    let pause = || std::thread::sleep(std::time::Duration::from_millis(20));
+    pause();
+    let again = run().set_specfile_ctx(true).run().unwrap();
+    assert_eq!((again.changed, again.skipped), (0, 4), "{again:?}");
+    assert_eq!(ctimes(), before, "rsguard wrote a label it had");
+    libselinux(&F::SET_SPEC_FILE_CTX);
+    assert_eq!(ctimes(), before, "libselinux wrote a label it had");
+    let (p, raw) = &spec[0];
+    Symlink(p)
+        .set_label(&rsguard::SecurityContext::parse_raw(raw).unwrap())
+        .unwrap();
+    assert_ne!(
+        ctimes()[0],
+        before[0],
+        "setting the same label kept the ctime"
+    );
+
+    // The verbose and match lines, in a dry run from the starting labels.
+    assert_eq!(set_start(), Ok(true));
+    let (stats, lines) = logged(|| {
+        run()
+            .dry_run(true)
+            .verbose(true)
+            .log_matches(true)
+            .set_specfile_ctx(true)
+            .run()
+            .unwrap()
+    });
+    assert_eq!(stats.changed, 4, "{stats:?}");
+    for ((p, from), (_, to)) in start.iter().zip(&spec) {
+        let p = p.display();
+        let matched = format!("{p} matched by {to}");
+        let would = format!("Would relabel {p} from {from} to {to}");
+        assert!(lines.contains(&matched), "{matched:?} not in {lines:#?}");
+        assert!(lines.contains(&would), "{would:?} not in {lines:#?}");
+    }
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// `set_specfile_ctx` keeps the sehash check, as `SET_SPECFILE_CTX`
+/// does in libselinux, which skips it only for `IGNORE_DIGEST`: once
+/// the digest is written, a mislabeled file below is left alone.
+/// Writing `security.sehash` needs `CAP_SYS_ADMIN`.
+#[test]
+fn specfile_ctx_keeps_the_sehash_check_as_root() {
+    use rsguard::xattr::{SelinuxXattr, Symlink};
+
+    if !rsguard::Selinux::is_enabled() {
+        return;
+    }
+    if !rustix::process::geteuid().is_root() {
+        eprintln!("SKIP specfile_ctx_keeps_the_sehash_check_as_root: needs root");
+        return;
+    }
+    let base = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("specfile_sehash-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let root = base.join("root");
+    std::fs::create_dir_all(&root).unwrap();
+    let file = root.join("f");
+    std::fs::write(&file, b"").unwrap();
+    let label = rsguard::LabelFile::open_default().expect("open file_contexts");
+
+    let written = label.restorecon([&root]).run().unwrap();
+    assert_eq!(written.digest_written, 1, "{written:?}");
+    assert!(mislabel_under(&root));
+    let wrong = Symlink(&file).get_label().unwrap();
+
+    let skipped = label
+        .restorecon([&root])
+        .set_specfile_ctx(true)
+        .run()
+        .unwrap();
+    assert_eq!(
+        (skipped.digest_skipped_trees, skipped.changed),
+        (1, 0),
+        "{skipped:?}"
+    );
+    assert_eq!(Symlink(&file).get_label().unwrap(), wrong);
+    let walked = label
+        .restorecon([&root])
+        .set_specfile_ctx(true)
+        .use_digest(false)
+        .run()
+        .unwrap();
+    assert_eq!(walked.changed, 2, "{walked:?}");
+    let _ = std::fs::remove_dir_all(&base);
 }
 
 /// rsguard skips `/proc`, which is mounted without `seclabel`, unless
