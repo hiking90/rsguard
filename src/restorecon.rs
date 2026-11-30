@@ -90,7 +90,7 @@
 //! [`LabelFile::sehash_entries`] mirrors `selinux_restorecon_xattr`.
 
 use std::collections::{HashMap, HashSet};
-use std::ffi::{CStr, CString, OsStr};
+use std::ffi::{CStr, OsStr};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -1041,7 +1041,7 @@ fn pin<P: rustix::path::Arg>(
 /// has none (`/`). A symlink among the earlier components fails with
 /// `ELOOP`, as in libselinux 3.12 (cf2a79b1; 3.11 gave `ENOTDIR`); the
 /// last component is pinned as it is, symlink or not.
-fn open_start(actual: &Path, logical: &Path) -> Result<(OwnedFd, Vec<u8>)> {
+fn open_start<'a>(actual: &'a Path, logical: &Path) -> Result<(OwnedFd, &'a [u8])> {
     const WALK: OFlags = OFlags::PATH
         .union(OFlags::DIRECTORY)
         .union(OFlags::NOFOLLOW)
@@ -1064,7 +1064,7 @@ fn open_start(actual: &Path, logical: &Path) -> Result<(OwnedFd, Vec<u8>)> {
         .filter(|c| !c.is_empty())
         .collect();
     let Some((last, inner)) = components.split_last() else {
-        return Ok((dir, b".".to_vec()));
+        return Ok((dir, b"."));
     };
     for component in inner {
         let name = OsStr::from_bytes(component);
@@ -1083,7 +1083,7 @@ fn open_start(actual: &Path, logical: &Path) -> Result<(OwnedFd, Vec<u8>)> {
             Err(e) => return Err(errno_at("open", logical, e)),
         };
     }
-    Ok((dir, last.to_vec()))
+    Ok((dir, *last))
 }
 
 /// The starting path `logical` with its directory part resolved by
@@ -1302,10 +1302,11 @@ enum Work<'s> {
     /// directory, or an entry whose `d_type` the filesystem left unknown.
     Pinned(Item<'s>),
     /// An entry `readdir` reported as not a directory. The worker pins
-    /// it after releasing the lock.
+    /// it after releasing the lock. The entry moves in whole: it owns its
+    /// name already, so nothing is copied.
     Named {
         parent: Arc<DirNode<'s>>,
-        name: CString,
+        entry: rustix::fs::DirEntry,
         logical: PathBuf,
         root_dev: Option<u64>,
     },
@@ -1344,10 +1345,17 @@ impl<'s> Shared<'_> {
                 Work::Pinned(item) => item,
                 Work::Named {
                     parent,
-                    name,
+                    entry,
                     logical,
                     root_dev,
-                } => match self.pin_named(state, parent, &name, logical, root_dev, &mut stats) {
+                } => match self.pin_named(
+                    state,
+                    parent,
+                    entry.file_name(),
+                    logical,
+                    root_dev,
+                    &mut stats,
+                ) {
                     Some(item) => item,
                     None => continue,
                 },
@@ -1418,7 +1426,7 @@ impl<'s> Shared<'_> {
                     st,
                     None,
                     dir.as_fd(),
-                    OsStr::from_bytes(&name),
+                    OsStr::from_bytes(name),
                     logical,
                     stats,
                 )
@@ -1468,7 +1476,7 @@ impl<'s> Shared<'_> {
                 }
                 return Some(Work::Named {
                     parent: top,
-                    name: name.to_owned(),
+                    entry,
                     logical: child,
                     root_dev: st.root_dev,
                 });
