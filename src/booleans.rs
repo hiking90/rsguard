@@ -62,27 +62,32 @@ pub fn boolean_sub(name: &str) -> String {
 /// [`boolean_sub`] with the table of `root`. Most distributions ship no
 /// table; a missing or unreadable one maps every name to itself.
 pub(crate) fn boolean_sub_in(root: &crate::PolicyRoot, name: &str) -> String {
-    let Ok(content) = fs::read_to_string(root.paths().booleans_subs()) else {
+    let Ok(content) = fs::read(root.paths().booleans_subs()) else {
         return name.to_owned();
     };
-    for line in content.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
+    // Bytes split on C `isspace`, as `selinux_boolean_sub` reads them.
+    for line in crate::text::c_lines(&content) {
+        let mut it = crate::text::fields(line);
+        let Some(alias) = it.next() else { continue };
+        if alias.starts_with(b"#") || alias != name.as_bytes() {
             continue;
         }
-        let mut it = line.split_whitespace();
-        let (Some(alias), Some(real)) = (it.next(), it.next()) else {
-            continue;
-        };
-        if alias == name {
-            // libselinux's `selinux_boolean_sub` ignores a substitution
-            // containing '/' and falls back to the original name (a '/'
-            // would let a subs entry escape the booleans directory).
-            if real.contains('/') {
-                return name.to_owned();
+        // A name line without a second field does not count; the scan
+        // goes on.
+        let Some(real) = it.next() else { continue };
+        // libselinux's `selinux_boolean_sub` ignores a substitution
+        // containing '/' and falls back to the original name (a '/'
+        // would let a subs entry escape the booleans directory). One
+        // that is not UTF-8 is ignored the same way: libselinux would
+        // return its bytes, and this function cannot fail.
+        return match std::str::from_utf8(real) {
+            Ok(real) if !real.contains('/') => real.to_owned(),
+            Ok(_) => name.to_owned(),
+            Err(_) => {
+                log::warn!("booleans.subs_dist: substitution for {name} is not UTF-8, ignored");
+                name.to_owned()
             }
-            return real.to_owned();
-        }
+        };
     }
     name.to_owned()
 }
@@ -269,5 +274,31 @@ mod tests {
         // Either we found a real entry (very unlikely on test hosts) or
         // we got the original name back. Both are acceptable.
         assert!(out == "foo_bar_boolean" || !out.is_empty());
+    }
+
+    /// The table is read as bytes split on C `isspace`, as
+    /// `selinux_boolean_sub` reads it: a line that is not UTF-8 does not
+    /// hide the others, and a name line without a substitution, or with
+    /// one that contains `/` or is not UTF-8, gives the name back.
+    #[test]
+    fn boolean_subs_are_read_as_bytes() {
+        let dir = std::env::var_os("CARGO_TARGET_TMPDIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir)
+            .join(format!("rsguard-boolean-subs-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut table = b"\xff junk\n # c x\nlone\nlone real_lone\n".to_vec();
+        table.extend_from_slice(b"old\x0bnew\r\nslash a/b\nbad \xff\n");
+        table.extend_from_slice("a\u{3000}b x\n".as_bytes());
+        std::fs::write(dir.join("booleans.subs_dist"), table).unwrap();
+        let root = crate::PolicyRoot::at(&dir).unwrap();
+        assert_eq!(boolean_sub_in(&root, "old"), "new");
+        assert_eq!(boolean_sub_in(&root, "lone"), "real_lone");
+        assert_eq!(boolean_sub_in(&root, "slash"), "slash");
+        assert_eq!(boolean_sub_in(&root, "bad"), "bad");
+        assert_eq!(boolean_sub_in(&root, "#"), "#");
+        // U+3000 is not C whitespace: `a\u{3000}b` is one token.
+        assert_eq!(boolean_sub_in(&root, "a\u{3000}b"), "x");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
