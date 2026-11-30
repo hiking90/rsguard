@@ -238,7 +238,7 @@ pub(crate) fn context_for_media_in(path: &Path, media: &str) -> Result<Option<Se
         // The on-disk form is raw — let SecurityContext materialize
         // the trans form on demand.
         let ctx = text::utf8(ctx, "context_for_media")?;
-        return Ok(Some(SecurityContext::from_raw(ctx.to_owned())));
+        return Ok(Some(SecurityContext::from_raw(ctx)));
     }
     Ok(None)
 }

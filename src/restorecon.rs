@@ -2055,7 +2055,7 @@ mod tests {
     }
 
     fn portions(cur: &str, want: &str, set_user_role: bool) -> Result<Option<String>> {
-        let cur = crate::SecurityContext::from_raw(cur.to_owned());
+        let cur = crate::SecurityContext::from_raw(cur);
         compare_portions(&cur, want, set_user_role).map(|c| c.map(|c| c.raw().to_owned()))
     }
 

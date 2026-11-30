@@ -1905,7 +1905,7 @@ mod tests {
     // answer as the shared cache would.
 
     fn ctx(raw: &str) -> SecurityContext {
-        SecurityContext::from_raw(raw.to_owned())
+        SecurityContext::from_raw(raw)
     }
 
     fn entry(allowed: AccessVector, decided: AccessVector, flags: u32) -> AvcEntry {

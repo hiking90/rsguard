@@ -134,7 +134,7 @@ pub mod __bench {
 
         /// A context taken as is, without asking the policy.
         pub fn context(raw: &str) -> crate::SecurityContext {
-            crate::SecurityContext::from_raw(raw.to_owned())
+            crate::SecurityContext::from_raw(raw)
         }
 
         pub fn sid(&self, context: &crate::SecurityContext) -> Result<crate::SecurityId> {

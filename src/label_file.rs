@@ -2417,12 +2417,9 @@ impl LabelFile {
                 if cand.ctx_raw == "<<none>>" {
                     return Err(not_found());
                 }
-                let context_raw = cand.ctx_raw.to_owned();
                 let ctx = match cand.ctx_trans {
-                    Some(t) => {
-                        crate::SecurityContext::from_raw_with_trans(context_raw, t.to_owned())
-                    }
-                    None => crate::SecurityContext::from_raw(context_raw),
+                    Some(t) => crate::SecurityContext::from_raw_with_trans(cand.ctx_raw, t),
+                    None => crate::SecurityContext::from_raw(cand.ctx_raw),
                 };
                 let mut rec = LookupRecord::new(ctx, true, cand.lineno as u32);
                 rec.prefix_len = cand.prefix_len as u32;

@@ -109,8 +109,7 @@ fn finalize(bytes: Vec<u8>) -> Result<SecurityContext> {
         return Err(Error::from_errno("getxattr", rustix::io::Errno::NOTSUP));
     }
     let raw = std::str::from_utf8(&bytes[..trimmed_end])
-        .map_err(|e| Error::not_utf8("xattr::finalize", e))?
-        .to_owned();
+        .map_err(|e| Error::not_utf8("xattr::finalize", e))?;
     Ok(SecurityContext::from_raw(raw))
 }
 
@@ -240,7 +239,7 @@ mod tests {
     use std::io::Write;
 
     fn synth_ctx(raw: &str) -> SecurityContext {
-        SecurityContext::from_raw(raw.to_owned())
+        SecurityContext::from_raw(raw)
     }
 
     #[test]
