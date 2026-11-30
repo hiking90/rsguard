@@ -85,11 +85,7 @@ fn main() -> std::process::ExitCode {
             return ExitCode::from(1);
         }
     };
-    let label = match LabelFile::builder()
-        .path(input.clone())
-        .base_only(true)
-        .build()
-    {
+    let label = match LabelFile::builder().path(&input).base_only(true).build() {
         Ok(l) => l,
         Err(e) => {
             eprintln!("rsfcontext_compile: load failed: {}", e);

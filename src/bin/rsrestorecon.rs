@@ -277,7 +277,7 @@ fn main() -> ExitCode {
         }
     };
     let mut builder = LabelFile::builder();
-    if let Some(p) = cli.fc_path.clone() {
+    if let Some(p) = &cli.fc_path {
         builder = builder.path(p);
     }
     #[cfg(not(target_os = "android"))]

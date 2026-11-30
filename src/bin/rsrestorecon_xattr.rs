@@ -121,7 +121,7 @@ fn main() -> ExitCode {
     }
 
     let mut builder = LabelFile::builder();
-    if let Some(p) = cli.fc_path.clone() {
+    if let Some(p) = &cli.fc_path {
         builder = builder.path(p);
     }
     let label = match builder.build() {
