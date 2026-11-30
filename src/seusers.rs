@@ -24,8 +24,6 @@
 //!   groups from sssd or LDAP count too.
 
 use std::ffi::CString;
-use std::fs::File;
-use std::io::{BufRead, BufReader};
 use std::path::Path;
 
 use crate::config::{FilePathIndex, PolicyRoot};
@@ -93,7 +91,7 @@ pub(crate) fn getseuser_in(
     if is_file_name(linux_user) {
         let path = cfg.dir().join("logins").join(linux_user);
         if let Ok(data) = std::fs::read(&path) {
-            if let Some(entry) = login_entry(&data, service) {
+            if let Some(entry) = login_entry(&data, service)? {
                 return Ok(entry);
             }
         }
@@ -129,17 +127,18 @@ fn lookup_in_file(
     mls: bool,
     mut in_group: impl FnMut(&str) -> bool,
 ) -> Result<Option<SeUserEntry>> {
-    let file = match File::open(seusers_path) {
-        Ok(f) => f,
+    let data = match std::fs::read(seusers_path) {
+        Ok(data) => data,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(Error::from_io_path("open", seusers_path, e)),
+        Err(e) => return Err(Error::from_io_path("read", seusers_path, e)),
     };
 
-    let mut group: Option<SeUserEntry> = None;
-    let mut default: Option<SeUserEntry> = None;
-    for (lineno, line) in BufReader::new(file).lines().enumerate() {
-        let line = line.map_err(|e| Error::from_io_path("read", seusers_path, e))?;
-        let (luser, entry) = match parse_seusers_line(&line, mls) {
+    // Entries stay bytes until one is chosen; only that one must be
+    // UTF-8 (libselinux returns whatever bytes it holds).
+    let mut group: Option<RawEntry<'_>> = None;
+    let mut default: Option<RawEntry<'_>> = None;
+    for (lineno, line) in crate::text::c_lines(&data).enumerate() {
+        let (luser, entry) = match parse_seusers_line(line, mls) {
             ParsedLine::Entry { luser, entry } => (luser, entry),
             ParsedLine::Skip => continue,
             ParsedLine::Malformed => {
@@ -152,19 +151,41 @@ fn lookup_in_file(
             }
         };
 
-        if luser == linux_user {
-            return Ok(Some(entry));
+        if luser == linux_user.as_bytes() {
+            return entry.to_entry().map(Some);
         }
-        if let Some(name) = luser.strip_prefix('%') {
-            if group.is_none() && in_group(name) {
+        if let Some(name) = luser.strip_prefix(b"%") {
+            // A group name that is not UTF-8 names no group NSS knows
+            // under a `&str`; libselinux's `getgrnam_r` would not find
+            // it either.
+            if group.is_none() && std::str::from_utf8(name).is_ok_and(&mut in_group) {
                 group = Some(entry);
             }
-        } else if luser == "__default__" && default.is_none() {
+        } else if luser == b"__default__" && default.is_none() {
             default = Some(entry);
         }
     }
 
-    Ok(group.or(default))
+    group.or(default).map(|e| e.to_entry()).transpose()
+}
+
+/// A seusers entry as the line holds it.
+struct RawEntry<'a> {
+    seuser: &'a [u8],
+    level: Option<&'a [u8]>,
+}
+
+impl RawEntry<'_> {
+    /// The chosen entry as strings; an error when it is not UTF-8.
+    fn to_entry(&self) -> Result<SeUserEntry> {
+        Ok(SeUserEntry {
+            seuser: crate::text::utf8(self.seuser, "getseuserbyname: seuser")?.to_owned(),
+            level: self
+                .level
+                .map(|l| crate::text::utf8(l, "getseuserbyname: level").map(str::to_owned))
+                .transpose()?,
+        })
+    }
 }
 
 fn identity(linux_user: &str) -> SeUserEntry {
@@ -176,7 +197,10 @@ fn identity(linux_user: &str) -> SeUserEntry {
 
 /// Outcome of parsing one seusers line.
 enum ParsedLine<'a> {
-    Entry { luser: &'a str, entry: SeUserEntry },
+    Entry {
+        luser: &'a [u8],
+        entry: RawEntry<'a>,
+    },
     Skip,
     Malformed,
 }
@@ -186,22 +210,27 @@ enum ParsedLine<'a> {
 /// The seuser runs to the next `:`, or without one to the first blank,
 /// and must not be empty. With `mls` and that `:`, the level runs to the
 /// next blank and must not be empty; otherwise there is no level.
-fn parse_seusers_line(line: &str, mls: bool) -> ParsedLine<'_> {
-    let start = line.trim_start();
-    if start.is_empty() || start.starts_with('#') {
+fn parse_seusers_line(line: &[u8], mls: bool) -> ParsedLine<'_> {
+    use crate::text::{split_token, trim_start};
+
+    /// `s` split at its first `:`, without the `:`.
+    fn split_colon(s: &[u8]) -> Option<(&[u8], &[u8])> {
+        let i = s.iter().position(|&b| b == b':')?;
+        Some((&s[..i], &s[i + 1..]))
+    }
+
+    let start = trim_start(line);
+    if start.is_empty() || start[0] == b'#' {
         return ParsedLine::Skip;
     }
 
-    let Some((luser, rest)) = start.split_once(':') else {
+    let Some((luser, rest)) = split_colon(start) else {
         return ParsedLine::Malformed;
     };
 
-    let (seuser, level_part) = match rest.split_once(':') {
+    let (seuser, level_part) = match split_colon(rest) {
         Some((seuser, after)) => (seuser, Some(after)),
-        None => {
-            let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
-            (&rest[..end], None)
-        }
+        None => (split_token(rest).0, None),
     };
     if seuser.is_empty() {
         return ParsedLine::Malformed;
@@ -209,22 +238,18 @@ fn parse_seusers_line(line: &str, mls: bool) -> ParsedLine<'_> {
 
     let level = match level_part {
         Some(after) if mls => {
-            let end = after.find(char::is_whitespace).unwrap_or(after.len());
-            let level = &after[..end];
+            let level = split_token(after).0;
             if level.is_empty() {
                 return ParsedLine::Malformed;
             }
-            Some(level.to_owned())
+            Some(level)
         }
         _ => None,
     };
 
     ParsedLine::Entry {
         luser,
-        entry: SeUserEntry {
-            seuser: seuser.to_owned(),
-            level,
-        },
+        entry: RawEntry { seuser, level },
     }
 }
 
@@ -232,8 +257,9 @@ fn parse_seusers_line(line: &str, mls: bool) -> ParsedLine<'_> {
 /// `getseuser` picks it: the first line starting `<service>:`, else the
 /// last line starting `*:`. The line is `<key>:<seuser>:<level>`; the
 /// level loses one trailing newline. `None` when no line applies or the
-/// chosen one lacks a second `:`.
-fn login_entry(data: &[u8], service: Option<&str>) -> Option<SeUserEntry> {
+/// chosen one lacks a second `:`; an error when its seuser or level is
+/// not UTF-8, which libselinux would return as bytes.
+fn login_entry(data: &[u8], service: Option<&str>) -> Result<Option<SeUserEntry>> {
     let mut chosen: Option<&[u8]> = None;
     for line in data.split_inclusive(|&b| b == b'\n') {
         if line.starts_with(b"*:") {
@@ -246,14 +272,19 @@ fn login_entry(data: &[u8], service: Option<&str>) -> Option<SeUserEntry> {
             break;
         }
     }
-    let line = std::str::from_utf8(chosen?).ok()?;
-    let (_, rest) = line.split_once(':')?;
-    let (seuser, level) = rest.split_once(':')?;
-    let level = level.strip_suffix('\n').unwrap_or(level);
-    Some(SeUserEntry {
-        seuser: seuser.to_owned(),
-        level: Some(level.to_owned()),
-    })
+    // The record is a C string: it ends at its first NUL.
+    let Some(line) = chosen.and_then(|l| l.split(|&b| b == 0).next()) else {
+        return Ok(None);
+    };
+    let mut parts = line.splitn(3, |&b| b == b':');
+    let (Some(_), Some(seuser), Some(level)) = (parts.next(), parts.next(), parts.next()) else {
+        return Ok(None);
+    };
+    let level = level.strip_suffix(b"\n").unwrap_or(level);
+    Ok(Some(SeUserEntry {
+        seuser: crate::text::utf8(seuser, "getseuser: seuser")?.to_owned(),
+        level: Some(crate::text::utf8(level, "getseuser: level")?.to_owned()),
+    }))
 }
 
 /// NSS lookups for `%group` lines, as libselinux's `get_default_gid`
@@ -380,7 +411,7 @@ mod tests {
     struct Fixture(std::path::PathBuf);
 
     impl Fixture {
-        fn new(contents: &str) -> Self {
+        fn new(contents: impl AsRef<[u8]>) -> Self {
             use std::sync::atomic::{AtomicU64, Ordering};
             static N: AtomicU64 = AtomicU64::new(0);
             let dir = std::env::var_os("CARGO_TARGET_TMPDIR")
@@ -422,9 +453,11 @@ mod tests {
     }
 
     fn entry(line: &str, mls: bool) -> Option<(String, String, Option<String>)> {
-        match parse_seusers_line(line, mls) {
+        match parse_seusers_line(line.as_bytes(), mls) {
             ParsedLine::Entry { luser, entry } => {
-                Some((luser.to_owned(), entry.seuser, entry.level))
+                let entry = entry.to_entry().expect("UTF-8 entry");
+                let luser = String::from_utf8(luser.to_vec()).expect("UTF-8 luser");
+                Some((luser, entry.seuser, entry.level))
             }
             ParsedLine::Skip => None,
             ParsedLine::Malformed => Some(("!".into(), "!".into(), None)),
@@ -528,19 +561,48 @@ mod tests {
 
     #[test]
     fn login_files_pick_the_service_then_the_last_wildcard() {
+        let login = |data: &[u8], service| login_entry(data, service).unwrap();
         let data = b"*:user_u:s0\nsshd:staff_u:s0-s0:c0.c1023\n*:guest_u:s0\n";
-        assert_eq!(
-            login_entry(data, Some("sshd")),
-            su("staff_u", "s0-s0:c0.c1023")
-        );
+        assert_eq!(login(data, Some("sshd")), su("staff_u", "s0-s0:c0.c1023"));
         // `sshd` stops the scan, so the later `*` line is not reached.
-        assert_eq!(login_entry(data, Some("login")), su("guest_u", "s0"));
-        assert_eq!(login_entry(data, None), su("guest_u", "s0"));
+        assert_eq!(login(data, Some("login")), su("guest_u", "s0"));
+        assert_eq!(login(data, None), su("guest_u", "s0"));
         // A service is matched as a whole word before ':'.
-        assert_eq!(login_entry(b"sshd2:x_u:s0\n", Some("sshd")), None);
+        assert_eq!(login(b"sshd2:x_u:s0\n", Some("sshd")), None);
         // Without a level the line does not count.
-        assert_eq!(login_entry(b"*:user_u\n", None), None);
-        assert_eq!(login_entry(b"", Some("sshd")), None);
+        assert_eq!(login(b"*:user_u\n", None), None);
+        assert_eq!(login(b"", Some("sshd")), None);
+        // Bytes that are not UTF-8 on another line do not matter; the
+        // record ends at a NUL.
+        assert_eq!(
+            login(b"*:\xff_u:s0\nsshd:staff_u:s0\0junk\n", Some("sshd")),
+            su("staff_u", "s0")
+        );
+        // The chosen record must be UTF-8: libselinux returns its bytes.
+        assert!(login_entry(b"*:\xff_u:s0\n", None).is_err());
+    }
+
+    /// Lines are bytes split on C `isspace`, as `process_seusers` reads
+    /// them: a line that is not UTF-8 is skipped as a non-match, and only
+    /// the entry chosen must be UTF-8.
+    #[test]
+    fn seusers_lines_are_read_as_bytes() {
+        let mut body = b"\xff:x_u:s0\n__default__:user_u:s0\n".to_vec();
+        body.extend_from_slice("alice\u{3000}:a_u:s0\n".as_bytes());
+        let f = Fixture::new(body);
+        let none = |_: &str| false;
+        let found = lookup_in_file(&f.0, "bob", true, none).unwrap();
+        assert_eq!(found, Some(su("user_u", "s0").unwrap()));
+        // U+3000 is not C whitespace: it is part of the luser.
+        let found = lookup_in_file(&f.0, "alice\u{3000}", true, none).unwrap();
+        assert_eq!(found, Some(su("a_u", "s0").unwrap()));
+        // `\v` ends the seuser, as `isspace` does.
+        let f = Fixture::new("bob:b_u\x0bjunk\n");
+        let found = lookup_in_file(&f.0, "bob", false, none).unwrap();
+        assert_eq!(found.map(|e| e.seuser).as_deref(), Some("b_u"));
+        // The chosen entry is not UTF-8.
+        let f = Fixture::new(b"bob:\xff_u:s0\n");
+        assert!(lookup_in_file(&f.0, "bob", true, none).is_err());
     }
 
     #[test]

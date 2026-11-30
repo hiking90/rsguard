@@ -202,6 +202,17 @@ items separated by commas).
   whose file kind byte is above 7 fails to load.
 - A `.subs` line is read whole; libselinux reads it in 1024-byte
   pieces, so it splits a longer line into several.
+- The other policy text files (`seusers`, `logins/`, `default_type`,
+  `media`, `customizable_types`, `securetty_types`, the context lists,
+  `booleans.subs_dist`) are read as bytes split on C `isspace`, as
+  libselinux reads them, with two differences:
+  - a field a lookup returns (a seuser, level, type or context) that is
+    not UTF-8 is an error, where libselinux returns its bytes;
+    `boolean_sub`, which cannot fail, gives the name back;
+  - a line is read whole. libselinux reads `customizable_types`,
+    `default_type` and `media` lines into fixed buffers (a page, 250
+    bytes, `PATH_MAX`), splitting a longer line, and its `matchmediacon`
+    drops the last character of a last line without a newline.
 - Some fixes from libselinux 3.12 are taken ahead of its release:
   - a `file_contexts` regex matches the whole path as `^(?:re)$`
     (3.11 and earlier compiled `^re$`, so `/a|/b` also matched `/abc`

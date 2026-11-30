@@ -29,13 +29,13 @@
 //! `errno = ENOENT` so callers don't have to special-case the file's
 //! absence.
 
-use std::fs::File;
-use std::io::{self, BufRead, BufReader};
+use std::io;
 use std::path::Path;
 use std::sync::{Arc, RwLock};
 
 use crate::config::{FilePathIndex, PolicyRoot};
 use crate::errors::*;
+use crate::text;
 use crate::SecurityContext;
 
 /// Cache for the two parsers on the AVC hot path
@@ -74,72 +74,38 @@ pub(crate) fn invalidate_caches() {
     }
 }
 
-/// Open `path` for reading. ENOENT collapses to `Ok(None)` — the
-/// "policy ships no such file, treat as empty" fallback. Other IO
-/// errors propagate.
-fn open_optional(path: &Path) -> Result<Option<File>> {
-    match File::open(path) {
-        Ok(f) => Ok(Some(f)),
+/// The bytes of `path`. ENOENT collapses to `Ok(None)` — the "policy
+/// ships no such file, treat as empty" fallback. Other IO errors
+/// propagate.
+///
+/// The readers below take the bytes apart as libselinux does (see
+/// [`crate::text`]): only a `\n` ends a line, so a `\r` before it stays
+/// part of the line, as after libselinux's newline strip.
+fn read_optional(path: &Path) -> Result<Option<Vec<u8>>> {
+    match std::fs::read(path) {
+        Ok(data) => Ok(Some(data)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(Error::from_io_path("policy_files::open", path, e)),
+        Err(e) => Err(Error::from_io_path("policy_files::read", path, e)),
     }
 }
 
-/// Drop a trailing `\r` left behind by `BufReader::lines()` (which
-/// only strips `\n`). libselinux's `buf[strlen-1]=0` has the same
-/// off-by-one in reverse — it removes the `\n` but leaves the `\r`.
-/// Stripping here means a CRLF-encoded policy file produces the same
-/// answers as the canonical LF form, which is the user's intent.
-fn strip_cr(mut s: String) -> String {
-    if s.ends_with('\r') {
-        s.pop();
-    }
-    s
+/// Parse `customizable_types`: each line whole, as libselinux's
+/// `customizable_init` keeps it. A line that is not UTF-8 cannot equal
+/// a type name and is left out.
+fn parse_customizable(data: &[u8]) -> Vec<String> {
+    text::c_lines(data)
+        .filter(|l| !l.is_empty())
+        .filter_map(|l| std::str::from_utf8(l).ok().map(str::to_owned))
+        .collect()
 }
 
-/// Read every line, mapping IO errors back to the source path. Used
-/// by the cached parsers where we want the whole file in memory.
-fn read_lines(path: &Path) -> Result<Option<Vec<String>>> {
-    let Some(file) = open_optional(path)? else {
-        return Ok(None);
-    };
-    let mut out = Vec::new();
-    for line in BufReader::new(file).lines() {
-        match line {
-            Ok(l) => out.push(strip_cr(l)),
-            Err(e) => return Err(Error::from_io_path("policy_files::read", path, e)),
-        }
-    }
-    Ok(Some(out))
-}
-
-/// libselinux's "skip leading whitespace, take the first whitespace-
-/// delimited token" idiom — used by `securetty_types` and `media_context`.
-/// Returns `None` for blank-after-strip lines.
-fn first_token(line: &str) -> Option<&str> {
-    let start = line.trim_start();
-    if start.is_empty() {
-        return None;
-    }
-    let end = start
-        .find(char::is_whitespace)
-        .map(|i| &start[..i])
-        .unwrap_or(start);
-    Some(end)
-}
-
-/// Parse `customizable_types`: one type name per line, no whitespace
-/// stripping. Matches libselinux's `customizable_init` exactly.
-fn parse_customizable(lines: Vec<String>) -> Vec<String> {
-    lines.into_iter().filter(|l| !l.is_empty()).collect()
-}
-
-/// Parse `securetty_types`: leading-WS strip + first token, skipping
-/// blank lines.
-fn parse_securetty(lines: Vec<String>) -> Vec<String> {
-    lines
-        .iter()
-        .filter_map(|l| first_token(l).map(str::to_owned))
+/// Parse `securetty_types`: the first token of each line that has
+/// one, as `selinux_check_securetty_context` compares it.
+fn parse_securetty(data: &[u8]) -> Vec<String> {
+    text::c_lines(data)
+        .map(|l| text::split_token(text::trim_start(l)).0)
+        .filter(|t| !t.is_empty())
+        .filter_map(|t| std::str::from_utf8(t).ok().map(str::to_owned))
         .collect()
 }
 
@@ -149,10 +115,7 @@ fn customizable_list(path: &Path) -> Result<Arc<Vec<String>>> {
             return Ok(Arc::clone(list));
         }
     }
-    let list = match read_lines(path)? {
-        Some(lines) => Arc::new(parse_customizable(lines)),
-        None => Arc::new(Vec::new()),
-    };
+    let list = Arc::new(read_optional(path)?.map_or_else(Vec::new, |d| parse_customizable(&d)));
     if let Ok(mut g) = caches().customizable.write() {
         *g = Some(Arc::clone(&list));
     }
@@ -165,10 +128,7 @@ fn securetty_list(path: &Path) -> Result<Arc<Vec<String>>> {
             return Ok(Arc::clone(list));
         }
     }
-    let list = match read_lines(path)? {
-        Some(lines) => Arc::new(parse_securetty(lines)),
-        None => Arc::new(Vec::new()),
-    };
+    let list = Arc::new(read_optional(path)?.map_or_else(Vec::new, |d| parse_securetty(&d)));
     if let Ok(mut g) = caches().securetty.write() {
         *g = Some(Arc::clone(&list));
     }
@@ -195,7 +155,7 @@ pub(crate) fn customizable_types(root: &PolicyRoot) -> Result<Arc<Vec<String>>> 
         return customizable_list(path);
     }
     Ok(Arc::new(
-        read_lines(path)?.map_or_else(Vec::new, parse_customizable),
+        read_optional(path)?.map_or_else(Vec::new, |d| parse_customizable(&d)),
     ))
 }
 
@@ -215,7 +175,7 @@ pub(crate) fn securetty_types(root: &PolicyRoot) -> Result<Arc<Vec<String>>> {
         return securetty_list(path);
     }
     Ok(Arc::new(
-        read_lines(path)?.map_or_else(Vec::new, parse_securetty),
+        read_optional(path)?.map_or_else(Vec::new, |d| parse_securetty(&d)),
     ))
 }
 
@@ -230,18 +190,16 @@ pub fn default_type_for_role(role: &str) -> Result<Option<String>> {
 }
 
 pub(crate) fn default_type_for_role_in(path: &Path, role: &str) -> Result<Option<String>> {
-    let Some(file) = open_optional(path)? else {
+    let Some(data) = read_optional(path)? else {
         return Ok(None);
     };
-    for line in BufReader::new(file).lines() {
-        let line = strip_cr(line.map_err(|e| Error::from_io_path("policy_files::read", path, e))?);
-        let start = line.trim_start();
-        if start.is_empty() {
-            continue;
-        }
-        if let Some(rest) = start.strip_prefix(role) {
-            if let Some(ty) = rest.strip_prefix(':') {
-                return Ok(Some(ty.to_owned()));
+    for line in text::c_lines(&data) {
+        // The rest of the first `<role>:` line, trailing blanks and all,
+        // as `find_default_type` copies it.
+        let start = text::trim_start(line);
+        if let Some(rest) = start.strip_prefix(role.as_bytes()) {
+            if let Some(ty) = rest.strip_prefix(b":") {
+                return Ok(Some(text::utf8(ty, "default_type")?.to_owned()));
             }
         }
     }
@@ -263,29 +221,23 @@ pub fn context_for_media(media: &str) -> Result<Option<SecurityContext>> {
 }
 
 pub(crate) fn context_for_media_in(path: &Path, media: &str) -> Result<Option<SecurityContext>> {
-    let Some(file) = open_optional(path)? else {
+    let Some(data) = read_optional(path)? else {
         return Ok(None);
     };
-    for line in BufReader::new(file).lines() {
-        let line = strip_cr(line.map_err(|e| Error::from_io_path("policy_files::read", path, e))?);
-        let start = line.trim_start();
-        if start.is_empty() {
+    for line in text::c_lines(&data) {
+        // The first token is the media name; a line with nothing after
+        // it is skipped, as in `matchmediacon`.
+        let (key, rest) = text::split_token(text::trim_start(line));
+        if key.is_empty() || rest.is_empty() || key != media.as_bytes() {
             continue;
         }
-        // First whitespace-separated token = media key.
-        let Some(ws) = start.find(char::is_whitespace) else {
-            continue;
-        };
-        let (key, rest) = (&start[..ws], &start[ws..]);
-        if key != media {
-            continue;
-        }
-        let ctx = rest.trim_start();
+        let ctx = text::trim_start(rest);
         if ctx.is_empty() {
             return Ok(None);
         }
         // The on-disk form is raw — let SecurityContext materialize
         // the trans form on demand.
+        let ctx = text::utf8(ctx, "context_for_media")?;
         return Ok(Some(SecurityContext::from_raw(ctx.to_owned())));
     }
     Ok(None)
@@ -303,21 +255,25 @@ pub(crate) fn context_for_media_in(path: &Path, media: &str) -> Result<Option<Se
 /// match. Mirrors the per-line behavior of libselinux's
 /// `get_context_user` in `get_context_list.c`.
 pub(crate) fn parse_context_line<'a>(
-    line: &'a str,
+    line: &'a [u8],
     fromrole: &str,
     fromtype: &str,
-) -> Option<Vec<&'a str>> {
-    let trimmed = line.trim_start();
-    if trimmed.is_empty() {
+) -> Option<Vec<&'a [u8]>> {
+    // libselinux skips a line with nothing after its first token.
+    let (first, rest) = text::split_token(text::trim_start(line));
+    if first.is_empty() || rest.is_empty() {
         return None;
     }
-    let mut tokens = trimmed.split_whitespace();
-    let first = tokens.next()?;
-    let (linerole, linetype) = first.split_once(':')?;
-    if linerole != fromrole || linetype != fromtype {
+    // The role runs to the first ':' and the type from there to the
+    // next ':', so a level in the first field (`system_r:sshd_t:s0`, as
+    // MLS policies write it) is not compared.
+    let colon = first.iter().position(|&b| b == b':')?;
+    let (linerole, after) = (&first[..colon], &first[colon + 1..]);
+    let linetype = after.split(|&b| b == b':').next().unwrap_or(after);
+    if linerole != fromrole.as_bytes() || linetype != fromtype.as_bytes() {
         return None;
     }
-    Some(tokens.collect())
+    Some(text::fields(rest).collect())
 }
 
 /// Build a full SELinux context from a `role:type[:level]` partial,
@@ -381,15 +337,19 @@ pub(crate) fn process_ordered_context_file(
     selinux: &crate::init::Selinux,
     reachable: &mut Vec<String>,
 ) -> Result<()> {
-    let Some(file) = open_optional(path)? else {
+    let Some(data) = read_optional(path)? else {
         return Ok(());
     };
-    for line in BufReader::new(file).lines() {
-        let line = line.map_err(|e| Error::from_io_path("policy_files::read", path, e))?;
-        let Some(partials) = parse_context_line(&line, fromrole, fromtype) else {
+    for line in text::c_lines(&data) {
+        let Some(partials) = parse_context_line(line, fromrole, fromtype) else {
             continue;
         };
         for partial in partials {
+            // A partial that is not UTF-8 names nothing the policy
+            // defines; libselinux's `security_check_context` rejects it.
+            let Ok(partial) = std::str::from_utf8(partial) else {
+                continue;
+            };
             let Some(usercon) = build_user_context(linux_user, partial, fromlevel) else {
                 continue;
             };
@@ -467,7 +427,18 @@ mod tests {
     use super::*;
     use std::io::Write;
 
-    fn write_fixture(tag: &str, contents: &str) -> std::path::PathBuf {
+    /// [`super::parse_context_line`] on a `&str` line, for the tests.
+    fn parse_context_line<'a>(line: &'a str, role: &str, ty: &str) -> Option<Vec<&'a str>> {
+        let partials = super::parse_context_line(line.as_bytes(), role, ty)?;
+        Some(
+            partials
+                .into_iter()
+                .map(|p| std::str::from_utf8(p).unwrap())
+                .collect(),
+        )
+    }
+
+    fn write_fixture(tag: &str, contents: impl AsRef<[u8]>) -> std::path::PathBuf {
         let dir = std::env::var_os("CARGO_TARGET_TMPDIR")
             .map(std::path::PathBuf::from)
             .unwrap_or_else(std::env::temp_dir);
@@ -481,7 +452,7 @@ mod tests {
                 .unwrap_or(0),
         ));
         let mut f = std::fs::File::create(&path).expect("create fixture");
-        f.write_all(contents.as_bytes()).expect("write fixture");
+        f.write_all(contents.as_ref()).expect("write fixture");
         path
     }
 
@@ -502,18 +473,15 @@ mod tests {
     }
 
     #[test]
-    fn first_token_strips_and_takes_first_word() {
-        assert_eq!(first_token("user_t\n"), Some("user_t"));
-        assert_eq!(first_token("   user_t   trailing\n"), Some("user_t"));
-        assert_eq!(first_token("\t\t  type_a"), Some("type_a"));
-        assert_eq!(first_token("   "), None);
-        assert_eq!(first_token(""), None);
-    }
-
-    #[test]
     fn parse_customizable_keeps_exact_lines() {
-        let raw = vec!["type_a".to_owned(), "".to_owned(), "type_b".to_owned()];
-        assert_eq!(parse_customizable(raw), vec!["type_a", "type_b"]);
+        // Each line whole, `\r` and blanks included, as
+        // `customizable_init` keeps it; one that is not UTF-8, or the
+        // part of a line after a NUL, cannot be a type name.
+        let data = b"type_a\n\ntype_b\r\n type_c\n\xff_t\ntype_d\0x\n";
+        assert_eq!(
+            parse_customizable(data),
+            vec!["type_a", "type_b\r", " type_c", "type_d"]
+        );
     }
 
     #[test]
@@ -523,13 +491,14 @@ mod tests {
         // drops the rest, regardless of what's in it. We test that
         // directly: the trailing word here is dropped because it
         // follows the first token, not because `#` means anything.
-        let raw = vec![
-            "  user_tty_t".to_owned(),
-            "".to_owned(),
-            "sysadm_tty_t   trailing_word_is_dropped".to_owned(),
-            "   ".to_owned(),
-        ];
-        assert_eq!(parse_securetty(raw), vec!["user_tty_t", "sysadm_tty_t"],);
+        // Whitespace is C `isspace` (`\v`, `\r` yes, U+3000 no).
+        let mut data = b"  user_tty_t\n\nsysadm_tty_t   trailing_word_is_dropped\n   \n".to_vec();
+        data.extend_from_slice(b"\x0bvt_t\x0b\r\n\xff_t\n");
+        data.extend_from_slice("a\u{3000}b_t\n".as_bytes());
+        assert_eq!(
+            parse_securetty(&data),
+            vec!["user_tty_t", "sysadm_tty_t", "vt_t", "a\u{3000}b_t"],
+        );
     }
 
     #[test]
@@ -547,39 +516,58 @@ mod tests {
         let _ = std::fs::remove_file(&p);
     }
 
+    /// Only the `\n` ends a line, as after libselinux's newline strip: a
+    /// CRLF file keeps the `\r` in the type, as `get_default_type`
+    /// returns it.
     #[test]
-    fn strip_cr_drops_only_trailing_cr() {
-        assert_eq!(strip_cr("foo\r".to_owned()), "foo");
-        assert_eq!(strip_cr("foo".to_owned()), "foo");
-        assert_eq!(strip_cr("\r".to_owned()), "");
-        // Only trailing — embedded \r is preserved (no policy file
-        // uses one, but defensively we don't munge data we don't own).
-        assert_eq!(strip_cr("a\rb".to_owned()), "a\rb");
-    }
-
-    #[test]
-    fn default_type_for_role_handles_crlf_fixture() {
+    fn default_type_for_role_keeps_a_cr_as_libselinux_does() {
         let p = write_fixture("default-type-crlf", "user_r:user_t\r\nstaff_r:staff_t\r\n");
         let v = default_type_for_role_in(&p, "user_r").unwrap();
-        assert_eq!(v.as_deref(), Some("user_t"));
-        let v = default_type_for_role_in(&p, "staff_r").unwrap();
-        assert_eq!(v.as_deref(), Some("staff_t"));
+        assert_eq!(v.as_deref(), Some("user_t\r"));
         let _ = std::fs::remove_file(&p);
     }
 
+    /// A line that is not UTF-8 is skipped as a non-match; a matched
+    /// type that is not UTF-8 is an error. `\v` is C whitespace.
     #[test]
-    fn context_for_media_handles_crlf_fixture() {
+    fn default_type_for_role_reads_bytes() {
+        let p = write_fixture("default-type-bytes", b"\xff_r:x_t\n\x0buser_r:user_t\n");
+        let v = default_type_for_role_in(&p, "user_r").unwrap();
+        assert_eq!(v.as_deref(), Some("user_t"));
+        let _ = std::fs::remove_file(&p);
+        let p = write_fixture("default-type-bad", b"user_r:\xff_t\n");
+        assert!(default_type_for_role_in(&p, "user_r").is_err());
+        let _ = std::fs::remove_file(&p);
+    }
+
+    /// The context runs to the end of the line, so a CRLF file keeps the
+    /// `\r` in it, as `matchmediacon` does.
+    #[test]
+    fn context_for_media_keeps_a_cr_as_libselinux_does() {
         let p = write_fixture(
             "media-crlf",
             "cdrom    system_u:object_r:removable_t:s0\r\n",
         );
         let v = context_for_media_in(&p, "cdrom").unwrap();
-        // The trailing \r MUST be stripped — otherwise the resulting
-        // SecurityContext carries garbage the kernel will reject.
         assert_eq!(
             v.as_ref().map(SecurityContext::raw),
-            Some("system_u:object_r:removable_t:s0"),
+            Some("system_u:object_r:removable_t:s0\r"),
         );
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn context_for_media_reads_bytes() {
+        let mut body = b"\xff x\n".to_vec();
+        body.extend_from_slice("cd\u{3000}rom u:r:a_t\ncdrom\x0bu:r:b_t\0junk\n".as_bytes());
+        let p = write_fixture("media-bytes", body);
+        let v = context_for_media_in(&p, "cdrom").unwrap();
+        assert_eq!(v.as_ref().map(SecurityContext::raw), Some("u:r:b_t"));
+        let v = context_for_media_in(&p, "cd\u{3000}rom").unwrap();
+        assert_eq!(v.as_ref().map(SecurityContext::raw), Some("u:r:a_t"));
+        let _ = std::fs::remove_file(&p);
+        let p = write_fixture("media-bad", b"cdrom u:r:\xff_t\n");
+        assert!(context_for_media_in(&p, "cdrom").is_err());
         let _ = std::fs::remove_file(&p);
     }
 
@@ -657,6 +645,37 @@ mod tests {
         assert!(parse_context_line("foo_r:bar_t baz", "u", "t").is_none());
         // Missing colon in leading token.
         assert!(parse_context_line("foo_r staff_r:staff_t", "foo_r", "staff").is_none());
+    }
+
+    /// libselinux's `get_context_user` compares the role and the type of
+    /// the first field only, and skips a line that has nothing after it.
+    #[test]
+    fn parse_context_line_reads_the_first_field_as_libselinux_does() {
+        // A level in the first field, as Fedora's default_contexts has.
+        let line = "system_r:sshd_t:s0\t\tuser_r:user_t:s0 staff_r:staff_t:s0";
+        assert_eq!(
+            parse_context_line(line, "system_r", "sshd_t").as_deref(),
+            Some(["user_r:user_t:s0", "staff_r:staff_t:s0"].as_slice())
+        );
+        assert!(parse_context_line(line, "system_r", "sshd_t:s0").is_none());
+        // Only a first field: skipped, so the next line can match.
+        assert!(parse_context_line("system_r:sshd_t", "system_r", "sshd_t").is_none());
+        // A first field followed by blanks matches with no partials.
+        assert_eq!(
+            parse_context_line("system_r:sshd_t ", "system_r", "sshd_t").as_deref(),
+            Some([].as_slice())
+        );
+    }
+
+    /// The line is bytes split on C `isspace`: a first field that is not
+    /// UTF-8 cannot match, and partials come back as they are.
+    #[test]
+    fn parse_context_line_reads_bytes() {
+        assert!(super::parse_context_line(b"\xffr:t a_r:a_t", "r", "t").is_none());
+        let p = super::parse_context_line(b"r:t\x0ba_r:a_t \xff_r:b_t\r", "r", "t").unwrap();
+        assert_eq!(p, [&b"a_r:a_t"[..], b"\xff_r:b_t"]);
+        // U+3000 does not end the first field, so nothing follows it.
+        assert!(parse_context_line("r:t\u{3000}a_r:a_t", "r", "t").is_none());
     }
 
     #[test]

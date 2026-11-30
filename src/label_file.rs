@@ -3105,24 +3105,18 @@ fn parse_subs(buffer: &[u8], subs: &mut Vec<(PathBuf, PathBuf)>) {
     subs[first..].reverse();
 }
 
-/// `isspace` in the C locale: space, `\t`, `\n`, `\v`, `\f` and `\r`.
-/// Unlike [`u8::is_ascii_whitespace`] it includes `\v`.
-fn is_c_space(b: u8) -> bool {
-    matches!(b, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r')
-}
-
 /// The first three fields of a text `file_contexts` line, as
 /// libselinux 3.12's `read_spec_entries` reads them; `Ok(None)` for a
 /// blank line or a comment.
 ///
 /// The line ends at its first NUL byte, since libselinux handles it as
-/// a C string. Fields are split on [`is_c_space`] bytes. A comment or
+/// a C string. Fields are split on C `isspace` bytes. A comment or
 /// blank line is skipped before any field is checked, and only the
 /// three fields read must be UTF-8 (bc9969fc): a comment, or a fourth
 /// field, may hold any bytes.
 fn spec_fields(line: &[u8]) -> std::result::Result<Option<Vec<&str>>, std::str::Utf8Error> {
     let line = line.split(|&b| b == 0).next().unwrap_or_default();
-    let mut fields = line.split(|&b| is_c_space(b)).filter(|f| !f.is_empty());
+    let mut fields = crate::text::fields(line);
     let Some(first) = fields.next() else {
         return Ok(None);
     };
