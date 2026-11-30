@@ -33,8 +33,7 @@ fn selinux_or_skip(test: &str) -> bool {
 }
 
 fn root_or_skip(test: &str) -> bool {
-    // SAFETY: geteuid has no preconditions.
-    if unsafe { libc::geteuid() } == 0 {
+    if rustix::process::geteuid().is_root() {
         return true;
     }
     eprintln!("SKIP {test}: needs root (adb root)");

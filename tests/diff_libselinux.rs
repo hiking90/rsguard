@@ -369,11 +369,7 @@ fn phase1a_simple_parsers_match_libselinux() {
         let theirs = selinux::default_type_for_role(role);
         match (&ours, &theirs) {
             (Ok(Some(a)), Ok(b)) => {
-                let b = b.as_ptr();
-                // CAllocatedBlock<c_char> derefs to a C string.
-                let theirs_str = unsafe { std::ffi::CStr::from_ptr(b) }
-                    .to_string_lossy()
-                    .into_owned();
+                let theirs_str = b.as_c_str().to_string_lossy().into_owned();
                 assert_eq!(
                     a.as_str(),
                     theirs_str,
@@ -2282,11 +2278,6 @@ fn setenforce_and_load_policy_as_root() {
     assert_eq!(status.policy_load_count(), loads + 1);
 }
 
-extern "C" {
-    fn selinux_mkload_policy(preservebools: std::ffi::c_int) -> std::ffi::c_int;
-    fn selinux_getenforcemode(enforce: *mut std::ffi::c_int) -> std::ffi::c_int;
-}
-
 /// `load_policy_file` loads the installed policy, and so does
 /// libselinux's `selinux_mkload_policy`; which file each picks is
 /// compared by `load_policy_file_picks_the_file_libselinux_picks_as_root`.
@@ -2333,8 +2324,7 @@ fn load_policy_file_as_root() {
     }
     eprintln!("load_policy_file loaded {}", path.display());
 
-    // SAFETY: no pointers; libselinux logs and returns -1 on failure.
-    assert_eq!(unsafe { selinux_mkload_policy(0) }, 0, "libselinux's load");
+    selinux::policy::make_and_load().expect("libselinux's load");
     assert_eq!(status.policy_load_count(), loads + 2);
 
     // A boolean set at run time survives the reload.
@@ -2421,10 +2411,8 @@ fn load_policy_file_picks_the_file_libselinux_picks_as_root() {
         "rsguard took policy.{}",
         kv - 1
     );
-    // SAFETY: no pointers; libselinux logs and returns -1 on failure.
-    assert_eq!(
-        unsafe { selinux_mkload_policy(0) },
-        -1,
+    assert!(
+        selinux::policy::make_and_load().is_err(),
         "libselinux took policy.{}",
         kv - 1
     );
@@ -2436,8 +2424,7 @@ fn load_policy_file_picks_the_file_libselinux_picks_as_root() {
         selinux.load_policy_file(&ours).expect("rsguard's load"),
         file(kv - 2)
     );
-    // SAFETY: as above.
-    assert_eq!(unsafe { selinux_mkload_policy(0) }, 0, "libselinux's load");
+    selinux::policy::make_and_load().expect("libselinux's load");
     assert_eq!(status.policy_load_count(), loads + 2);
 }
 
@@ -2465,13 +2452,14 @@ fn init_load_policy_as_root() {
     let enforcing = selinux.is_enforcing().unwrap();
     // The expected mode comes from libselinux, not from the reader
     // under test.
-    let mut mode: std::ffi::c_int = 0;
-    // SAFETY: `mode` is a valid `int` for the call to write.
-    if unsafe { selinux_getenforcemode(&mut mode) } != 0 || mode < 0 {
-        eprintln!("SKIP init_load_policy_as_root: the config sets no mode to load in");
-        return;
-    }
-    let config_enforcing = mode == 1;
+    let config_enforcing = match selinux::boot_mode() {
+        Ok(selinux::SELinuxMode::Enforcing) => true,
+        Ok(selinux::SELinuxMode::Permissive) => false,
+        _ => {
+            eprintln!("SKIP init_load_policy_as_root: the config sets no mode to load in");
+            return;
+        }
+    };
     // The child switches the kernel to the config's mode, which is
     // global, not per namespace. Put the mode and the running policy
     // back even if an assertion below fails.
