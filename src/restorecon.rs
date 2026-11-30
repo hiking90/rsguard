@@ -95,7 +95,7 @@ use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use rustix::fs::{Dir, FileType, Mode, OFlags, Stat};
 
@@ -928,7 +928,7 @@ fn walk_root(
         opts,
         run,
         abort: AtomicBool::new(false),
-        first_error: Mutex::new(None),
+        first_error: OnceLock::new(),
         digest_written: AtomicU64::new(0),
         pin_outside_lock: threads > 1,
     };
@@ -967,8 +967,7 @@ fn walk_root(
     // dropping them writes nothing because none of them is complete.
     drop(state);
     stats.digest_written += shared.digest_written.load(Ordering::Relaxed);
-    let first_error = lock(&shared.first_error).take();
-    match first_error {
+    match shared.first_error.into_inner() {
         Some(err) => Err(err),
         None => Ok(stats),
     }
@@ -1159,7 +1158,9 @@ struct Shared<'a> {
     /// Set on the first counted error under `abort_on_error`; workers
     /// stop taking entries once they see it.
     abort: AtomicBool,
-    first_error: Mutex<Option<Error>>,
+    /// The first error counted under `abort_on_error`; later ones are
+    /// dropped.
+    first_error: OnceLock<Error>,
     /// Bumped from [`DirNode`]'s `Drop`, which may run on any worker.
     digest_written: AtomicU64,
     /// Hand non-directory entries to workers unpinned ([`Work::Named`]).
@@ -1392,7 +1393,7 @@ impl<'s> Shared<'_> {
             node.fail();
         }
         if self.opts.abort_on_error {
-            lock(&self.first_error).get_or_insert(err);
+            let _ = self.first_error.set(err);
             self.abort.store(true, Ordering::Relaxed);
         }
     }

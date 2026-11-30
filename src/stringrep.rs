@@ -37,10 +37,10 @@ use crate::init::Selinux;
 /// `RwLock<MappingTable>` underneath only protects the swap itself; this
 /// outer lock is what keeps `refresh_mapping`'s stale snapshot from
 /// silently overwriting an intervening `set_class_mapping` call.
-static MAPPING_WRITE: OnceLock<Mutex<()>> = OnceLock::new();
+static MAPPING_WRITE: Mutex<()> = Mutex::new(());
 
 fn mapping_write_lock() -> &'static Mutex<()> {
-    MAPPING_WRITE.get_or_init(|| Mutex::new(()))
+    &MAPPING_WRITE
 }
 
 /// Maximum number of permission vectors (access vector bits)
@@ -538,14 +538,14 @@ struct MappingTable {
     classes: Vec<MappedClass>,
 }
 
-static MAPPING: OnceLock<RwLock<Option<MappingTable>>> = OnceLock::new();
+static MAPPING: RwLock<Option<MappingTable>> = RwLock::new(None);
 
 /// Whether `MAPPING` holds a table. Written only by `set_mapping`, under
 /// the write lock.
 static MAPPING_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 fn mapping_lock() -> &'static RwLock<Option<MappingTable>> {
-    MAPPING.get_or_init(|| RwLock::new(None))
+    &MAPPING
 }
 
 /// Install a user-defined class/perm mapping. After this call all
