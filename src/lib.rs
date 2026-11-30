@@ -197,6 +197,8 @@ pub mod __bench {
 pub mod init;
 pub mod label;
 pub mod label_file;
+#[cfg(not(target_os = "android"))]
+mod load_policy;
 mod mmap;
 pub mod object_contexts;
 pub mod path;
@@ -225,6 +227,8 @@ pub use label::{LabelDigest, LookupRecord, VerifyResult};
 pub use label_file::{
     canonicalize_spec_context, ContextValidation, FileKind, LabelFile, LabelFileBuilder, LabelStats,
 };
+#[cfg(not(target_os = "android"))]
+pub use load_policy::{init_load_policy, InitPolicyLoad};
 pub use path::{PolicyRoot, SelinuxPaths};
 pub use peer::getpeercon;
 pub use policy_files::{context_for_media, default_type_for_role};

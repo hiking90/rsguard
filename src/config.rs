@@ -108,6 +108,19 @@ fn parse_require_seusers(value: &str) -> Option<bool> {
     }
 }
 
+/// The mode a `SELINUX=` value names, as `selinux_getenforcemode`
+/// reads it: past leading C whitespace, the word is matched as a prefix
+/// ignoring case, so an inline comment after it does not matter. `None`
+/// for any other value; libselinux then goes on to the next line.
+fn enforce_word(value: &[u8]) -> Option<&'static str> {
+    let value = crate::text::trim_start(value);
+    ["enforcing", "permissive", "disabled"]
+        .into_iter()
+        .find(|word| {
+            value.len() >= word.len() && value[..word.len()].eq_ignore_ascii_case(word.as_bytes())
+        })
+}
+
 /// The settings read from `/etc/selinux/config`; empty strings and
 /// `false` where the file says nothing.
 #[derive(Debug, Default, PartialEq)]
@@ -123,6 +136,17 @@ impl Settings {
     fn parse(data: &[u8]) -> Settings {
         let mut out = Settings::default();
         for line in data.split(|&b| b == b'\n') {
+            // `SELINUX=` is read by `selinux_getenforcemode`, a reader
+            // of its own: the tag must open the line, and the first
+            // line whose value it knows wins. It reads lines with
+            // `fgets` into a page, so a longer line becomes several and
+            // a piece after the first can open with the tag; here a
+            // line is read whole.
+            if out.enforce_mode.is_empty() {
+                if let Some(value) = line.strip_prefix(b"SELINUX=") {
+                    out.enforce_mode = enforce_word(value).unwrap_or_default().to_owned();
+                }
+            }
             let line = String::from_utf8_lossy(line);
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -140,22 +164,6 @@ impl Settings {
                 // (trailing whitespace already gone via line.trim()).
                 // Mirrors the case-insensitive tag match upstream.
                 out.policy_type = value.trim_start().to_string();
-            } else if key == "SELINUX" {
-                // libselinux's enforce reader matches the value as a
-                // case-insensitive *prefix* (so any inline comment
-                // after it is ignored) and the tag itself is
-                // case-sensitive. Normalize to the canonical token.
-                let v = value.trim_start().to_ascii_lowercase();
-                out.enforce_mode = if v.starts_with("enforcing") {
-                    "enforcing"
-                } else if v.starts_with("permissive") {
-                    "permissive"
-                } else if v.starts_with("disabled") {
-                    "disabled"
-                } else {
-                    ""
-                }
-                .to_string();
             } else if key == "REQUIRESEUSERS" {
                 // Case-sensitive tag, as libselinux's `strncmp`.
                 if let Some(v) = parse_require_seusers(value.trim_start()) {
@@ -550,6 +558,27 @@ mod require_seusers_tests {
         assert_eq!(s.policy_type, "mls");
         assert_eq!(s.enforce_mode, "permissive");
         assert!(s.require_seusers);
+    }
+
+    /// `SELINUX=` as `selinux_getenforcemode` reads it.
+    #[test]
+    fn enforce_mode_is_read_as_libselinux_does() {
+        let mode = |data: &[u8]| super::Settings::parse(data).enforce_mode;
+        assert_eq!(mode(b"SELINUX=Enforcing # on"), "enforcing");
+        assert_eq!(mode(b"SELINUX=\t\x0bpermissive\r"), "permissive");
+        // The first line it knows wins.
+        assert_eq!(mode(b"SELINUX=permissive\nSELINUX=enforcing"), "permissive");
+        // A value it does not know is passed over.
+        assert_eq!(mode(b"SELINUX=bogus\nSELINUX=disabled"), "disabled");
+        assert_eq!(mode(b"SELINUX=disabled\nSELINUX=bogus"), "disabled");
+        // The tag must open the line and is case-sensitive.
+        assert_eq!(mode(b" SELINUX=enforcing"), "");
+        assert_eq!(mode(b"selinux=enforcing"), "");
+        assert_eq!(mode(b"SELINUX =enforcing"), "");
+        assert_eq!(
+            mode(b"SELINUX=\xffenforcing\nSELINUX=permissive"),
+            "permissive"
+        );
     }
 
     /// The values as libselinux 3.11's `selinux_config.c` reads them.

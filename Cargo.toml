@@ -22,7 +22,7 @@ categories = ["os::linux-apis", "os::unix-apis"]
 
 [dependencies]
 thiserror = "2.0"
-rustix = { version = "1", features = ["fs", "mm", "event", "process", "thread", "param", "net"] }
+rustix = { version = "1", features = ["fs", "mm", "event", "process", "thread", "param", "net", "mount"] }
 strum_macros = "0.28"
 log = "0.4"
 regex-automata = { version = "0.4", features = ["std", "dfa-build", "dfa-onepass", "dfa-search"] }
