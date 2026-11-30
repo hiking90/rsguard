@@ -2288,7 +2288,9 @@ extern "C" {
 }
 
 /// `load_policy_file` loads the installed policy, and so does
-/// libselinux's `selinux_mkload_policy`. The kernel keeps a boolean changed at run time across the reload,
+/// libselinux's `selinux_mkload_policy`; which file each picks is
+/// compared by `load_policy_file_picks_the_file_libselinux_picks_as_root`.
+/// The kernel keeps a boolean changed at run time across the reload,
 /// which is why rsguard has nothing to preserve. Without root the load
 /// fails and changes nothing.
 #[test]
@@ -2367,6 +2369,76 @@ fn load_policy_file_as_root() {
         "{name} after the reload"
     );
     eprintln!("{name} kept {} across the reload", !before);
+}
+
+/// In a policy root of its own, `load_policy_file` picks the file
+/// libselinux's `selinux_mkload_policy` picks: with `policy.<kv>` (the
+/// kernel's version) not a policy and the running image at
+/// `policy.<kv-1>`, both load `policy.<kv>` and fail, and with the image
+/// only at `policy.<kv-2>`, both go down to it and load it. The image is
+/// the running policy, so the loads change nothing.
+#[test]
+fn load_policy_file_picks_the_file_libselinux_picks_as_root() {
+    let Ok(selinux) = rsguard::Selinux::as_self() else {
+        return;
+    };
+    if !rustix::process::geteuid().is_root() {
+        eprintln!("SKIP load_policy_file_picks_the_file_libselinux_picks_as_root: needs root");
+        return;
+    }
+    let status = rsguard::Status::new().expect("status page");
+    let kv = selinux.policy_version().expect("policyvers");
+    let running = std::fs::read(selinux.current_policy_path()).expect("read the running policy");
+
+    let base =
+        Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("mkload-{}", std::process::id()));
+    let dir = base.join("targeted");
+    let policy = dir.join("policy");
+    std::fs::create_dir_all(&policy).unwrap();
+
+    // libselinux's policy root is process-wide; put it back, and remove
+    // the files, even if an assertion fails.
+    struct Restore(std::path::PathBuf, std::path::PathBuf);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            selinux::policy::set_root_path(&self.0).expect("restore libselinux's policy root");
+            let _ = std::fs::remove_dir_all(&self.1);
+        }
+    }
+    let system_root = selinux::policy::root_path()
+        .expect("libselinux's policy root")
+        .to_path_buf();
+    let _restore = Restore(system_root, base.clone());
+    selinux::policy::set_root_path(&dir).expect("selinux_set_policy_root");
+    let ours = rsguard::PolicyRoot::at(&dir).unwrap();
+    let file = |vers: u32| policy.join(format!("policy.{vers}"));
+
+    std::fs::write(file(kv), b"not a policy").unwrap();
+    std::fs::write(file(kv - 1), &running).unwrap();
+    let loads = status.policy_load_count();
+    assert!(
+        selinux.load_policy_file(&ours).is_err(),
+        "rsguard took policy.{}",
+        kv - 1
+    );
+    // SAFETY: no pointers; libselinux logs and returns -1 on failure.
+    assert_eq!(
+        unsafe { selinux_mkload_policy(0) },
+        -1,
+        "libselinux took policy.{}",
+        kv - 1
+    );
+    assert_eq!(status.policy_load_count(), loads);
+
+    std::fs::remove_file(file(kv)).unwrap();
+    std::fs::rename(file(kv - 1), file(kv - 2)).unwrap();
+    assert_eq!(
+        selinux.load_policy_file(&ours).expect("rsguard's load"),
+        file(kv - 2)
+    );
+    // SAFETY: as above.
+    assert_eq!(unsafe { selinux_mkload_policy(0) }, 0, "libselinux's load");
+    assert_eq!(status.policy_load_count(), loads + 2);
 }
 
 /// Set by `init_load_policy_as_root` for the child it runs in a mount
