@@ -13,6 +13,10 @@ repository = "https://github.com/hiking90/rsguard"
 readme = "README.md"
 keywords = ["selinux", "android", "security", "restorecon", "labeling"]
 categories = ["os::linux-apis", "os::unix-apis"]
+# Repository tooling: CI workflows, the Fedora VM and Android emulator
+# runners, and a developer shell setup. Tests, benches and examples stay,
+# as src's unit tests embed files from tests/corpus.
+exclude = ["/.github/", "/scripts/", "/envsetup.sh", "/.gitignore"]
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
