@@ -1076,9 +1076,14 @@ fn default_context_and_failsafe_match_libselinux() {
         return;
     }
     let current = rsguard::SecurityContext::current().expect("current context");
+    // sshd_t and local_login_t have `default_contexts` lines, whose
+    // first field carries a level (`system_r:sshd_t:s0`) on an MLS
+    // policy such as Fedora's.
     let froms = [
         current.raw().to_owned(),
         "system_u:object_r:etc_t:s0".to_owned(),
+        "system_u:system_r:sshd_t:s0-s0:c0.c1023".to_owned(),
+        "system_u:system_r:local_login_t:s0-s0:c0.c1023".to_owned(),
     ];
     for user in ["unconfined_u", "staff_u", "user_u"] {
         for from in &froms {

@@ -308,16 +308,18 @@ pub(crate) fn parse_context_line<'a>(
     fromtype: &str,
 ) -> Option<Vec<&'a str>> {
     let trimmed = line.trim_start();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let mut tokens = trimmed.split_whitespace();
-    let first = tokens.next()?;
-    let (linerole, linetype) = first.split_once(':')?;
+    // libselinux skips a line with nothing after its first token.
+    let end = trimmed.find(char::is_whitespace)?;
+    let (first, rest) = trimmed.split_at(end);
+    // The role runs to the first ':' and the type from there to the
+    // next ':', so a level in the first field (`system_r:sshd_t:s0`, as
+    // MLS policies write it) is not compared.
+    let (linerole, after) = first.split_once(':')?;
+    let linetype = after.split(':').next().unwrap_or(after);
     if linerole != fromrole || linetype != fromtype {
         return None;
     }
-    Some(tokens.collect())
+    Some(rest.split_whitespace().collect())
 }
 
 /// Build a full SELinux context from a `role:type[:level]` partial,
@@ -657,6 +659,26 @@ mod tests {
         assert!(parse_context_line("foo_r:bar_t baz", "u", "t").is_none());
         // Missing colon in leading token.
         assert!(parse_context_line("foo_r staff_r:staff_t", "foo_r", "staff").is_none());
+    }
+
+    /// libselinux's `get_context_user` compares the role and the type of
+    /// the first field only, and skips a line that has nothing after it.
+    #[test]
+    fn parse_context_line_reads_the_first_field_as_libselinux_does() {
+        // A level in the first field, as Fedora's default_contexts has.
+        let line = "system_r:sshd_t:s0\t\tuser_r:user_t:s0 staff_r:staff_t:s0";
+        assert_eq!(
+            parse_context_line(line, "system_r", "sshd_t").as_deref(),
+            Some(["user_r:user_t:s0", "staff_r:staff_t:s0"].as_slice())
+        );
+        assert!(parse_context_line(line, "system_r", "sshd_t:s0").is_none());
+        // Only a first field: skipped, so the next line can match.
+        assert!(parse_context_line("system_r:sshd_t", "system_r", "sshd_t").is_none());
+        // A first field followed by blanks matches with no partials.
+        assert_eq!(
+            parse_context_line("system_r:sshd_t ", "system_r", "sshd_t").as_deref(),
+            Some([].as_slice())
+        );
     }
 
     #[test]
