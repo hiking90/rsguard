@@ -41,7 +41,8 @@ struct SelinuxStatusPage {
     deny_unknown: AtomicU32,
 }
 
-/// Owning wrapper around the read-only mmap of the kernel status page.
+/// Owning wrapper around a `PROT_READ` mapping of the kernel status
+/// page, which the kernel keeps updating.
 ///
 /// Concentrates every raw-pointer access into a single `read` method so
 /// the rest of the module can stay in safe code.
@@ -50,17 +51,21 @@ struct StatusMap {
     len: usize,
 }
 
-// The mapping is read-only and the kernel guarantees the pages live for
-// the lifetime of the mapping, so concurrent reads from multiple threads
-// are sound.
+// StatusMap owns a `PROT_READ` mapping and never writes through `ptr`;
+// nothing in it is tied to the creating thread, so moving or sharing the
+// handle is sound. The kernel's concurrent writes are covered by the
+// `AtomicU32` fields, stated at the mmap call.
 unsafe impl Send for StatusMap {}
 unsafe impl Sync for StatusMap {}
 
 impl StatusMap {
     fn new(file: &File, len: usize) -> Result<Self> {
-        // SAFETY: rustix::mm::mmap requires a valid fd and length; both
-        // come from the caller after opening /selinux/status.
-        let raw = unsafe {
+        // SAFETY: with a null hint and no MAP_FIXED the kernel picks an
+        // address that overlaps no existing Rust memory. The kernel
+        // keeps writing the page; `read` hands out a reference to
+        // `SelinuxStatusPage`, whose fields are `AtomicU32`, so those
+        // writes are not changes a reference forbids.
+        let mapped = unsafe {
             rustix::mm::mmap(
                 std::ptr::null_mut(),
                 len,
@@ -69,8 +74,8 @@ impl StatusMap {
                 file,
                 0,
             )
-            .map_err(|e| Error::from_errno("mmap", e))?
         };
+        let raw = mapped.map_err(|e| Error::from_errno("mmap", e))?;
 
         let ptr = NonNull::new(raw.cast::<SelinuxStatusPage>())
             .ok_or_else(|| Error::invalid_data("mmap returned null"))?;
@@ -78,32 +83,35 @@ impl StatusMap {
         Ok(Self { ptr, len })
     }
 
-    /// Run `f` against an immutable view of the status page. The mapping
-    /// is read-only and kernel-backed, so concurrent invocations are
-    /// safe — `f` must not retain references past the call.
+    /// Run `f` against a shared view of the status page, whose
+    /// `AtomicU32` fields the kernel updates concurrently. The reference
+    /// cannot escape the call: its lifetime is higher-ranked and cannot
+    /// appear in `T`.
     #[inline]
     fn read<F, T>(&self, f: F) -> T
     where
         F: FnOnce(&SelinuxStatusPage) -> T,
     {
-        // SAFETY: ptr is a valid mapping of a SelinuxStatusPage for the
-        // lifetime of `self`; no aliasing &mut exists.
-        unsafe { f(self.ptr.as_ref()) }
+        // SAFETY: ptr is a page-aligned mapping of a SelinuxStatusPage
+        // for the lifetime of `self`; no `&mut` aliases it, and the
+        // kernel's writes land only in its `AtomicU32` fields (see
+        // `new`).
+        f(unsafe { self.ptr.as_ref() })
     }
 }
 
 impl Drop for StatusMap {
     fn drop(&mut self) {
-        // SAFETY: ptr / len come from a successful mmap call. munmap
-        // can fail (EINVAL on a mangled handle), but that requires
-        // external state corruption; log rather than panic so a drop
-        // failure doesn't abort the process.
-        unsafe {
-            if let Err(e) =
-                rustix::mm::munmap(self.ptr.as_ptr().cast::<std::ffi::c_void>(), self.len)
-            {
-                log::error!("StatusMap::drop: munmap failed: {}", e);
-            }
+        // SAFETY: ptr / len come from a successful mmap call, and no
+        // reference into the page is live: `read` gives `f` one whose
+        // lifetime cannot appear in `T`. munmap can fail (EINVAL on a
+        // mangled handle), but that requires external state corruption;
+        // log rather than panic so a drop failure doesn't abort the
+        // process.
+        let unmapped =
+            unsafe { rustix::mm::munmap(self.ptr.as_ptr().cast::<std::ffi::c_void>(), self.len) };
+        if let Err(e) = unmapped {
+            log::error!("StatusMap::drop: munmap failed: {}", e);
         }
     }
 }
