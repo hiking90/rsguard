@@ -262,12 +262,14 @@ fn get_cache() -> &'static Published<ClassCache> {
     DISCOVER_CLASS_CACHE.get_or_init(Default::default)
 }
 
-fn cache_class(node: DiscoverClassNode) {
+/// Put `node` in the discovered-class cache and return the cached copy.
+fn cache_class(node: DiscoverClassNode) -> Arc<DiscoverClassNode> {
+    let node = Arc::new(node);
     get_cache().update(|cache| {
-        let node = Arc::new(node);
         cache.by_name.insert(node.name.clone(), Arc::clone(&node));
-        cache.by_value.insert(node.value, node);
+        cache.by_value.insert(node.value, Arc::clone(&node));
     });
+    node
 }
 
 /// Put a class in the discovered-class cache as if selinuxfs had listed
@@ -299,7 +301,7 @@ fn with_class_value<R>(value: SecurityClass, f: impl FnOnce(&DiscoverClassNode) 
 }
 
 /// Discover a security class by reading from the SELinux filesystem
-fn discover_class(name: &str) -> Result<DiscoverClassNode> {
+fn discover_class(name: &str) -> Result<Arc<DiscoverClassNode>> {
     let selinux = Selinux::as_self()
         .map_err(|_| Error::operation_failed("discover_class: SELinux not enabled"))?;
 
@@ -333,7 +335,10 @@ fn discover_class(name: &str) -> Result<DiscoverClassNode> {
         .filter(|entry| entry.metadata().is_ok_and(|m| m.is_file()));
 
     for entry in perms_entries {
-        let file_name = entry.file_name().to_string_lossy().to_string();
+        let file_name = entry
+            .file_name()
+            .into_string()
+            .unwrap_or_else(|name| name.to_string_lossy().into_owned());
         let perm_path = entry.path();
 
         let perm_content = std::fs::read_to_string(&perm_path)
@@ -356,9 +361,7 @@ fn discover_class(name: &str) -> Result<DiscoverClassNode> {
         }
     }
 
-    cache_class(node.clone());
-
-    Ok(node)
+    Ok(cache_class(node))
 }
 
 /// Flush the class cache
@@ -683,8 +686,8 @@ pub(crate) fn refresh_mapping() {
 
     flush_class_cache();
     let mut new_classes = Vec::with_capacity(snapshot.len());
-    for (class_name, perm_names) in &snapshot {
-        let node = match discover_class(class_name) {
+    for (class_name, perm_names) in snapshot {
+        let node = match discover_class(&class_name) {
             Ok(n) => n,
             Err(e) => {
                 log::warn!(
@@ -705,7 +708,7 @@ pub(crate) fn refresh_mapping() {
                 .position(|p| p.as_deref() == Some(perm_name.as_str()))
             {
                 Some(bit) => perms.push(MappedPerm {
-                    user_name: perm_name.clone(),
+                    user_name: perm_name,
                     kernel_value: 1u32 << bit,
                 }),
                 None => {
@@ -721,7 +724,7 @@ pub(crate) fn refresh_mapping() {
             }
         }
         new_classes.push(MappedClass {
-            user_name: class_name.clone(),
+            user_name: class_name,
             kernel_value: node.value.value(),
             perms,
         });

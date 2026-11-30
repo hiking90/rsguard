@@ -196,11 +196,14 @@ fn read_attr_file(mut f: File) -> Result<Option<String>> {
         .map_err(|e| Error::from_io("read", e))?;
     // libselinux strips a single trailing NUL the kernel may append,
     // plus trailing whitespace. Be conservative — strip both.
-    let trimmed = buf.trim_end_matches(|c: char| c == '\0' || c.is_whitespace());
-    if trimmed.is_empty() {
+    let len = buf
+        .trim_end_matches(|c: char| c == '\0' || c.is_whitespace())
+        .len();
+    if len == 0 {
         Ok(None)
     } else {
-        Ok(Some(trimmed.to_owned()))
+        buf.truncate(len);
+        Ok(Some(buf))
     }
 }
 

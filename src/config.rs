@@ -71,7 +71,7 @@ pub struct PolicyRoot {
     /// config says nothing; for [`PolicyRoot::at`], the last component.
     policy_type: String,
     /// `SELINUX` from the config.
-    enforce_mode: String,
+    enforce_mode: &'static str,
     /// The policy root directory.
     policy_root: PathBuf,
     /// Resolved policy-relative paths indexed by `FilePathIndex`.
@@ -126,7 +126,7 @@ fn enforce_word(value: &[u8]) -> Option<&'static str> {
 #[derive(Debug, Default, PartialEq)]
 struct Settings {
     policy_type: String,
-    enforce_mode: String,
+    enforce_mode: &'static str,
     require_seusers: bool,
 }
 
@@ -144,7 +144,7 @@ impl Settings {
             // line is read whole.
             if out.enforce_mode.is_empty() {
                 if let Some(value) = line.strip_prefix(b"SELINUX=") {
-                    out.enforce_mode = enforce_word(value).unwrap_or_default().to_owned();
+                    out.enforce_mode = enforce_word(value).unwrap_or_default();
                 }
             }
             let line = String::from_utf8_lossy(line);
@@ -190,7 +190,7 @@ impl PolicyRoot {
     /// `"permissive"`, `"disabled"`), or an empty string when it names
     /// none. Always empty for [`at`](Self::at).
     pub fn enforce_mode(&self) -> &str {
-        &self.enforce_mode
+        self.enforce_mode
     }
 
     /// The policy root directory, typically `/etc/selinux/<type>`.
@@ -410,13 +410,13 @@ impl PolicyRoot {
             ));
         };
         let policy_type = policy_type.to_string_lossy().into_owned();
-        Ok(Self::with_root(dir, policy_type, String::new(), false))
+        Ok(Self::with_root(dir, policy_type, "", false))
     }
 
     fn with_root(
         policy_root: PathBuf,
         policy_type: String,
-        enforce_mode: String,
+        enforce_mode: &'static str,
         require_seusers: bool,
     ) -> PolicyRoot {
         // Each row: (index, path components relative to policy_root). The

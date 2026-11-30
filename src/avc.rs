@@ -1416,7 +1416,7 @@ impl Avc {
                         Err(e) => return Err(e),
                     };
 
-                    let entry = AvcEntry::new(avd.clone());
+                    let entry = AvcEntry::new(avd);
 
                     match self.insert(ssid, tsid, tclass, requested, entry) {
                         Ok(decision) => break decision,

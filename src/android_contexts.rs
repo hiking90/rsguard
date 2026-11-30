@@ -244,7 +244,7 @@ pub(crate) fn read_regular(path: &Path) -> Result<Vec<u8>> {
 }
 
 fn open_all<T>(
-    paths: Vec<PathBuf>,
+    paths: &[PathBuf],
     mut add: impl FnMut(&mut T, &[u8], &Path) -> Result<()>,
     mut acc: T,
 ) -> Result<T> {
@@ -255,7 +255,7 @@ fn open_all<T>(
             std::io::ErrorKind::NotFound.into(),
         ));
     }
-    for path in &paths {
+    for path in paths {
         let data = read_regular(path)?;
         add(&mut acc, &data, path)?;
     }
@@ -292,7 +292,7 @@ impl ServiceContexts {
     /// Load these files in order and merge them.
     pub fn open<P: AsRef<Path>, I: IntoIterator<Item = P>>(paths: I) -> Result<Self> {
         let paths: Vec<PathBuf> = paths.into_iter().map(|p| p.as_ref().to_owned()).collect();
-        let mut table = open_all(paths.clone(), Self::add, Self::default())?;
+        let mut table = open_all(&paths, Self::add, Self::default())?;
         table.paths = paths;
         Ok(table)
     }
@@ -421,7 +421,7 @@ impl PropertyContexts {
     /// Load these files in order and merge them.
     pub fn open<P: AsRef<Path>, I: IntoIterator<Item = P>>(paths: I) -> Result<Self> {
         let paths: Vec<PathBuf> = paths.into_iter().map(|p| p.as_ref().to_owned()).collect();
-        let mut table = open_all(paths.clone(), Self::add, Self::default())?;
+        let mut table = open_all(&paths, Self::add, Self::default())?;
         table.paths = paths;
         table.finish();
         Ok(table)

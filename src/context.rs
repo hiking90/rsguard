@@ -546,9 +546,10 @@ impl SecurityContext {
             let per_user = crate::seusers::is_file_name(linux_user)
                 .then(|| paths.user_contexts().join(linux_user));
             let files = per_user
+                .as_deref()
                 .into_iter()
-                .chain([paths.default_context().to_owned()]);
-            for file in &files.collect::<Vec<_>>() {
+                .chain([paths.default_context()]);
+            for file in files {
                 if let Err(e) = crate::policy_files::process_ordered_context_file(
                     file,
                     fromrole,
