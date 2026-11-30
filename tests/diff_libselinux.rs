@@ -2352,6 +2352,67 @@ fn load_policy_file_as_root() {
     eprintln!("{name} kept {} across the reload", !before);
 }
 
+/// Set by `init_load_policy_as_root` for the child it runs in a mount
+/// namespace of its own.
+const INIT_LOAD_CHILD: &str = "RSGUARD_INIT_LOAD_POLICY_CHILD";
+
+/// `init_load_policy` as an init calls it, run in a child process with
+/// a private mount namespace so the mounts it makes stay there. With
+/// the VM's config (`SELINUX=enforcing`) and no `enforcing=` on its
+/// command line, it loads the policy and keeps the kernel enforcing.
+#[test]
+fn init_load_policy_as_root() {
+    let Ok(selinux) = rsguard::Selinux::as_self() else {
+        return;
+    };
+    if !rustix::process::geteuid().is_root() {
+        eprintln!("SKIP init_load_policy_as_root: needs root to mount");
+        return;
+    }
+    let status = rsguard::Status::new().expect("status page");
+    let loads = status.policy_load_count();
+    let enforcing = selinux.is_enforcing().unwrap();
+    let mountinfo = || std::fs::read_to_string("/proc/self/mountinfo").unwrap();
+    let mounts = mountinfo();
+
+    let out = std::process::Command::new("unshare")
+        .args(["--mount", "--propagation", "private"])
+        .arg(std::env::current_exe().unwrap())
+        .args(["--exact", "init_load_policy_child", "--nocapture"])
+        .env(INIT_LOAD_CHILD, "1")
+        .output()
+        .expect("run unshare");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    eprintln!("child stdout:\n{stdout}child stderr:\n{stderr}");
+    assert!(out.status.success(), "the child failed");
+    assert!(stdout.contains("1 passed"), "the child test did not run");
+
+    assert_eq!(status.policy_load_count(), loads + 1);
+    assert_eq!(selinux.is_enforcing().unwrap(), enforcing);
+    assert_eq!(mountinfo(), mounts, "the child's mounts leaked out");
+}
+
+/// The child of `init_load_policy_as_root`; does nothing on its own.
+#[test]
+fn init_load_policy_child() {
+    if std::env::var_os(INIT_LOAD_CHILD).is_none() {
+        return;
+    }
+    let cmdline = std::fs::read_to_string("/proc/cmdline").unwrap();
+    assert!(
+        !cmdline.contains("enforcing="),
+        "the expected mode assumes no enforcing= in {cmdline}"
+    );
+    let expected = rsguard::PolicyRoot::under("/").enforce_mode() == "enforcing";
+    let outcome = rsguard::init_load_policy();
+    println!("init_load_policy: {outcome:?}");
+    assert!(
+        matches!(outcome, rsguard::InitPolicyLoad::Loaded { enforcing } if enforcing == expected),
+        "{outcome:?}"
+    );
+}
+
 /// With the kernel permissive, `AvcMode::Enforcing` still denies, a
 /// kernel change is reported once while the mode is fixed, and
 /// `AvcMode::Kernel` follows the kernel again. Root only: the sudo pass
