@@ -217,20 +217,20 @@ fn read_spec_node(
     if children_num == u32::MAX {
         return Err(Error::invalid_data("fcontext_bin: bad children_num"));
     }
-    let mut prev_stem: Option<String> = None;
+    let first = node.children.len();
     for _ in 0..children_num {
         let mut child = BinNode::default();
         read_spec_node(r, &mut child, sidtab, depth + 1)?;
         // libselinux requires child stems to be sorted and distinct;
-        // mirror that check so a tampered file is rejected.
-        if let Some(prev) = &prev_stem {
-            if prev.as_str() >= child.stem.as_str() {
+        // mirror that check so a tampered file is rejected. The child
+        // read just before is the last one pushed in this loop.
+        if let Some(prev) = node.children[first..].last() {
+            if prev.stem.as_str() >= child.stem.as_str() {
                 return Err(Error::invalid_data(
                     "fcontext_bin: child nodes not sorted/distinct",
                 ));
             }
         }
-        prev_stem = Some(child.stem.clone());
         node.children.push(child);
     }
 

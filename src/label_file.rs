@@ -651,7 +651,7 @@ impl LabelFile {
             sidtab: Vec::new(),
             nodes: Vec::new(),
         };
-        let mut sidtab_lookup: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut sidtab_lookup: std::collections::HashSet<&str> = std::collections::HashSet::new();
         emit_node(
             &self.root,
             None,
@@ -681,11 +681,11 @@ pub enum BinRaEncoding {
     Sparse,
 }
 
-fn emit_node(
-    node: &SpecNode,
+fn emit_node<'a>(
+    node: &'a SpecNode,
     parent: Option<u32>,
     sidtab: &mut Vec<std::borrow::Cow<'static, str>>,
-    sidtab_lookup: &mut std::collections::HashSet<String>,
+    sidtab_lookup: &mut std::collections::HashSet<&'a str>,
     out_nodes: &mut Vec<crate::fcontext_bin_ra::RaNode>,
     encoding: BinRaEncoding,
 ) -> Result<()> {
@@ -784,8 +784,9 @@ where
         // 8-byte boundary itself, so padding sized for another address
         // would move the DFA off the 4-byte alignment it needs.
         BinRaEncoding::Dense => {
-            let (bytes, padding) = dense.to_bytes_little_endian();
-            Ok(bytes[padding..].to_vec())
+            let (mut bytes, padding) = dense.to_bytes_little_endian();
+            bytes.drain(..padding);
+            Ok(bytes)
         }
         BinRaEncoding::Sparse => dense
             .to_sparse()
@@ -801,12 +802,12 @@ where
     }
 }
 
-fn intern_ctx(
-    ctx: &str,
+fn intern_ctx<'a>(
+    ctx: &'a str,
     sidtab: &mut Vec<std::borrow::Cow<'static, str>>,
-    sidtab_lookup: &mut std::collections::HashSet<String>,
+    sidtab_lookup: &mut std::collections::HashSet<&'a str>,
 ) {
-    if sidtab_lookup.insert(ctx.to_owned()) {
+    if sidtab_lookup.insert(ctx) {
         sidtab.push(std::borrow::Cow::Owned(ctx.to_owned()));
     }
 }
@@ -1224,7 +1225,9 @@ impl LabelFile {
         let (paths, dist_subs, subs) =
             resolve_default_paths_and_subs(paths, policy_root, &mut digest)?;
 
-        let mut thiz = Self::empty(paths.clone(), dist_subs, subs, validation);
+        // `paths` moves onto `thiz` at the end; nothing reads
+        // `thiz.paths` while loading.
+        let mut thiz = Self::empty(Vec::new(), dist_subs, subs, validation);
 
         // Base files, inputno 0..n in the given order. Equivalent to
         // libselinux's file_context_init pass (one pass per
@@ -1255,6 +1258,7 @@ impl LabelFile {
         digest.finalize();
         thiz.digest = digest;
         thiz.end_validation();
+        thiz.paths = paths;
 
         Ok(thiz)
     }
@@ -1558,7 +1562,7 @@ impl LabelFile {
                         cursor.children.len() - 1
                     }
                 };
-                let mut p = parent_path.clone();
+                let mut p = parent_path;
                 p.push(child_idx);
                 p
             };
