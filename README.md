@@ -18,7 +18,8 @@ library.
 
 | rsguard | libselinux counterpart |
 |---|---|
-| `Selinux` (`init`) | `is_selinux_enabled`, selinuxfs discovery, `security_compute_av_flags`, `security_compute_create`, `security_compute_create_name`, `security_getenforce`, `security_setenforce`, `security_load_policy` |
+| `Selinux` (`init`) | `is_selinux_enabled`, selinuxfs discovery, `security_compute_av_flags`, `security_compute_create`, `security_compute_create_name`, `security_getenforce`, `security_setenforce`, `security_load_policy`, `selinux_mkload_policy` |
+| `init_load_policy` | `selinux_init_load_policy` |
 | `SecurityContext` | `getcon`, `context_new` with `context_*_get` / `context_*_set`, `selinux_check_access` (with `auditdata`), `get_ordered_context_list` / `get_default_context` and their `_with_level` / `_with_role` / `_with_rolelevel` forms (with the `failsafe_context` fallback), `security_compute_av_flags`, `security_compute_create_name` |
 | `Avc` | `avc.c` (cache, `avc_has_perm` with `auditdata`, `avc_has_perm_noaudit` and `avc_audit`, audit decisions, callbacks, `avc_open`'s `AVC_OPT_SETENFORCE` as `Avc::set_mode`, `avc_compute_create` with its cached SID, `avc_compute_member`); `NetlinkListener` for `SETENFORCE` / `POLICYLOAD` |
 | `Status` | `selinux_status_*` (kernel status page) |
@@ -239,6 +240,13 @@ items separated by commas).
 - `Selinux::is_enabled` means that `Selinux::as_self` succeeds, which
   also needs the status page; libselinux's `is_selinux_enabled` looks
   only at the selinuxfs mount and `/etc/selinux/config`.
+- `Selinux::load_policy_file` and `init_load_policy` (not on Android,
+  which libselinux also leaves them out of) never convert a policy to
+  an older version. libselinux does, through libsepol, when the
+  installed `policy.<N>` is newer than the kernel takes, as on a system
+  whose libsepol is newer than its kernel; there rsguard fails and
+  names the file. `policy-version` in `semanage.conf` has semanage
+  write a version the kernel takes.
 - `ordered_contexts_for_se_user` also skips the per-user file for such
   a name, which libselinux does not.
 - `set_class_mapping` fails for a class with more than 32 permissions;
@@ -268,13 +276,6 @@ items separated by commas).
   against the policy as `selabel_lookup` with `SELABEL_OPT_VALIDATE`
   does; use `raw_to_trans_context` and `check_context_raw` on the
   result.
-
-## Not implemented yet
-
-- `selinux_mkload_policy` and `selinux_init_load_policy`, which find
-  the policy file and keep local boolean settings through libsepol.
-  `Selinux::set_enforcing` and `Selinux::load_policy` (an image given
-  as bytes) are provided.
 
 ## Testing
 
