@@ -1318,21 +1318,11 @@ impl LabelFile {
                 (self.num_specs, self.dropped_specs) = (num_specs, dropped_specs);
             }
             let (file, resolved_path) = open_file(path, open_oldest)?;
-            // Size the mapping from the opened file, not from the stat
-            // that chose it: a file replaced in between (an atomic
-            // rename) may be shorter, and touching pages past its end
-            // raises SIGBUS. libselinux 3.12 does the same (b351eaf6).
-            let len = file
-                .metadata()
-                .map_err(|e| Error::from_io_path("process_file::fstat", &resolved_path, e))?
-                .len();
-            // An empty file is a text file with no specs, as libselinux
-            // reads it (Fedora ships an empty `file_contexts.local`).
-            // `mmap` rejects a zero length, so skip the mapping.
-            let mmap = match len {
-                0 => None,
-                len => Some(Mmap::new(&file, len as usize)?),
-            };
+            // Mmap sizes the mapping from the opened file, not from the
+            // stat that chose it. An empty file is a text file with no
+            // specs, as libselinux reads it (Fedora ships an empty
+            // `file_contexts.local`); it gives no mapping.
+            let mmap = Mmap::new(&file, &resolved_path)?;
             let buf = mmap.as_ref().map_or(&[][..], Mmap::as_slice);
             let parse = self.parse_buffer(buf, prefix, resolved_path.as_path(), inputno);
 
@@ -1447,14 +1437,10 @@ impl LabelFile {
         let opened = (|| -> Result<_> {
             let file = std::fs::File::open(&candidate)
                 .map_err(|e| Error::from_io_path("open .bin.ra", &candidate, e))?;
-            let len = file
-                .metadata()
-                .map_err(|e| Error::from_io_path("stat .bin.ra", &candidate, e))?
-                .len();
-            if len == 0 {
-                return Err(Error::invalid_data("fcontext_bin_ra: empty archive file"));
-            }
-            let mmap = Arc::new(Mmap::new(&file, len as usize)?);
+            let mmap = Mmap::new(&file, &candidate)?
+                .ok_or_else(|| Error::invalid_data("fcontext_bin_ra: empty archive file"))?;
+            let len = mmap.as_slice().len();
+            let mmap = Arc::new(mmap);
             // SAFETY: the borrowed slices inside `archive` point into
             // `mmap.as_slice()`. The caller parks the mapping on `self`
             // before validating or grafting, so even a partial-failure

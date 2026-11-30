@@ -32,23 +32,28 @@ unsafe impl Send for Mmap {}
 unsafe impl Sync for Mmap {}
 
 impl Mmap {
-    /// Map the first `len` bytes of `file`.
+    /// Map all of `file`, `None` when it is empty (`mmap` refuses a zero
+    /// length). `path` names the file in errors.
     ///
-    /// `len` must be the size `fstat` reports for this same `file`; a
-    /// longer `len` maps pages past the end, which raise `SIGBUS` when
-    /// read. Both callers pass the length from `file.metadata()`.
-    pub(crate) fn new(file: &File, len: usize) -> Result<Self> {
-        // Check for empty file
-        if len == 0 {
-            return Err(Error::invalid_data("Cannot mmap empty file"));
+    /// The length is what `fstat` reports for this open file, not a
+    /// size the caller found earlier: a file replaced in between (an
+    /// atomic rename) may be shorter, and a page past its end raises
+    /// `SIGBUS` when read. libselinux 3.12 sizes its mapping the same
+    /// way (b351eaf6).
+    pub(crate) fn new(file: &File, path: &std::path::Path) -> Result<Option<Self>> {
+        let size = file
+            .metadata()
+            .map_err(|e| Error::from_io_path("fstat", path, e))?
+            .len();
+        if size == 0 {
+            return Ok(None);
         }
         // `as_slice` builds a slice of `len` bytes, which may not exceed
-        // `isize::MAX`; on a 32-bit target a mapping can.
-        if len > isize::MAX as usize {
-            return Err(Error::invalid_data(
-                "Cannot mmap a file larger than isize::MAX",
-            ));
-        }
+        // `isize::MAX`; on a 32-bit target a file can.
+        let len = usize::try_from(size)
+            .ok()
+            .filter(|&len| len <= isize::MAX as usize)
+            .ok_or_else(|| Error::invalid_data("Cannot mmap a file larger than isize::MAX"))?;
 
         // SAFETY: with a null hint and no MAP_FIXED the kernel picks an
         // address that overlaps no existing Rust memory. The `&[u8]`
@@ -74,13 +79,13 @@ impl Mmap {
         };
         let ptr = NonNull::new(raw).ok_or_else(|| Error::invalid_data("mmap returned null"))?;
 
-        Ok(Self { ptr, len })
+        Ok(Some(Self { ptr, len }))
     }
 
     pub(crate) fn as_slice(&self) -> &[u8] {
         // SAFETY: `ptr` is the non-null start of the mapping `new` made,
         // and its `len` bytes (1..=isize::MAX, checked there) all lie in
-        // the file, as `new` requires of `len`. The slice borrows
+        // the file, whose size `new` took from `fstat`. The slice borrows
         // `&self`, so it ends before `Drop` unmaps, and its bytes stay
         // fixed under the reliance stated on the type.
         unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
