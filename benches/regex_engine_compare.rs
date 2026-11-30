@@ -468,7 +468,7 @@ fn bench_load_plus_match(c: &mut Criterion) {
 
 // ===========================================================================
 // Deserialize cost: PCRE2 `pcre2_serialize_decode_8` vs `.bin.ra`
-// `DFA::from_bytes_unchecked`. This is the "load precompiled cache
+// `DFA::from_bytes`. This is the "load precompiled cache
 // off disk and restore in-memory state" hot path. PCRE2's serialized
 // form is what libselinux's `file_contexts.bin` v6 embeds; the
 // rsguard side uses dense DFA bytes from `.bin.ra`.
@@ -633,9 +633,9 @@ fn bench_deserialize_only(c: &mut Criterion) {
         use regex_automata::dfa::sparse::DFA;
         b.iter(|| {
             for blob in &sparse_blobs {
-                // SAFETY: blob is whatever `to_bytes_little_endian`
-                // emitted in this same process; structurally sound.
-                let (dfa, _) = unsafe { DFA::from_bytes_unchecked(blob).expect("from_bytes") };
+                // Checked, as the dense arm and rsguard's own sparse
+                // load (`SparseDFA::from_bytes`) are.
+                let (dfa, _) = DFA::from_bytes(blob).expect("from_bytes");
                 std::hint::black_box(dfa);
             }
         });
