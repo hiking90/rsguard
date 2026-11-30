@@ -2284,12 +2284,13 @@ fn setenforce_and_load_policy_as_root() {
 
 extern "C" {
     fn selinux_mkload_policy(preservebools: std::ffi::c_int) -> std::ffi::c_int;
+    fn selinux_getenforcemode(enforce: *mut std::ffi::c_int) -> std::ffi::c_int;
 }
 
-/// `load_policy_file` loads the installed policy as libselinux's
-/// `selinux_mkload_policy` does, and the kernel keeps a boolean changed
-/// at run time across the reload, which is why rsguard has nothing to
-/// preserve. Without root the load fails and changes nothing.
+/// `load_policy_file` loads the installed policy, and so does
+/// libselinux's `selinux_mkload_policy`. The kernel keeps a boolean changed at run time across the reload,
+/// which is why rsguard has nothing to preserve. Without root the load
+/// fails and changes nothing.
 #[test]
 fn load_policy_file_as_root() {
     let Ok(selinux) = rsguard::Selinux::as_self() else {
@@ -2305,6 +2306,19 @@ fn load_policy_file_as_root() {
         eprintln!("SKIP load_policy_file_as_root: checked the refusal only");
         return;
     }
+
+    // Load the running policy back at the end, which may differ from
+    // the one on disk.
+    struct Reload<'a>(&'a rsguard::Selinux, Vec<u8>);
+    impl Drop for Reload<'_> {
+        fn drop(&mut self) {
+            self.0
+                .load_policy(&self.1)
+                .expect("reload the running policy");
+        }
+    }
+    let running = std::fs::read(selinux.current_policy_path()).expect("read the running policy");
+    let _reload = Reload(selinux, running);
 
     let path = selinux.load_policy_file(root).expect("load_policy_file");
     assert_eq!(status.policy_load_count(), loads + 1);
@@ -2322,10 +2336,13 @@ fn load_policy_file_as_root() {
     assert_eq!(status.policy_load_count(), loads + 2);
 
     // A boolean set at run time survives the reload.
-    let name = rsguard::booleans::get_boolean_names()
-        .expect("boolean names")
+    // Sorted, as readdir order is not fixed, and never one that locks
+    // out loads or changes what other processes may do.
+    let mut names = rsguard::booleans::get_boolean_names().expect("boolean names");
+    names.sort();
+    let name = names
         .into_iter()
-        .next()
+        .find(|n| !n.starts_with("secure_mode") && !n.starts_with("deny_"))
         .expect("a policy with booleans");
     let before = rsguard::booleans::get_boolean_active(&name).expect("boolean value");
     struct Restore(String, bool);
@@ -2353,13 +2370,15 @@ fn load_policy_file_as_root() {
 }
 
 /// Set by `init_load_policy_as_root` for the child it runs in a mount
-/// namespace of its own.
+/// namespace of its own, to `1` or `0`: the config's mode as libselinux
+/// reads it.
 const INIT_LOAD_CHILD: &str = "RSGUARD_INIT_LOAD_POLICY_CHILD";
 
 /// `init_load_policy` as an init calls it, run in a child process with
 /// a private mount namespace so the mounts it makes stay there. With
-/// the VM's config (`SELINUX=enforcing`) and no `enforcing=` on its
-/// command line, it loads the policy and keeps the kernel enforcing.
+/// no `enforcing=` on the command line, it loads the policy and
+/// switches the kernel, put in the other mode first, to the config's
+/// mode as libselinux's `selinux_getenforcemode` reads it.
 #[test]
 fn init_load_policy_as_root() {
     let Ok(selinux) = rsguard::Selinux::as_self() else {
@@ -2372,6 +2391,35 @@ fn init_load_policy_as_root() {
     let status = rsguard::Status::new().expect("status page");
     let loads = status.policy_load_count();
     let enforcing = selinux.is_enforcing().unwrap();
+    // The expected mode comes from libselinux, not from the reader
+    // under test.
+    let mut mode: std::ffi::c_int = 0;
+    // SAFETY: `mode` is a valid `int` for the call to write.
+    if unsafe { selinux_getenforcemode(&mut mode) } != 0 || mode < 0 {
+        eprintln!("SKIP init_load_policy_as_root: the config sets no mode to load in");
+        return;
+    }
+    let config_enforcing = mode == 1;
+    // The child switches the kernel to the config's mode, which is
+    // global, not per namespace. Put the mode and the running policy
+    // back even if an assertion below fails.
+    struct Restore<'a>(&'a rsguard::Selinux, bool, Vec<u8>);
+    impl Drop for Restore<'_> {
+        fn drop(&mut self) {
+            self.0
+                .load_policy(&self.2)
+                .expect("reload the running policy");
+            self.0
+                .set_enforcing(self.1)
+                .expect("restore the enforcing mode");
+        }
+    }
+    let running = std::fs::read(selinux.current_policy_path()).expect("read the running policy");
+    let _restore = Restore(selinux, enforcing, running);
+    // Start from the other mode so the child has to switch it.
+    selinux
+        .set_enforcing(!config_enforcing)
+        .expect("switch the kernel to the other mode");
     let mountinfo = || std::fs::read_to_string("/proc/self/mountinfo").unwrap();
     let mounts = mountinfo();
 
@@ -2379,7 +2427,7 @@ fn init_load_policy_as_root() {
         .args(["--mount", "--propagation", "private"])
         .arg(std::env::current_exe().unwrap())
         .args(["--exact", "init_load_policy_child", "--nocapture"])
-        .env(INIT_LOAD_CHILD, "1")
+        .env(INIT_LOAD_CHILD, if config_enforcing { "1" } else { "0" })
         .output()
         .expect("run unshare");
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -2389,22 +2437,26 @@ fn init_load_policy_as_root() {
     assert!(stdout.contains("1 passed"), "the child test did not run");
 
     assert_eq!(status.policy_load_count(), loads + 1);
-    assert_eq!(selinux.is_enforcing().unwrap(), enforcing);
+    assert_eq!(
+        selinux.is_enforcing().unwrap(),
+        config_enforcing,
+        "the child switched the mode"
+    );
     assert_eq!(mountinfo(), mounts, "the child's mounts leaked out");
 }
 
 /// The child of `init_load_policy_as_root`; does nothing on its own.
 #[test]
 fn init_load_policy_child() {
-    if std::env::var_os(INIT_LOAD_CHILD).is_none() {
+    let Some(mode) = std::env::var_os(INIT_LOAD_CHILD) else {
         return;
-    }
+    };
     let cmdline = std::fs::read_to_string("/proc/cmdline").unwrap();
     assert!(
         !cmdline.contains("enforcing="),
         "the expected mode assumes no enforcing= in {cmdline}"
     );
-    let expected = rsguard::PolicyRoot::under("/").enforce_mode() == "enforcing";
+    let expected = mode == "1";
     let outcome = rsguard::init_load_policy();
     println!("init_load_policy: {outcome:?}");
     assert!(
