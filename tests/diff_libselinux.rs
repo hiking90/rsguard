@@ -2282,6 +2282,76 @@ fn setenforce_and_load_policy_as_root() {
     assert_eq!(status.policy_load_count(), loads + 1);
 }
 
+extern "C" {
+    fn selinux_mkload_policy(preservebools: std::ffi::c_int) -> std::ffi::c_int;
+}
+
+/// `load_policy_file` loads the installed policy as libselinux's
+/// `selinux_mkload_policy` does, and the kernel keeps a boolean changed
+/// at run time across the reload, which is why rsguard has nothing to
+/// preserve. Without root the load fails and changes nothing.
+#[test]
+fn load_policy_file_as_root() {
+    let Ok(selinux) = rsguard::Selinux::as_self() else {
+        return;
+    };
+    let root = rsguard::PolicyRoot::system();
+    let status = rsguard::Status::new().expect("status page");
+    let loads = status.policy_load_count();
+
+    if !rustix::process::geteuid().is_root() {
+        assert!(selinux.load_policy_file(root).is_err(), "a non-root load");
+        assert_eq!(status.policy_load_count(), loads);
+        eprintln!("SKIP load_policy_file_as_root: checked the refusal only");
+        return;
+    }
+
+    let path = selinux.load_policy_file(root).expect("load_policy_file");
+    assert_eq!(status.policy_load_count(), loads + 1);
+    // Where a file of the kernel's version is installed, it is the one.
+    let vers = selinux.policy_version().expect("policyvers");
+    let mut exact = root.paths().binary_policy().as_os_str().to_owned();
+    exact.push(format!(".{vers}"));
+    if Path::new(&exact).exists() {
+        assert_eq!(path.as_os_str(), exact);
+    }
+    eprintln!("load_policy_file loaded {}", path.display());
+
+    // SAFETY: no pointers; libselinux logs and returns -1 on failure.
+    assert_eq!(unsafe { selinux_mkload_policy(0) }, 0, "libselinux's load");
+    assert_eq!(status.policy_load_count(), loads + 2);
+
+    // A boolean set at run time survives the reload.
+    let name = rsguard::booleans::get_boolean_names()
+        .expect("boolean names")
+        .into_iter()
+        .next()
+        .expect("a policy with booleans");
+    let before = rsguard::booleans::get_boolean_active(&name).expect("boolean value");
+    struct Restore(String, bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            rsguard::booleans::set_boolean(&self.0, self.1).expect("restore the boolean");
+            rsguard::booleans::commit_booleans().expect("commit the restored boolean");
+        }
+    }
+    let _restore = Restore(name.clone(), before);
+    rsguard::booleans::set_boolean(&name, !before).expect("set_boolean");
+    rsguard::booleans::commit_booleans().expect("commit_booleans");
+    // The kernel counts a boolean commit as a policy load too.
+    let loads = status.policy_load_count();
+    selinux
+        .load_policy_file(root)
+        .expect("load_policy_file again");
+    assert_eq!(status.policy_load_count(), loads + 1);
+    assert_eq!(
+        rsguard::booleans::get_boolean_active(&name).unwrap(),
+        !before,
+        "{name} after the reload"
+    );
+    eprintln!("{name} kept {} across the reload", !before);
+}
+
 /// With the kernel permissive, `AvcMode::Enforcing` still denies, a
 /// kernel change is reported once while the mode is fixed, and
 /// `AvcMode::Kernel` follows the kernel again. Root only: the sudo pass

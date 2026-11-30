@@ -197,6 +197,8 @@ pub mod __bench {
 pub mod init;
 pub mod label;
 pub mod label_file;
+#[cfg(not(target_os = "android"))]
+mod load_policy;
 mod mmap;
 pub mod object_contexts;
 pub mod path;

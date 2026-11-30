@@ -18,9 +18,9 @@ use std::{
 
 use crate::{avc::Avc, errors::*, AccessVector, SecurityClass, SecurityContext};
 
-const SELINUXMNT: &str = "/sys/fs/selinux";
-const OLDSELINUXMNT: &str = "/selinux";
-const SELINUXFS: &str = "selinuxfs";
+pub(crate) const SELINUXMNT: &str = "/sys/fs/selinux";
+pub(crate) const OLDSELINUXMNT: &str = "/selinux";
+pub(crate) const SELINUXFS: &str = "selinuxfs";
 
 pub(crate) const SELINUX_TRANS_DIR: &str = "/var/run/setrans";
 pub(crate) const SETRANS_UNIX_SOCKET: &str = "/var/run/setrans/.setrans-unix";
@@ -28,6 +28,39 @@ pub(crate) const SETRANS_UNIX_SOCKET: &str = "/var/run/setrans/.setrans-unix";
 // `rustix::fs::StatFs::f_type` is `i64` on Linux but `u64` on Android, so
 // the constant lives as `u64` and the comparison site widens once.
 const SELINUX_MAGIC: u64 = 0xf97cff8c; // Magic number for SELinux filesystem
+
+/// `sysconf(_SC_PAGESIZE)`, or 4096 when it fails or gives a value that
+/// does not fit, as libselinux 3.12 does (3cc050a1).
+/// `rustix::param::page_size` reads the auxv and panics when it cannot.
+pub(crate) fn page_size() -> usize {
+    // SAFETY: `sysconf` has no preconditions.
+    let n = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    if n <= 0 || n > libc::c_long::from(i32::MAX) {
+        4096
+    } else {
+        n as usize
+    }
+}
+
+/// libselinux's `selinuxfs_exists`: whether `/proc/filesystems` lists
+/// selinuxfs, or `true` when it cannot be opened.
+pub(crate) fn selinuxfs_exists() -> bool {
+    // Similar to C code, assume it exists if we fail to open the file (fail-safe)
+    let file = match fs::File::open("/proc/filesystems") {
+        Ok(file) => file,
+        Err(_) => return true, // Fail as if it exists
+    };
+
+    let reader = io::BufReader::new(file);
+    for line in reader.lines().map_while(|r| r.ok()) {
+        // Check if SELINUXFS("selinuxfs") is present in each line
+        // Ensure exact matching in whitespace-separated fields
+        if line.split_whitespace().any(|field| field == SELINUXFS) {
+            return true;
+        }
+    }
+    false
+}
 
 pub struct Selinux {
     page_size: usize,
@@ -48,7 +81,7 @@ impl Selinux {
         }
 
         // Drop back to detecting it the long way
-        if !Self::selinuxfs_exists() {
+        if !selinuxfs_exists() {
             return Err(Error::PathIsInvalid("SELinux filesystem not found".into()));
         }
 
@@ -98,38 +131,7 @@ impl Selinux {
         Err(Error::PathIsInvalid(path.to_path_buf()))
     }
 
-    fn selinuxfs_exists() -> bool {
-        // Similar to C code, assume it exists if we fail to open the file (fail-safe)
-        let file = match fs::File::open("/proc/filesystems") {
-            Ok(file) => file,
-            Err(_) => return true, // Fail as if it exists
-        };
-
-        let reader = io::BufReader::new(file);
-        for line in reader.lines().map_while(|r| r.ok()) {
-            // Check if SELINUXFS("selinuxfs") is present in each line
-            // Ensure exact matching in whitespace-separated fields
-            if line.split_whitespace().any(|field| field == SELINUXFS) {
-                return true;
-            }
-        }
-        false
-    }
-
     pub fn as_self() -> Result<&'static Self> {
-        /// `sysconf(_SC_PAGESIZE)`, or 4096 when it fails or gives a
-        /// value that does not fit, as libselinux 3.12 does (3cc050a1).
-        /// `rustix::param::page_size` reads the auxv and panics when it
-        /// cannot.
-        fn page_size() -> usize {
-            // SAFETY: `sysconf` has no preconditions.
-            let n = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-            if n <= 0 || n > libc::c_long::from(i32::MAX) {
-                4096
-            } else {
-                n as usize
-            }
-        }
         static INSTANCE: OnceLock<Result<Selinux>> = OnceLock::new();
         let result = INSTANCE
             .get_or_init(|| {
@@ -276,13 +278,37 @@ impl Selinux {
     /// `security_load_policy`; the kernel checks `security:load_policy`
     /// and either takes the whole image or fails.
     ///
-    /// This loads the bytes as given. libselinux's
-    /// `selinux_mkload_policy`, which also finds the policy file and
-    /// keeps local boolean settings through libsepol, is not provided.
-    /// As with [`set_enforcing`](Self::set_enforcing), the AVC sees the
-    /// new policy on its next status page check.
+    /// This loads the bytes as given; [`load_policy_file`](Self::load_policy_file)
+    /// finds the installed policy file. The kernel carries the current
+    /// boolean values over to the new policy. As with
+    /// [`set_enforcing`](Self::set_enforcing), the AVC sees the new
+    /// policy on its next status page check.
     pub fn load_policy(&self, policy: &[u8]) -> Result<()> {
         write_selinuxfs(&self.path, "load", policy)
+    }
+
+    /// Load the installed policy of `root` and return the file loaded.
+    /// Equivalent to libselinux 3.11's `selinux_mkload_policy`.
+    ///
+    /// The file is `<root>/policy/policy.<N>` for the highest `N` from
+    /// the kernel's `policyvers` down to 15; the search goes on only
+    /// past files that do not exist. The kernel carries the current
+    /// boolean values over, so nothing like the unused `preservebools`
+    /// argument of libselinux is needed.
+    ///
+    /// Unlike libselinux with libsepol at hand, a policy newer than the
+    /// kernel takes is not converted to an older version: when only
+    /// such files are installed, the error names the newest one. Set
+    /// `policy-version` in `semanage.conf` to the kernel's version to
+    /// have one written that loads.
+    ///
+    /// [`PolicyRoot::system`](crate::PolicyRoot::system) reads the
+    /// config once per process; pass
+    /// [`PolicyRoot::under`](crate::PolicyRoot::under)`("/")` to read it
+    /// afresh, as after a switch_root. Not on Android.
+    #[cfg(not(target_os = "android"))]
+    pub fn load_policy_file(&self, root: &crate::PolicyRoot) -> Result<std::path::PathBuf> {
+        crate::load_policy::mkload_at(&self.path, root)
     }
 
     /// Loaded policy's binary version number from `<mount>/policyvers`.
@@ -324,9 +350,10 @@ impl Selinux {
 
     /// `<policy_root>/policy/policy.<version>` — the on-disk image
     /// the kernel loaded at boot. Reads
-    /// [`Self::policy_version`] to derive the suffix. Equivalent to
-    /// libselinux's `selinux_binary_policy_path` and the selinux
-    /// crate's `policy::binary_policy_path`.
+    /// [`Self::policy_version`] to derive the suffix. libselinux's
+    /// `selinux_binary_policy_path` and the selinux crate's
+    /// `policy::binary_policy_path` give the path without the suffix,
+    /// [`SelinuxPaths::binary_policy`](crate::SelinuxPaths::binary_policy).
     pub fn binary_policy_path(&self) -> Result<std::path::PathBuf> {
         let ver = self.policy_version()?;
         Ok(self
@@ -726,7 +753,7 @@ fn read_selinuxfs_bool(mount: &std::path::Path, leaf: &str) -> Result<bool> {
 /// Write `data` to `<mount>/<leaf>` in one `write`, as libselinux's
 /// selinuxfs writers do; a selinuxfs file takes the whole buffer or
 /// fails, so a short write is reported as an error.
-fn write_selinuxfs(mount: &std::path::Path, leaf: &str, data: &[u8]) -> Result<()> {
+pub(crate) fn write_selinuxfs(mount: &std::path::Path, leaf: &str, data: &[u8]) -> Result<()> {
     use std::io::Write as _;
     let p = mount.join(leaf);
     let mut file = std::fs::OpenOptions::new()
