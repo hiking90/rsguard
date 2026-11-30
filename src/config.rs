@@ -138,7 +138,10 @@ impl Settings {
         for line in data.split(|&b| b == b'\n') {
             // `SELINUX=` is read by `selinux_getenforcemode`, a reader
             // of its own: the tag must open the line, and the first
-            // line whose value it knows wins.
+            // line whose value it knows wins. It reads lines with
+            // `fgets` into a page, so a longer line becomes several and
+            // a piece after the first can open with the tag; here a
+            // line is read whole.
             if out.enforce_mode.is_empty() {
                 if let Some(value) = line.strip_prefix(b"SELINUX=") {
                     out.enforce_mode = enforce_word(value).unwrap_or_default().to_owned();

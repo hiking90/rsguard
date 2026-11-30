@@ -244,11 +244,18 @@ items separated by commas).
   which libselinux also leaves them out of) never convert a policy to
   an older version. libselinux does, through libsepol, when the
   installed `policy.<N>` is newer than the kernel takes, as on a system
-  whose libsepol is newer than its kernel; there rsguard fails and
-  names the file. `policy-version` in `semanage.conf` has semanage
-  write a version the kernel takes.
-- `ordered_contexts_for_se_user` also skips the per-user file for such
-  a name, which libselinux does not.
+  whose libsepol is newer than its kernel; rsguard instead loads the
+  newest file at or below the kernel's version, and fails, naming the
+  newer file, when there is none. `policy-version` in `semanage.conf`
+  has semanage write a version the kernel takes.
+- `init_load_policy` leaves what `PolicyRoot::system` and
+  `Selinux::as_self` have already cached as it is; libselinux's
+  `selinux_init_load_policy` rereads the config and sets the selinuxfs
+  mount point for the whole process. An init calls `init_load_policy`
+  before either.
+- `ordered_contexts_for_se_user` also skips the per-user file for a
+  user name that starts with `.` or contains `/`, which libselinux
+  does not.
 - `set_class_mapping` fails for a class with more than 32 permissions;
   libselinux 3.12 drops the extra ones, and earlier releases write
   past the end of their table.

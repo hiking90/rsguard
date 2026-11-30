@@ -142,14 +142,20 @@ pub(crate) fn mkload_at(mount: &Path, root: &PolicyRoot) -> Result<PathBuf> {
 #[non_exhaustive]
 pub enum InitPolicyLoad {
     /// The policy is loaded. `enforcing` is the mode the kernel command
-    /// line or the config asked for, which the kernel was switched to.
+    /// line or the config asked for. The kernel was switched to it
+    /// unless switching to permissive failed, which is logged and not
+    /// an error.
     Loaded {
         /// The mode asked for.
         enforcing: bool,
     },
-    /// Nothing was loaded because SELinux is off: the kernel has no
-    /// selinuxfs (built without SELinux, or booted with `selinux=0`),
-    /// or the config says `SELINUX=disabled`. An init goes on.
+    /// Nothing was loaded: the kernel has no selinuxfs (built without
+    /// SELinux, or booted with `selinux=0`), or the config says
+    /// `SELINUX=disabled`. In the second case SELinux stays on unless
+    /// the kernel disables it at run time, which current kernels no
+    /// longer do: with no policy on a first call, or with the policy
+    /// an earlier call loaded, switched to permissive when the kernel
+    /// refused the disable. An init goes on.
     Disabled,
     /// Nothing was loaded. An init halts when `enforcing` is true, as
     /// one using libselinux does when `*enforce > 0`.
@@ -299,13 +305,17 @@ fn mount_selinuxfs() -> std::result::Result<&'static str, Errno> {
 /// 4. With `SELINUX=disabled`, write `disable` and, if that succeeds,
 ///    unmount selinuxfs and load nothing. Kernels since the removal
 ///    of runtime disable take the write and do nothing, so SELinux
-///    stays on without a policy, as with libselinux.
+///    stays on without a policy, as with libselinux. If the write
+///    fails (a kernel that still has runtime disable, with a policy
+///    loaded already), switch the kernel to permissive, unmount
+///    selinuxfs and load nothing.
 /// 5. Switch the kernel to the mode asked for, and load the policy as
 ///    [`Selinux::load_policy_file`](crate::Selinux::load_policy_file)
 ///    does.
 ///
 /// The mounts are made in the caller's mount namespace and left in
-/// place, apart from `/proc`. Call this before
+/// place, apart from `/proc`, and selinuxfs when the config says
+/// `SELINUX=disabled`. Call this before
 /// [`Selinux::as_self`](crate::Selinux::as_self): that caches the
 /// selinuxfs it finds, or its absence, for the life of the process.
 /// An init normally re-executes itself after the load anyway, to enter
