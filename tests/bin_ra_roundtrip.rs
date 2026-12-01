@@ -516,6 +516,40 @@ fn compile_reads_the_text_over_an_existing_sparse_archive() {
     std::fs::remove_dir_all(&dir).expect("clean up");
 }
 
+/// `rsfcontext_compile` takes an input and an `-o` path that are not
+/// UTF-8, as Linux paths may be. Linux only, as above.
+#[cfg(target_os = "linux")]
+#[test]
+fn compile_accepts_non_utf8_paths() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let dir = tmp_path("non-utf8");
+    let sub = dir.join(OsStr::from_bytes(b"\xff"));
+    std::fs::create_dir_all(&sub).expect("create dir");
+    let fc = sub.join("file_contexts");
+    std::fs::write(&fc, REPRESENTATIVE_FC).expect("write fc");
+    let compile = |args: &[&OsStr]| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_rsfcontext_compile"))
+            .args(args)
+            .arg(&fc)
+            .output()
+            .expect("run rsfcontext_compile");
+        assert!(out.status.success(), "{args:?}: {out:?}");
+    };
+
+    compile(&[]);
+    let mut archive = fc.as_os_str().to_os_string();
+    archive.push(".bin.ra");
+    assert!(PathBuf::from(archive).is_file(), "default output written");
+
+    let named = sub.join(OsStr::from_bytes(b"out-\xfe.bin.ra"));
+    compile(&[OsStr::new("-o"), named.as_os_str()]);
+    assert!(named.is_file(), "-o output written");
+
+    std::fs::remove_dir_all(&dir).expect("clean up");
+}
+
 /// `rsfcontext_compile -o` replaces the regular file a symlink ends at
 /// and keeps the symlink, so `-o /dev/stdout` with stdout redirected to
 /// a file replaces that file. Outputs that do not end at a regular file

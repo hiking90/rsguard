@@ -36,6 +36,7 @@
 
 use std::fs::{File, OpenOptions, Permissions};
 use std::io::{ErrorKind, Read, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
@@ -135,13 +136,15 @@ fn main() -> std::process::ExitCode {
 
     common::init_logger(log::LevelFilter::Info);
 
-    let mut args = std::env::args().skip(1);
+    // `args_os`: a path need not be UTF-8, and `args` panics on one that
+    // is not.
+    let mut args = std::env::args_os().skip(1);
     let mut input: Option<PathBuf> = None;
     let mut output: Option<PathBuf> = None;
     let mut encoding = BinRaEncoding::Dense;
     while let Some(a) = args.next() {
-        match a.as_str() {
-            "-h" | "--help" => {
+        match a.to_str() {
+            Some("-h" | "--help") => {
                 println!(
                     "usage: rsfcontext_compile [--sparse] [-o <out>] <file_contexts>\n\
                      \n\
@@ -151,17 +154,17 @@ fn main() -> std::process::ExitCode {
                 );
                 return ExitCode::from(0);
             }
-            "-o" | "--output" => match args.next() {
+            Some("-o" | "--output") => match args.next() {
                 Some(p) => output = Some(PathBuf::from(p)),
                 None => {
-                    eprintln!("missing value for {}", a);
+                    eprintln!("missing value for {}", a.to_string_lossy());
                     return ExitCode::from(2);
                 }
             },
-            "--sparse" => encoding = BinRaEncoding::Sparse,
-            "--dense" => encoding = BinRaEncoding::Dense,
-            s if s.starts_with('-') => {
-                eprintln!("unknown option: {}", s);
+            Some("--sparse") => encoding = BinRaEncoding::Sparse,
+            Some("--dense") => encoding = BinRaEncoding::Dense,
+            _ if a.as_bytes().starts_with(b"-") => {
+                eprintln!("unknown option: {}", a.to_string_lossy());
                 return ExitCode::from(2);
             }
             _ => {
