@@ -51,10 +51,11 @@ struct StatusMap {
     len: usize,
 }
 
-// StatusMap owns a `PROT_READ` mapping and never writes through `ptr`;
-// nothing in it is tied to the creating thread, so moving or sharing the
-// handle is sound. The kernel's concurrent writes are covered by the
-// `AtomicU32` fields, stated at the mmap call.
+// StatusMap owns a `PROT_READ` mapping and never writes through `ptr`:
+// its only access is the `Relaxed` load in `read`, which takes a `Field`
+// rather than a closure. Nothing in it is tied to the creating thread,
+// so moving or sharing the handle is sound. The kernel's concurrent
+// writes are covered by the `AtomicU32` fields, stated at the mmap call.
 unsafe impl Send for StatusMap {}
 unsafe impl Sync for StatusMap {}
 
@@ -62,9 +63,11 @@ impl StatusMap {
     fn new(file: &File, len: usize) -> Result<Self> {
         // SAFETY: with a null hint and no MAP_FIXED the kernel picks an
         // address that overlaps no existing Rust memory. The kernel
-        // keeps writing the page; `read` hands out a reference to
+        // keeps writing the page; `read` forms a reference to
         // `SelinuxStatusPage`, whose fields are `AtomicU32`, so those
-        // writes are not changes a reference forbids.
+        // writes are not changes a reference forbids. The mapping is
+        // PROT_READ, so `read` does nothing with that reference but a
+        // `Relaxed` load of one `u32` field (see `read`).
         let mapped = unsafe {
             rustix::mm::mmap(
                 std::ptr::null_mut(),
@@ -83,28 +86,49 @@ impl StatusMap {
         Ok(Self { ptr, len })
     }
 
-    /// Run `f` against a shared view of the status page, whose
-    /// `AtomicU32` fields the kernel updates concurrently. The reference
-    /// cannot escape the call: its lifetime is higher-ranked and cannot
-    /// appear in `T`.
+    /// Load `field` from the status page, whose `AtomicU32` fields the
+    /// kernel updates concurrently. The load is `Relaxed`; callers that
+    /// need ordering get it from a separate `fence`.
+    ///
+    /// Takes a `Field` rather than a closure over `&SelinuxStatusPage`:
+    /// the mapping is `PROT_READ`, and `core::sync::atomic` ("Atomic
+    /// accesses to read-only memory") permits only `Relaxed` loads of at
+    /// most the target's size limit there. A closure could call
+    /// `load(Acquire)` (UB) or a store/RMW (SIGSEGV) on the same field.
     #[inline]
-    fn read<F, T>(&self, f: F) -> T
-    where
-        F: FnOnce(&SelinuxStatusPage) -> T,
-    {
+    fn read(&self, field: Field) -> u32 {
         // SAFETY: ptr is a page-aligned mapping of a SelinuxStatusPage
         // for the lifetime of `self`; no `&mut` aliases it, and the
         // kernel's writes land only in its `AtomicU32` fields (see
-        // `new`).
-        f(unsafe { self.ptr.as_ref() })
+        // `new`). The reference does not leave this function, and the
+        // only operation on it is one 4-byte `Relaxed` load, which
+        // `core::sync::atomic` allows on read-only memory on every
+        // target in its table.
+        let page = unsafe { self.ptr.as_ref() };
+        let atomic = match field {
+            Field::Sequence => &page.sequence,
+            Field::Enforcing => &page.enforcing,
+            Field::Policyload => &page.policyload,
+            Field::DenyUnknown => &page.deny_unknown,
+        };
+        atomic.load(Ordering::Relaxed)
     }
+}
+
+/// Status page field that `StatusMap::read` loads.
+#[derive(Clone, Copy)]
+enum Field {
+    Sequence,
+    Enforcing,
+    Policyload,
+    DenyUnknown,
 }
 
 impl Drop for StatusMap {
     fn drop(&mut self) {
         // SAFETY: ptr / len come from a successful mmap call, and no
-        // reference into the page is live: `read` gives `f` one whose
-        // lifetime cannot appear in `T`. munmap can fail (EINVAL on a
+        // reference into the page is live: the one `read` forms does not
+        // outlive the call. munmap can fail (EINVAL on a
         // mangled handle), but that requires external state corruption;
         // log rather than panic so a drop failure doesn't abort the
         // process.
@@ -182,7 +206,7 @@ impl Status {
         };
 
         // Prime last_policyload with a seqlock-consistent read.
-        let initial = status.read_with_seqlock(|p| p.policyload.load(Ordering::Relaxed));
+        let initial = status.read_with_seqlock(Field::Policyload);
         status.last_policyload.store(initial, Ordering::SeqCst);
 
         Ok(status)
@@ -195,7 +219,7 @@ impl Status {
     /// a stable snapshot point.
     fn read_sequence(&self) -> u32 {
         loop {
-            let seqno = self.map.read(|p| p.sequence.load(Ordering::Relaxed));
+            let seqno = self.map.read(Field::Sequence);
             std::sync::atomic::fence(Ordering::SeqCst);
 
             if seqno & 1 == 0 {
@@ -207,18 +231,15 @@ impl Status {
     }
 
     /// Read a value from the status page with seqlock protection.
-    fn read_with_seqlock<F, T>(&self, reader: F) -> T
-    where
-        F: Fn(&SelinuxStatusPage) -> T,
-    {
+    fn read_with_seqlock(&self, field: Field) -> u32 {
         loop {
             let seqno1 = self.read_sequence();
-            let value = self.map.read(&reader);
+            let value = self.map.read(field);
             // Fence so the data loads above cannot be reordered after the
             // trailing sequence load — otherwise a torn update could slip
             // past the `seqno1 == seqno2` check on a weakly-ordered CPU.
             std::sync::atomic::fence(Ordering::SeqCst);
-            let seqno2 = self.map.read(|p| p.sequence.load(Ordering::Relaxed));
+            let seqno2 = self.map.read(Field::Sequence);
 
             if seqno1 == seqno2 {
                 return value;
@@ -272,8 +293,8 @@ impl Status {
         // Seqlock loop: re-read the snapshot until two consecutive
         // sequence checks agree.
         let (enforcing, policyload) = loop {
-            let enforcing = self.map.read(|p| p.enforcing.load(Ordering::Relaxed)) != 0;
-            let policyload = self.map.read(|p| p.policyload.load(Ordering::Relaxed));
+            let enforcing = self.map.read(Field::Enforcing) != 0;
+            let policyload = self.map.read(Field::Policyload);
             let tmp_seqno = curr_seqno;
             // Order the data loads before the trailing sequence read.
             std::sync::atomic::fence(Ordering::SeqCst);
@@ -340,7 +361,7 @@ impl Status {
     /// # Ok::<(), rsguard::Error>(())
     /// ```
     pub fn is_enforcing(&self) -> bool {
-        self.read_with_seqlock(|p| p.enforcing.load(Ordering::Relaxed)) != 0
+        self.read_with_seqlock(Field::Enforcing) != 0
     }
 
     /// Returns the number of times the SELinux policy has been reloaded.
@@ -358,7 +379,7 @@ impl Status {
     /// # Ok::<(), rsguard::Error>(())
     /// ```
     pub fn policy_load_count(&self) -> u32 {
-        self.read_with_seqlock(|p| p.policyload.load(Ordering::Relaxed))
+        self.read_with_seqlock(Field::Policyload)
     }
 
     /// Returns the current deny_unknown setting.
@@ -379,7 +400,7 @@ impl Status {
     /// # Ok::<(), rsguard::Error>(())
     /// ```
     pub fn deny_unknown(&self) -> bool {
-        self.read_with_seqlock(|p| p.deny_unknown.load(Ordering::Relaxed)) != 0
+        self.read_with_seqlock(Field::DenyUnknown) != 0
     }
 }
 
