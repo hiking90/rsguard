@@ -152,7 +152,11 @@ fn compile_pcre2(patterns: &[String]) -> Vec<pcre2::bytes::Regex> {
     let mut bad = 0usize;
     for p in patterns {
         let anchored = anchor(p);
-        match pcre2::bytes::RegexBuilder::new().build(&anchored) {
+        // DOTALL, as libselinux compiles every spec.
+        match pcre2::bytes::RegexBuilder::new()
+            .dotall(true)
+            .build(&anchored)
+        {
             Ok(re) => out.push(re),
             Err(e) => {
                 bad += 1;
@@ -171,12 +175,16 @@ fn compile_pcre2(patterns: &[String]) -> Vec<pcre2::bytes::Regex> {
 // ===========================================================================
 // regex-automata DFA engine — rsguard's pipeline
 
-/// Translation shared by both dense and sparse DFA pipelines —
-/// matches what `regex_compat::compat_translate` does in production
-/// (force `(?-u)` byte mode + anchor).
+/// Translation shared by both dense and sparse DFA pipelines. The
+/// `(?s-u)` prefix is what `regex_compat::compat_translate` adds in
+/// production (byte mode, `.` matches `\n` as under libselinux's
+/// `PCRE2_DOTALL`). Anchoring differs: production wraps the parsed
+/// pattern in start/end assertions, while this pastes `^...$` around
+/// the text, so a pattern with a top-level `|` (`/a|/b`) reads here as
+/// `^/a|/b$`.
 #[cfg(target_os = "linux")]
 fn translate_pattern(pat: &str) -> String {
-    format!("(?-u){}", anchor(pat))
+    format!("(?s-u){}", anchor(pat))
 }
 
 /// Build sparse DFAs from the same patterns dense uses. Sparse DFAs
@@ -398,10 +406,8 @@ fn bench_full_sweep(c: &mut Criterion) {
 /// the labeler, asks for a context, then exits. Includes file IO,
 /// deserialize cost, and match cost.
 ///
-/// For PCRE2 we use libselinux's `file_contexts.bin` (v6) only when
-/// available. Since the host doesn't ship one, we precompile and
-/// serialize the patterns into a `.bin` sibling at bench start so
-/// the comparison is apples-to-apples.
+/// The PCRE2 arm compiles in setup and times matching only; it has no
+/// `selabel_open` load cost.
 #[cfg(target_os = "linux")]
 fn bench_load_plus_match(c: &mut Criterion) {
     let fc = match corpus_path() {
@@ -423,6 +429,17 @@ fn bench_load_plus_match(c: &mut Criterion) {
 
     // rsguard side: read .bin.ra → graft → run probe sweep.
     let text = std::fs::read_to_string(&fc).expect("read fc");
+    // A stale or old-format archive makes `LabelFile::open` parse the
+    // text instead, and the archive arm would time that.
+    let want_sha = rsguard::__bench::sha256_of(text.as_bytes());
+    let raw = std::fs::read(&bin_ra).expect("read .bin.ra");
+    if let Err(e) = rsguard::__bench::read_archive(&raw, Some(&want_sha)) {
+        eprintln!(
+            "load_plus_match: skip — {} unusable ({e}); rerun rsfcontext_compile",
+            bin_ra.display()
+        );
+        return;
+    }
     let patterns = parse_patterns(&text);
 
     // For PCRE2 we still need to compile the patterns once (the
@@ -484,14 +501,14 @@ fn build_pcre2_serialized(patterns: &[String]) -> Vec<u8> {
         let anchored = anchor(p);
         let mut errcode: i32 = 0;
         let mut erroffset: usize = 0;
-        // PCRE2_NO_AUTO_CAPTURE is the same option libselinux's
-        // sefcontext_compile uses to keep blobs small.
-        const PCRE2_NO_AUTO_CAPTURE: u32 = 0x0000_2000;
+        // PCRE2_DOTALL is the option libselinux's `regex_prepare_data`
+        // (src/regex.c) compiles every spec with.
+        const PCRE2_DOTALL: u32 = 0x0000_0020;
         let code = unsafe {
             pcre2_compile_8(
                 anchored.as_ptr(),
                 anchored.len(),
-                PCRE2_NO_AUTO_CAPTURE,
+                PCRE2_DOTALL,
                 &mut errcode,
                 &mut erroffset,
                 ptr::null_mut(),
@@ -565,6 +582,18 @@ fn bench_deserialize_only(c: &mut Criterion) {
     // Extract dense dfa_bytes list out of the .bin.ra (pure deserialize).
     let archive = rsguard::__bench::read_archive(&bin_ra_raw, None).expect("parse archive");
     let dense_blobs: Vec<Vec<u8>> = archive.regex_blobs().map(<[u8]>::to_vec).collect();
+    // An archive written with `rsfcontext_compile --sparse` holds sparse
+    // DFAs, which the dense arm below cannot read.
+    if let Some(Err(e)) = dense_blobs
+        .first()
+        .map(|b| regex_automata::dfa::dense::DFA::from_bytes(b))
+    {
+        eprintln!(
+            "deserialize bench: {} holds no dense DFA ({e}); skip",
+            bin_ra.display()
+        );
+        return;
+    }
 
     // Build sparse DFA blobs from the same patterns. This is the
     // "what if .bin.ra used sparse instead of dense" measurement —
@@ -622,9 +651,13 @@ fn bench_deserialize_only(c: &mut Criterion) {
     });
 
     group.bench_function("regex_automata_dense_from_bytes_all", |b| {
+        use regex_automata::dfa::dense::DFA;
         b.iter(|| {
             for blob in &dense_blobs {
-                let _dfa = rsguard::__bench::deserialize_dfa(blob).expect("from_bytes");
+                // A borrowed view, as rsguard's lookup path builds
+                // (`DenseBorrowed`); no copy into a `Vec<u32>`.
+                let (dfa, _) = DFA::from_bytes(blob).expect("from_bytes");
+                std::hint::black_box(dfa);
             }
         });
     });
