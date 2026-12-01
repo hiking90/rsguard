@@ -252,14 +252,15 @@ fn stale_archive_falls_back_to_text() {
             .append(true)
             .open(&text_path)
             .expect("reopen");
-        f.write_all(b"\n/tmp/extra_added_after_compile  system_u:object_r:tmp_t:s0\n")
+        f.write_all(b"\n/tmp/extra_added_after_compile  system_u:object_r:extra_t:s0\n")
             .expect("append");
     }
 
     // Reload: archive's stamp no longer matches the text — the loader
     // must log a fallback and parse the text instead. We verify by
-    // looking up the newly-added entry, which only the text path
-    // knows about.
+    // looking up the newly-added entry: no corpus rule yields
+    // `extra_t`, so a grafted stale archive answers `tmp_t` from
+    // `/tmp(/.*)?`.
     let label2 = LabelFile::builder()
         .path(text_path.clone())
         .base_only(true)
@@ -268,7 +269,11 @@ fn stale_archive_falls_back_to_text() {
     let rec = label2
         .lookup("/tmp/extra_added_after_compile", 0)
         .expect("freshly added rule must be picked up after fallback");
-    assert!(rec.raw().contains("tmp_t"), "wrong fallback context");
+    assert_eq!(
+        rec.raw(),
+        "system_u:object_r:extra_t:s0",
+        "stale archive was grafted"
+    );
 
     let _ = std::fs::remove_file(&text_path);
     let _ = std::fs::remove_file(&bin_ra_path);
@@ -625,12 +630,20 @@ fn compile_output_follows_symlinks_and_refuses_non_regular_files() {
             "a pipe on stdout is refused: {out:?}"
         );
         assert!(out.stdout.is_empty(), "nothing written to the pipe");
+        // Refused by the output check, not by a failed temporary file.
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("symlink does not resolve to a file"),
+            "{stderr}"
+        );
     }
 
     let sub = dir.join("sub");
     std::fs::create_dir(&sub).expect("create subdir");
     let out = run(&sub, Stdio::piped());
     assert!(!out.status.success(), "a directory is refused: {out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("not a regular file"), "{stderr}");
 
     let temps: Vec<_> = std::fs::read_dir(&dir)
         .expect("read dir")
