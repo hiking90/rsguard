@@ -2278,6 +2278,145 @@ fn setenforce_and_load_policy_as_root() {
     assert_eq!(status.policy_load_count(), loads + 1);
 }
 
+/// A `NetlinkListener` makes the AVC follow the kernel with no access
+/// check in the process, and still does while access checks on other
+/// threads apply the same changes; a policy load reaches the callbacks
+/// with the kernel's counter. Changing the mode and loading a policy
+/// need root. The listener-alone step counts on no other test checking
+/// access meanwhile, which would apply the changes without the
+/// listener; `scripts/fedora-vm/test.sh` runs the root pass with
+/// `--test-threads=1`.
+#[test]
+fn listener_and_polls_follow_the_kernel_as_root() {
+    use rsguard::AvcEvent;
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    let Ok(selinux) = rsguard::Selinux::as_self() else {
+        return;
+    };
+    if !rustix::process::geteuid().is_root() {
+        eprintln!("SKIP listener_and_polls_follow_the_kernel_as_root: needs root");
+        return;
+    }
+    let listener = rsguard::NetlinkListener::open().expect("open the listener");
+    let before = selinux.is_enforcing().expect("read enforce");
+    struct Restore<'a>(&'a rsguard::Selinux, bool);
+    impl Drop for Restore<'_> {
+        fn drop(&mut self) {
+            self.0
+                .set_enforcing(self.1)
+                .expect("restore the enforcing mode");
+        }
+    }
+    let _restore = Restore(selinux, before);
+
+    let avc = selinux.avc();
+    assert_eq!(avc.mode(), rsguard::AvcMode::Kernel);
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&events);
+    let handle = avc
+        .add_callback(move |e| {
+            if matches!(e, AvcEvent::SetEnforcing(_) | AvcEvent::PolicyLoad(_)) {
+                seen.lock().unwrap().push(e.clone());
+            }
+        })
+        .unwrap();
+    let last_set_enforcing = || {
+        events.lock().unwrap().iter().rev().find_map(|e| match e {
+            AvcEvent::SetEnforcing(on) => Some(*on),
+            _ => None,
+        })
+    };
+    let within_a_second = |cond: &dyn Fn() -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while !cond() {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        true
+    };
+    // An odd number of changes, so the mode ends opposite to where it
+    // started and an AVC that missed them all is caught.
+    let toggle = |from: bool| {
+        let mut on = from;
+        for _ in 0..9 {
+            on = !on;
+            selinux.set_enforcing(on).expect("set_enforcing");
+        }
+        on
+    };
+
+    // Ends the helper threads' loops when the scope's body leaves,
+    // including by a failed assertion; the scope joins them before it
+    // passes the panic on, so without this a failure would hang.
+    struct SetOnDrop<'a>(&'a AtomicBool, bool);
+    impl Drop for SetOnDrop<'_> {
+        fn drop(&mut self) {
+            self.0.store(self.1, Relaxed);
+        }
+    }
+
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        let stop = &stop;
+        s.spawn(move || {
+            while !stop.load(Relaxed) {
+                listener.process_pending().expect("process_pending");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        });
+        let _stop = SetOnDrop(stop, true);
+
+        // Only the listener: this thread makes no access check, and
+        // `Selinux::is_enforcing` reads the kernel's file.
+        let on = toggle(before);
+        assert!(
+            within_a_second(&|| avc.is_enforcing() == on),
+            "listener alone: the AVC follows the kernel"
+        );
+        assert_eq!(last_set_enforcing(), Some(on), "listener alone");
+
+        // The listener and four threads checking access.
+        let me = rsguard::SecurityContext::current().expect("current context");
+        let checking = AtomicBool::new(true);
+        let on = std::thread::scope(|c| {
+            for _ in 0..4 {
+                c.spawn(|| {
+                    while checking.load(Relaxed) {
+                        let _ = me.check_access(&me, "process", "getattr");
+                    }
+                });
+            }
+            let _done = SetOnDrop(&checking, false);
+            toggle(on)
+        });
+        assert!(
+            within_a_second(&|| avc.is_enforcing() == on),
+            "with access checks: the AVC follows the kernel"
+        );
+        assert_eq!(last_set_enforcing(), Some(on), "with access checks");
+
+        let status = rsguard::Status::new().expect("status page");
+        let loads = status.policy_load_count();
+        let policy = std::fs::read(selinux.current_policy_path()).expect("read the running policy");
+        selinux.load_policy(&policy).expect("load_policy");
+        let load = AvcEvent::PolicyLoad(loads.wrapping_add(1));
+        assert!(
+            within_a_second(&|| events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|e| format!("{e:?}") == format!("{load:?}"))),
+            "{load:?} dispatched"
+        );
+    });
+    avc.remove_callback(handle);
+}
+
 /// `load_policy_file` loads the installed policy, and so does
 /// libselinux's `selinux_mkload_policy`; which file each picks is
 /// compared by `load_policy_file_picks_the_file_libselinux_picks_as_root`.

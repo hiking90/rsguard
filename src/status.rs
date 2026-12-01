@@ -140,6 +140,27 @@ impl Drop for StatusMap {
     }
 }
 
+/// Move `last_seqno` to the sequence `read` returns. `true` when it
+/// moved from an earlier reading, `false` on the first call (the odd
+/// sentinel) or when nothing changed. Of several concurrent callers,
+/// only the one whose exchange moves `last_seqno` forward returns
+/// `true` for that move, which may span several changes.
+fn advance(last_seqno: &AtomicU32, mut read: impl FnMut() -> u32) -> bool {
+    loop {
+        // Load `last` before reading the page: the reading is then no
+        // older than `last`, so the exchange never moves it back.
+        let last = last_seqno.load(Ordering::SeqCst);
+        let curr = read();
+        if last == curr {
+            return false;
+        }
+        let swapped = last_seqno.compare_exchange(last, curr, Ordering::SeqCst, Ordering::SeqCst);
+        if swapped.is_ok() {
+            return last & 1 == 0;
+        }
+    }
+}
+
 /// SELinux status monitor that provides access to kernel status information.
 ///
 /// This struct maps the SELinux kernel status page and provides methods to
@@ -147,10 +168,20 @@ impl Drop for StatusMap {
 /// information efficiently.
 pub struct Status {
     map: StatusMap,
-    /// Last seen sequence number for change detection (odd = uninitialized).
+    /// Sequence at the last [`updated`](Self::updated) call; the odd
+    /// `u32::MAX` until the first.
     last_seqno: AtomicU32,
-    /// Last seen policy load count.
-    last_policyload: AtomicU32,
+}
+
+/// The status page fields the AVC follows, read in one seqlock pass.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Snapshot {
+    /// The page's (even) sequence when the fields were read.
+    pub(crate) seqno: u32,
+    pub(crate) enforcing: bool,
+    /// The kernel's policy load counter, the seqno of
+    /// `SELNL_MSG_POLICYLOAD` and of access decisions.
+    pub(crate) policyload: u32,
 }
 
 impl Status {
@@ -199,25 +230,19 @@ impl Status {
 
         let map = StatusMap::new(&file, page_size)?;
 
-        let status = Self {
+        Ok(Self {
             map,
             last_seqno: AtomicU32::new(u32::MAX), // odd → "no prior reading"
-            last_policyload: AtomicU32::new(0),
-        };
-
-        // Prime last_policyload with a seqlock-consistent read.
-        let initial = status.read_with_seqlock(Field::Policyload);
-        status.last_policyload.store(initial, Ordering::SeqCst);
-
-        Ok(status)
+        })
     }
 
     /// Read the sequence number, spinning while an update is in flight.
     ///
     /// The kernel increments `sequence` to an odd value before updating
     /// the page and back to even when done; an even reading is therefore
-    /// a stable snapshot point.
-    fn read_sequence(&self) -> u32 {
+    /// a stable snapshot point. The load is followed by a `SeqCst`
+    /// fence, which [`Avc::sync_kernel_state`](crate::Avc) relies on.
+    pub(crate) fn read_sequence(&self) -> u32 {
         loop {
             let seqno = self.map.read(Field::Sequence);
             std::sync::atomic::fence(Ordering::SeqCst);
@@ -247,11 +272,40 @@ impl Status {
         }
     }
 
+    /// Read the enforcing mode and policy load counter together, with
+    /// the sequence they belong to.
+    pub(crate) fn snapshot(&self) -> Snapshot {
+        loop {
+            let seqno = self.read_sequence();
+            let enforcing = self.map.read(Field::Enforcing) != 0;
+            let policyload = self.map.read(Field::Policyload);
+            // Order the data loads before the trailing sequence load.
+            std::sync::atomic::fence(Ordering::SeqCst);
+            if self.map.read(Field::Sequence) == seqno {
+                return Snapshot {
+                    seqno,
+                    enforcing,
+                    policyload,
+                };
+            }
+        }
+    }
+
     /// Checks if SELinux status has been updated since the last call.
     ///
-    /// This function returns `true` if either the enforcing mode has changed
-    /// or a policy reload has occurred since the last call to this function
-    /// or since the Status was created.
+    /// The first call records the current sequence and returns `false`,
+    /// as libselinux's `selinux_status_updated` does, even if the page
+    /// changed after the `Status` was created. Later calls return `true`
+    /// when the enforcing mode changed or a policy was loaded since the
+    /// previous call. When several threads call it on one `Status`, a
+    /// change is reported to one of them, never twice; changes that one
+    /// call sees together are one `true`.
+    ///
+    /// Every call also applies the page to the [`Selinux::avc`], as
+    /// [`Avc::has_perm`](crate::Avc::has_perm) does. If another thread is
+    /// applying a change at that moment, it is that thread that applies
+    /// this one too, before it returns; so right after `true` the AVC
+    /// may not show the change yet.
     ///
     /// # Returns
     ///
@@ -265,7 +319,7 @@ impl Status {
     ///
     /// let status = Status::new()?;
     ///
-    /// // First call returns false (no change since creation)
+    /// // The first call only records the current sequence
     /// assert_eq!(status.updated(), false);
     ///
     /// // After a policy change, this would return true
@@ -275,69 +329,9 @@ impl Status {
     /// # Ok::<(), rsguard::Error>(())
     /// ```
     pub fn updated(&self) -> bool {
-        let mut curr_seqno = self.read_sequence();
-        let last_seqno = self.last_seqno.load(Ordering::SeqCst);
-
-        // First call: last_seqno is the odd sentinel — record the
-        // current reading and report "no change" so we only flag
-        // transitions observed *since* the previous invocation.
-        if last_seqno & 1 == 1 {
-            self.last_seqno.store(curr_seqno, Ordering::SeqCst);
-            return false;
-        }
-
-        if last_seqno == curr_seqno {
-            return false;
-        }
-
-        // Seqlock loop: re-read the snapshot until two consecutive
-        // sequence checks agree.
-        let (enforcing, policyload) = loop {
-            let enforcing = self.map.read(Field::Enforcing) != 0;
-            let policyload = self.map.read(Field::Policyload);
-            let tmp_seqno = curr_seqno;
-            // Order the data loads before the trailing sequence read.
-            std::sync::atomic::fence(Ordering::SeqCst);
-            curr_seqno = self.read_sequence();
-
-            if tmp_seqno == curr_seqno {
-                break (enforcing, policyload);
-            }
-        };
-
-        let selinux = match Selinux::as_self() {
-            Ok(s) => s,
-            Err(e) => {
-                log::error!("Failed to get SELinux instance: {}", e);
-                return false;
-            }
-        };
-
-        let avc = selinux.avc();
-        if avc.kernel_enforcing() != enforcing {
-            if let Err(e) = avc.process_set_enforcing(enforcing) {
-                log::error!("Failed to set enforcing mode: {}", e);
-            }
-        }
-
-        let last_policyload = self.last_policyload.load(Ordering::SeqCst);
-        if last_policyload != policyload {
-            // Pass the kernel-issued policyload counter, not the
-            // seqlock sequence. `ss_reset` stores this as
-            // `latest_notif` and the AVC compares it against the
-            // seqno returned by `compute_av_flags_raw` (also the
-            // policyload counter). Mixing the two values would
-            // cause `latest_notif` to outrun future `avd.seqno`
-            // and reject every `Avc::insert` as outdated.
-            if let Err(e) = avc.process_policyload(policyload) {
-                log::error!("Failed to process policy load: {}", e);
-            }
-            self.last_policyload.store(policyload, Ordering::SeqCst);
-        }
-
-        self.last_seqno.store(curr_seqno, Ordering::SeqCst);
-
-        true
+        let changed = advance(&self.last_seqno, || self.read_sequence());
+        crate::avc::sync_kernel_state();
+        changed
     }
 
     /// Returns the current SELinux enforcing mode.
@@ -432,5 +426,35 @@ mod tests {
             let updated = status.updated();
             assert!(!updated);
         }
+    }
+
+    /// The first reading only records the sequence; later ones report
+    /// a change once.
+    #[test]
+    fn advance_reports_each_change_once() {
+        let last = AtomicU32::new(u32::MAX);
+        assert!(!advance(&last, || 4), "first call");
+        assert!(!advance(&last, || 4), "no change");
+        assert!(advance(&last, || 6), "changed");
+        assert!(!advance(&last, || 6), "reported already");
+    }
+
+    /// A caller whose reading is older than one another caller stored
+    /// in the meantime neither moves `last_seqno` back nor reports it.
+    #[test]
+    fn advance_never_moves_back() {
+        let last = AtomicU32::new(8);
+        let mut readings = [10, 12].into_iter();
+        let changed = advance(&last, || {
+            let seq = readings.next().expect("two readings");
+            if seq == 10 {
+                // Another caller reads 12 and stores it before this
+                // caller's exchange.
+                last.store(12, Ordering::SeqCst);
+            }
+            seq
+        });
+        assert!(!changed, "the other caller reported 12");
+        assert_eq!(last.load(Ordering::SeqCst), 12);
     }
 }

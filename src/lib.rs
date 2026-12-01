@@ -211,6 +211,7 @@ pub mod restorecon;
 pub mod seusers;
 pub mod status;
 pub mod stringrep;
+mod sync_gate;
 mod text;
 pub mod trans;
 pub mod xattr;

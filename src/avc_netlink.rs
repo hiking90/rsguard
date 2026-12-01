@@ -21,7 +21,10 @@
 //! `setns`/`unshare(CLONE_NEWUSER)` refuse it outright. The caller owns
 //! the socket and drives it from its own event loop or thread.
 
+use std::cell::Cell;
+use std::marker::PhantomData;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
+use std::time::{Duration, Instant};
 
 use rustix::io::Errno;
 use rustix::net::netlink::{self, SocketAddrNetlink};
@@ -30,6 +33,13 @@ use rustix::net::{AddressFamily, RecvFlags, SocketAddrAny, SocketFlags, SocketTy
 use crate::avc::{Avc, AvcEvent};
 use crate::errors::*;
 use crate::init::Selinux;
+use crate::status::Snapshot;
+
+/// How long the listener waits for the status page to show a change
+/// the kernel has announced. On a policy load the kernel updates the
+/// page right after it sends the message, in the same call
+/// (`selinux_notify_policy_change`).
+const PAGE_WAIT: Duration = Duration::from_millis(50);
 
 /// `SELNL_GRP_AVC` from `selinux_netlink.h` — the only multicast group
 /// the kernel publishes.
@@ -163,10 +173,22 @@ pub(crate) fn parse_message(buf: &[u8]) -> Result<Option<AvcEvent>> {
     }
 }
 
-/// A `NETLINK_SELINUX` socket whose events are applied to the
-/// [`Selinux::avc`] singleton: a `SETENFORCE` or `POLICYLOAD` message
-/// updates the AVC and runs its [`Avc::add_callback`] callbacks on the
-/// thread that processes the message.
+/// A `NETLINK_SELINUX` socket that makes the [`Selinux::avc`] singleton
+/// apply a kernel change when the kernel announces it: after a
+/// `SETENFORCE` or `POLICYLOAD` message the AVC reads the status page,
+/// applies what changed, and runs its [`Avc::add_callback`] callbacks,
+/// on the thread that processes the message unless another thread is
+/// already applying that change.
+///
+/// The message's own value is not applied: the status page is the only
+/// source of the AVC's kernel state, because its sequence orders the
+/// changes and a message carries no order (see `Avc::sync_kernel_state`).
+/// The kernel can send the message before it updates the page, so after
+/// emptying the socket the listener waits, at most 50 ms, until the page
+/// shows the last message's change. So a burst such as
+/// `setenforce 0; setenforce 1` read after both changes produces no
+/// `SetEnforcing` at all, and two changes read together are dispatched
+/// enforcing first, then the policy load.
 ///
 /// The listener never starts a thread. Pick one way to drive it:
 ///
@@ -183,9 +205,12 @@ pub(crate) fn parse_message(buf: &[u8]) -> Result<Option<AvcEvent>> {
 /// [`Avc::has_perm`] (or [`crate::SecurityContext::check_access`], or
 /// [`crate::Status::updated`]) call, which reads the status page. The
 /// status page holds the latest state, so it also covers messages the
-/// listener drops (`ENOBUFS`, truncated or non-kernel frames). Opening
-/// several listeners is allowed; the AVC discards an event that repeats
-/// the state it already holds.
+/// listener drops (`ENOBUFS`, truncated or non-kernel frames); after
+/// `ENOBUFS` or a truncated frame the listener applies the page itself.
+/// Opening several listeners is allowed; each one only makes the AVC
+/// read the page. A listener is driven from one thread at a time: it is
+/// `Send` but not `Sync`, since two threads sharing one socket would
+/// each see only part of the messages and wait on the wrong one.
 ///
 /// ```no_run
 /// let listener = rsguard::NetlinkListener::open()?;
@@ -198,6 +223,38 @@ pub(crate) fn parse_message(buf: &[u8]) -> Result<Option<AvcEvent>> {
 pub struct NetlinkListener {
     fd: OwnedFd,
     avc: &'static Avc,
+    /// Not `Sync`; see the type doc.
+    _one_thread: PhantomData<Cell<()>>,
+}
+
+/// A change a kernel message announced.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Announced {
+    Enforcing(bool),
+    PolicyLoad(u32),
+}
+
+impl Announced {
+    /// Whether `snap` already holds this change or a later one. The
+    /// policy load counter only grows; the comparison allows for wrap.
+    fn shown_by(self, snap: Snapshot) -> bool {
+        match self {
+            Self::Enforcing(v) => snap.enforcing == v,
+            Self::PolicyLoad(n) => n.wrapping_sub(snap.policyload) as i32 <= 0,
+        }
+    }
+}
+
+/// What one `recvfrom` delivered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Received {
+    /// A kernel AVC event.
+    Event(Announced),
+    /// Nothing the AVC needs: an ACK, an unknown type, a spoofed or
+    /// malformed frame.
+    Nothing,
+    /// A message was lost (`ENOBUFS`, a truncated frame).
+    Lost,
 }
 
 impl NetlinkListener {
@@ -210,53 +267,146 @@ impl NetlinkListener {
         Ok(Self {
             fd: open_socket()?,
             avc,
+            _one_thread: PhantomData,
         })
     }
 
     /// Handle every message already queued on the socket, then return
-    /// without waiting. Returns `Ok(())` once the queue is empty.
+    /// without waiting for new ones. Returns `Ok(())` once the queue is
+    /// empty. When a message announced a change, this first waits until
+    /// the status page shows it, which takes as long as the kernel needs
+    /// to finish the update it sent the message from, and at most 50 ms.
     pub fn process_pending(&self) -> Result<()> {
-        loop {
-            match self.recv_one(RecvFlags::DONTWAIT) {
-                Ok(()) => {}
-                Err(Errno::AGAIN) => return Ok(()),
-                Err(e) => self.recv_error(e)?,
-            }
-        }
+        self.finish(Batch::default())
     }
 
     /// Wait for messages and handle them, forever. Returns only when
     /// `recvfrom` fails with an error other than `EINTR` or `ENOBUFS`.
     pub fn run(&self) -> Result<()> {
         loop {
-            if let Err(e) = self.recv_one(RecvFlags::empty()) {
-                self.recv_error(e)?;
+            let mut batch = Batch::default();
+            match self.recv_one(RecvFlags::empty()) {
+                Ok(received) => batch.add(received),
+                Err(e) => batch.add(self.recv_error(e)?),
+            }
+            self.finish(batch)?;
+        }
+    }
+
+    /// Empty the socket into `batch`, then have the AVC apply the page.
+    /// Only the last announced change is waited for: the earlier ones
+    /// precede it, and the kernel updated the page for them before it
+    /// sent the last message. A message that arrives during the wait is
+    /// received first and becomes the one waited for; the waits together
+    /// last at most [`PAGE_WAIT`].
+    fn finish(&self, mut batch: Batch) -> Result<()> {
+        let deadline = Instant::now() + PAGE_WAIT;
+        loop {
+            let drained = self.drain(&mut batch);
+            if drained.is_ok() && self.wait_for_page(&mut batch, deadline) {
+                continue;
+            }
+            if batch.last.is_some() || batch.lost {
+                self.avc.sync_kernel_state();
+            }
+            return drained;
+        }
+    }
+
+    /// Receive until the socket is empty, collecting into `batch`.
+    fn drain(&self, batch: &mut Batch) -> Result<()> {
+        loop {
+            match self.recv_one(RecvFlags::DONTWAIT) {
+                Ok(received) => batch.add(received),
+                Err(Errno::AGAIN) => return Ok(()),
+                Err(e) => batch.add(self.recv_error(e)?),
             }
         }
     }
 
-    /// Receive one datagram and apply it. Only socket errors are
-    /// returned; a frame that fails validation is logged and dropped.
-    fn recv_one(&self, flags: RecvFlags) -> rustix::io::Result<()> {
+    /// Wait, until `deadline`, for the status page to show the batch's
+    /// last announced change or to change at all. `true` when something
+    /// arrived on the socket instead, so the caller receives it rather
+    /// than waiting. The kernel can send a message before it updates the
+    /// page. If the page already shows a later change that undid the last
+    /// one and no message follows, the wait runs to the deadline.
+    fn wait_for_page(&self, batch: &mut Batch, deadline: Instant) -> bool {
+        let Some(last) = batch.last else {
+            return false;
+        };
+        let status = &self.avc.status;
+        let start = status.read_sequence();
+        loop {
+            let snap = status.snapshot();
+            if last.shown_by(snap) || snap.seqno != start {
+                return false;
+            }
+            // A one-byte peek leaves a datagram queued for `drain`. A
+            // pending socket error is reported to the peek and cleared
+            // (`sock_error`), so a lost message is recorded here.
+            let peeked = rustix::net::recv(
+                self.fd.as_fd(),
+                &mut [0u8; 1],
+                RecvFlags::PEEK | RecvFlags::DONTWAIT,
+            );
+            match peeked {
+                Err(Errno::AGAIN | Errno::INTR) => {}
+                Err(Errno::NOBUFS) => {
+                    batch.add(Received::Lost);
+                    log::warn!("avc_netlink: receive queue overflowed; messages lost");
+                    return true;
+                }
+                // A datagram, or another error; `drain` receives again.
+                _ => return true,
+            }
+            if Instant::now() >= deadline {
+                log::debug!("avc_netlink: status page did not show {last:?} within {PAGE_WAIT:?}");
+                return false;
+            }
+            std::thread::yield_now();
+        }
+    }
+
+    /// Receive one datagram. Only socket errors are returned; a frame
+    /// that fails validation is logged and dropped.
+    fn recv_one(&self, flags: RecvFlags) -> rustix::io::Result<Received> {
         let mut buf = [0u8; RECV_BUF_LEN];
         // recvfrom, not recv, so the sender can be checked.
         let (n, recv_len, addr) = rustix::net::recvfrom(self.fd.as_fd(), &mut buf[..], flags)?;
-        handle_datagram(self.avc, &buf[..n], recv_len, addr.as_ref());
-        Ok(())
+        Ok(handle_datagram(&buf[..n], recv_len, addr.as_ref()))
     }
 
     /// `EINTR` and `ENOBUFS` are recoverable: the first interrupted the
     /// wait, the second means the kernel dropped messages because the
     /// receive queue was full. The status page still carries the state
-    /// those messages announced, so the next `has_perm` catches up.
-    fn recv_error(&self, e: Errno) -> Result<()> {
+    /// those messages announced, and [`finish`](Self::finish) applies it.
+    fn recv_error(&self, e: Errno) -> Result<Received> {
         match e {
-            Errno::INTR => Ok(()),
+            Errno::INTR => Ok(Received::Nothing),
             Errno::NOBUFS => {
                 log::warn!("avc_netlink: receive queue overflowed; messages lost");
-                Ok(())
+                Ok(Received::Lost)
             }
             e => Err(Error::from_errno("recvfrom(NETLINK_SELINUX)", e)),
+        }
+    }
+}
+
+/// What a run of `recvfrom` calls delivered.
+#[derive(Debug, Default)]
+struct Batch {
+    /// The last announced change.
+    last: Option<Announced>,
+    /// Whether a message was lost.
+    lost: bool,
+}
+
+impl Batch {
+    fn add(&mut self, received: Received) {
+        match received {
+            Received::Event(announced) => self.last = Some(announced),
+            Received::Lost => self.lost = true,
+            Received::Nothing => {}
         }
     }
 }
@@ -281,9 +431,9 @@ impl std::fmt::Debug for NetlinkListener {
     }
 }
 
-/// Validate one received datagram and apply its event. `frame` is what
-/// landed in the buffer, `recv_len` the datagram's full length.
-fn handle_datagram(avc: &Avc, frame: &[u8], recv_len: usize, addr: Option<&SocketAddrAny>) {
+/// Validate one received datagram. `frame` is what landed in the
+/// buffer, `recv_len` the datagram's full length.
+fn handle_datagram(frame: &[u8], recv_len: usize, addr: Option<&SocketAddrAny>) -> Received {
     // A datagram longer than the buffer arrives cut short. libselinux
     // drops it rather than parse a partial header.
     if recv_len > frame.len() {
@@ -292,16 +442,22 @@ fn handle_datagram(avc: &Avc, frame: &[u8], recv_len: usize, addr: Option<&Socke
             recv_len,
             frame.len()
         );
-        return;
+        return Received::Lost;
     }
     if !sender_is_kernel(addr) {
         log::warn!("avc_netlink: dropping spoofed message from non-kernel sender");
-        return;
+        return Received::Nothing;
     }
     match parse_message(frame) {
-        Ok(Some(event)) => apply_event(avc, event),
-        Ok(None) => {}
-        Err(e) => log::warn!("avc_netlink: parse error: {}", e),
+        // The netlink kernel channel only emits SetEnforcing and
+        // PolicyLoad; the other AvcEvent variants come from the AVC.
+        Ok(Some(AvcEvent::SetEnforcing(v))) => Received::Event(Announced::Enforcing(v)),
+        Ok(Some(AvcEvent::PolicyLoad(n))) => Received::Event(Announced::PolicyLoad(n)),
+        Ok(_) => Received::Nothing,
+        Err(e) => {
+            log::warn!("avc_netlink: parse error: {}", e);
+            Received::Nothing
+        }
     }
 }
 
@@ -319,22 +475,6 @@ fn sender_is_kernel(addr: Option<&SocketAddrAny>) -> bool {
         return false;
     };
     SocketAddrNetlink::try_from(addr.clone()).is_ok_and(|nl| nl.pid() == 0)
-}
-
-fn apply_event(avc: &Avc, event: AvcEvent) {
-    // The netlink kernel channel only emits SetEnforcing and
-    // PolicyLoad. Other AvcEvent variants (Reset/Grant/Deny) come
-    // from the AVC itself and never appear here; they're ignored
-    // defensively so a future kernel msg type doesn't crash the
-    // listener.
-    let result = match event {
-        AvcEvent::SetEnforcing(v) => avc.process_set_enforcing(v),
-        AvcEvent::PolicyLoad(seqno) => avc.process_policyload(seqno),
-        _ => return,
-    };
-    if let Err(e) = result {
-        log::warn!("avc_netlink: applying event failed: {}", e);
-    }
 }
 
 #[cfg(test)]
@@ -436,5 +576,71 @@ mod tests {
         buf[0..4].copy_from_slice(&200u32.to_ne_bytes());
         buf[4..6].copy_from_slice(&SELNL_MSG_POLICYLOAD.to_ne_bytes());
         assert!(parse_message(&buf).is_err());
+    }
+
+    fn snap(enforcing: bool, policyload: u32) -> Snapshot {
+        Snapshot {
+            seqno: 2,
+            enforcing,
+            policyload,
+        }
+    }
+
+    #[test]
+    fn page_shows_an_announced_change() {
+        assert!(Announced::Enforcing(true).shown_by(snap(true, 0)));
+        assert!(!Announced::Enforcing(true).shown_by(snap(false, 0)));
+        assert!(Announced::PolicyLoad(3).shown_by(snap(false, 3)));
+        assert!(
+            Announced::PolicyLoad(3).shown_by(snap(false, 4)),
+            "later load"
+        );
+        assert!(
+            !Announced::PolicyLoad(3).shown_by(snap(false, 2)),
+            "not yet"
+        );
+        assert!(
+            Announced::PolicyLoad(u32::MAX).shown_by(snap(false, 1)),
+            "counter wrapped past the message"
+        );
+        assert!(
+            !Announced::PolicyLoad(1).shown_by(snap(false, u32::MAX)),
+            "message past the wrap"
+        );
+    }
+
+    /// The batch keeps the last announced change and whether one was
+    /// lost; frames the AVC does not need leave it alone.
+    #[test]
+    fn batch_keeps_the_last_change() {
+        let mut batch = Batch::default();
+        batch.add(Received::Event(Announced::Enforcing(false)));
+        batch.add(Received::Event(Announced::PolicyLoad(7)));
+        batch.add(Received::Nothing);
+        assert_eq!(batch.last, Some(Announced::PolicyLoad(7)));
+        assert!(!batch.lost);
+        batch.add(Received::Lost);
+        assert!(batch.lost);
+    }
+
+    #[test]
+    fn datagram_kinds() {
+        let kernel: rustix::net::SocketAddrAny = SocketAddrNetlink::new(0, SELNL_GRP_AVC).into();
+        let msg = frame(SELNL_MSG_SETENFORCE, &1i32.to_ne_bytes());
+        assert_eq!(
+            handle_datagram(&msg, msg.len(), Some(&kernel)),
+            Received::Event(Announced::Enforcing(true))
+        );
+        assert_eq!(
+            handle_datagram(&msg, msg.len() + 1, Some(&kernel)),
+            Received::Lost,
+            "truncated"
+        );
+        assert_eq!(handle_datagram(&msg, msg.len(), None), Received::Nothing);
+        let load = frame(SELNL_MSG_POLICYLOAD, &9u32.to_ne_bytes());
+        assert_eq!(
+            handle_datagram(&load, load.len(), Some(&kernel)),
+            Received::Event(Announced::PolicyLoad(9))
+        );
     }
 }

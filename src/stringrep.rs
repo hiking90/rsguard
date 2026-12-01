@@ -643,7 +643,7 @@ fn reset_mapping_locked() {
 }
 
 /// Rebuild the installed mapping table against the current policy.
-/// Called from `process_policyload` because `semodule -B` and friends
+/// Called from `Avc::sync_kernel_state` on a policy load because `semodule -B` and friends
 /// renumber kernel class/perm ids without the application's
 /// knowledge. We preserve the user's class/perm *names* on the table
 /// so the same `set_class_mapping(...)` data can be re-resolved

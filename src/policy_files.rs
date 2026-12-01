@@ -63,7 +63,7 @@ fn caches() -> &'static Caches {
 }
 
 /// Drop both cached lists. Called from
-/// [`crate::avc::Avc::process_policyload`] so a `semodule -B` / policy
+/// [`crate::avc::Avc::sync_kernel_state`] so a `semodule -B` / policy
 /// reload re-reads the on-disk files on the next lookup.
 pub(crate) fn invalidate_caches() {
     if let Ok(mut g) = caches().customizable.write() {

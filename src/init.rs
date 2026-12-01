@@ -407,10 +407,6 @@ impl Selinux {
         &self.avc
     }
 
-    pub(crate) fn status_updated(&self) -> bool {
-        self.avc.status.updated()
-    }
-
     /// Ask the kernel whether subject `scon` may do `requested` on
     /// object `tcon` of `tclass`, through `<selinuxfs>/access`.
     /// Equivalent to libselinux's `security_compute_av_flags_raw`, and

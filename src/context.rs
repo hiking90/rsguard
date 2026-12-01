@@ -865,7 +865,7 @@ impl SecurityContext {
 
         // Drain any pending kernel notifications so subsequent AVC
         // operations see fresh enforce/seqno values.
-        let _ = selinux.status_updated();
+        selinux.avc().sync_kernel_state();
 
         // Any lookup failure counts as "unknown", as in libselinux.
         let sclass = match SecurityClass::from_name(target_class) {
