@@ -111,7 +111,9 @@ println!("{:?}", props.lookup("ro.build.fingerprint"));
   with the options and output of `restorecon_xattr(8)`;
 - `rsfcontext_compile`, which writes the `.bin.ra` archive that
   `LabelFile` loads before the text or `.bin` form. Only rsguard reads
-  this format, so image builds that want it run this tool.
+  this format, so image builds that want it run this tool. It replaces
+  an existing archive by rename, as `sefcontext_compile` does, because
+  a loaded `LabelFile` keeps reading the archive it mapped.
 
 They log to stderr through `RUST_LOG` (a level, or `target=level`
 items separated by commas).
