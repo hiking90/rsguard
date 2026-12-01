@@ -14,11 +14,15 @@ use crate::errors::*;
 /// file, and touching a page past the end of a truncated file raises
 /// `SIGBUS`. The `&[u8]` this hands out therefore relies on the file
 /// being replaced by rename, never rewritten or truncated in place.
-/// libselinux maps compiled `file_contexts.bin` the same way but reads
-/// text files through stdio. rsguard maps text inputs too, and its own
-/// `.bin.ra` archives, which stay mapped for the `LabelFile`'s lifetime
-/// (the `Arc<Mmap>` on `mmap_regions`, with slices laundered through
-/// `launder_static`); for those the reliance is rsguard's own.
+/// rsguard maps two kinds of file. A `file_contexts` input that starts
+/// with the compiled magic (v6, or v5 on a little-endian host), whatever
+/// its name, is mapped for the parse; libselinux maps v6 the same way
+/// and refuses v5. Text inputs are read into memory instead, as
+/// libselinux reads them through stdio. rsguard's own
+/// `.bin.ra` archives stay mapped for the `LabelFile`'s lifetime (the
+/// `Arc<Mmap>` on `mmap_regions`, with slices laundered through
+/// `launder_static`); libselinux has no such format, so that reliance
+/// is rsguard's alone.
 pub(crate) struct Mmap {
     ptr: NonNull<u8>,
     len: usize,

@@ -1322,12 +1322,28 @@ impl LabelFile {
                 (self.num_specs, self.dropped_specs) = (num_specs, dropped_specs);
             }
             let (file, resolved_path) = open_file(path, open_oldest)?;
-            // Mmap sizes the mapping from the opened file, not from the
-            // stat that chose it. An empty file is a text file with no
-            // specs, as libselinux reads it (Fedora ships an empty
-            // `file_contexts.local`); it gives no mapping.
-            let mmap = Mmap::new(&file, &resolved_path)?;
-            let buf = mmap.as_ref().map_or(&[][..], Mmap::as_slice);
+            // Input that starts with the compiled magic, whatever its
+            // name, is mapped; text is read into memory. libselinux maps
+            // v6 the same way, refuses v5, and reads text through stdio.
+            // A text file truncated in place during the load then reads
+            // short instead of raising `SIGBUS` (see `Mmap`). `parse_buffer`
+            // checks the magic again on the bytes it gets, so a file
+            // rewritten between the two checks parses as what was read.
+            let mapped;
+            let read;
+            let buf: &[u8] = match InputLayout::of_file(&file, &resolved_path)? {
+                InputLayout::Text => {
+                    read = read_all(&file, &resolved_path)?;
+                    &read
+                }
+                InputLayout::V6 | InputLayout::V5 => {
+                    // Sized from the opened file, not from the stat that
+                    // chose it. A file emptied since the magic was read
+                    // gives no mapping and parses as empty text.
+                    mapped = Mmap::new(&file, &resolved_path)?;
+                    mapped.as_ref().map_or(&[][..], Mmap::as_slice)
+                }
+            };
             let parse = self.parse_buffer(buf, prefix, resolved_path.as_path(), inputno);
 
             match parse {
@@ -1371,13 +1387,7 @@ impl LabelFile {
     /// Parse one input buffer as v6 `.bin`, v5 `.bin` or text and add
     /// its specs to the tree. `path` names the input in diagnostics.
     ///
-    /// The layout is chosen from the byte order of the magic word:
-    ///   * v6 (TREE_LAYOUT) is written `htobe*` → big-endian.
-    ///   * v1–v5 (flat) used the writer's native byte order, which on
-    ///     every rsguard target is little-endian.
-    ///
-    /// The magic (0xf97cff8a) is not a byte palindrome, so the BE and LE
-    /// checks are mutually exclusive; a text file matches neither.
+    /// The layout is chosen by [`InputLayout::of`].
     fn parse_buffer(
         &mut self,
         buf: &[u8],
@@ -1385,20 +1395,10 @@ impl LabelFile {
         path: &Path,
         inputno: u8,
     ) -> Result<()> {
-        let first4 = buf.first_chunk::<4>().copied();
-        let is_be_magic =
-            first4.is_some_and(|b| u32::from_be_bytes(b) == SELINUX_MAGIC_COMPILED_FCONTEXT);
-        let is_le_magic =
-            first4.is_some_and(|b| u32::from_le_bytes(b) == SELINUX_MAGIC_COMPILED_FCONTEXT);
-
-        if is_be_magic {
-            self.process_binary(buf, path, inputno)
-        } else if is_le_magic && cfg!(target_endian = "little") {
-            // Native-endian v5 is only safe to read as little-endian on
-            // a little-endian host (all supported targets).
-            self.process_binary_v5(buf, path, inputno)
-        } else {
-            self.process_text(buf, prefix, path, inputno)
+        match InputLayout::of(buf.first_chunk::<4>().copied()) {
+            InputLayout::V6 => self.process_binary(buf, path, inputno),
+            InputLayout::V5 => self.process_binary_v5(buf, path, inputno),
+            InputLayout::Text => self.process_text(buf, prefix, path, inputno),
         }
     }
 
@@ -3180,6 +3180,64 @@ fn open_file(path: &Path, open_oldest: bool) -> Result<(File, PathBuf)> {
     Ok((file, selected))
 }
 
+/// The format of a `file_contexts` input, chosen from the byte order
+/// of its magic word.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InputLayout {
+    /// v6 (TREE_LAYOUT), written `htobe*`: big-endian.
+    V6,
+    /// v1–v5 (flat), written in the writer's native byte order. Read
+    /// only on a little-endian host (every rsguard target).
+    V5,
+    /// Anything else, including input shorter than the magic.
+    Text,
+}
+
+impl InputLayout {
+    /// The magic (0xf97cff8a) is not a byte palindrome, so the BE and LE
+    /// checks are mutually exclusive; a text file matches neither.
+    fn of(first4: Option<[u8; 4]>) -> Self {
+        match first4 {
+            Some(b) if u32::from_be_bytes(b) == SELINUX_MAGIC_COMPILED_FCONTEXT => Self::V6,
+            Some(b)
+                if cfg!(target_endian = "little")
+                    && u32::from_le_bytes(b) == SELINUX_MAGIC_COMPILED_FCONTEXT =>
+            {
+                Self::V5
+            }
+            _ => Self::Text,
+        }
+    }
+
+    /// Read the magic at offset 0 of `file` without moving its position.
+    /// libselinux's `fcontext_is_binary` peeks the same way (and seeks
+    /// back to 0); its `process_file` then maps v6 with `load_mmap`,
+    /// skips v5 as an old format, and reads anything else through stdio.
+    fn of_file(file: &File, path: &Path) -> Result<Self> {
+        use std::os::unix::fs::FileExt;
+
+        let mut magic = [0u8; 4];
+        match file.read_exact_at(&mut magic, 0) {
+            Ok(()) => Ok(Self::of(Some(magic))),
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(Self::Text),
+            Err(e) => Err(Error::from_io_path("read", path, e)),
+        }
+    }
+}
+
+/// Read `file` from its current position: 0 for the `File` that
+/// [`open_file`] returns, which [`InputLayout::of_file`] does not move.
+fn read_all(file: &File, path: &Path) -> Result<Vec<u8>> {
+    use std::io::Read;
+
+    let mut reader = file;
+    let mut buf = Vec::new();
+    reader
+        .read_to_end(&mut buf)
+        .map_err(|e| Error::from_io_path("read", path, e))?;
+    Ok(buf)
+}
+
 /// Why [`build_byte_dfa`] failed.
 #[derive(Debug)]
 pub(crate) enum DfaBuildError {
@@ -4819,6 +4877,44 @@ mod tests {
         let first = load(&[&spec]);
         let second = load(&[&empty, &spec]);
         assert_eq!(first.partial_cmp(&second), Some(std::cmp::Ordering::Equal));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// `InputLayout::of_file` takes only a compiled magic for compiled
+    /// input; the rest, empty and shorter-than-magic files included, is
+    /// text. The peek does not move the position, so `read_all` still
+    /// reads the whole file.
+    #[test]
+    fn input_layout_peeks_magic_without_moving_position() {
+        let dir = std::env::temp_dir().join(format!("rsguard-layout-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let magic = SELINUX_MAGIC_COMPILED_FCONTEXT;
+        let cases: [(&str, Vec<u8>, InputLayout); 5] = [
+            ("empty", Vec::new(), InputLayout::Text),
+            (
+                "short",
+                magic.to_be_bytes()[..3].to_vec(),
+                InputLayout::Text,
+            ),
+            ("text", b"/x\tu:r:x_t:s0\n".to_vec(), InputLayout::Text),
+            ("v6", magic.to_be_bytes().to_vec(), InputLayout::V6),
+            (
+                "v5",
+                magic.to_le_bytes().to_vec(),
+                if cfg!(target_endian = "little") {
+                    InputLayout::V5
+                } else {
+                    InputLayout::Text
+                },
+            ),
+        ];
+        for (name, bytes, want) in cases {
+            let path = dir.join(name);
+            std::fs::write(&path, &bytes).unwrap();
+            let file = File::open(&path).unwrap();
+            assert_eq!(InputLayout::of_file(&file, &path).unwrap(), want, "{name}");
+            assert_eq!(read_all(&file, &path).unwrap(), bytes, "{name}");
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
