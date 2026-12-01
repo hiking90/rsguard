@@ -195,10 +195,18 @@ fn main() -> std::process::ExitCode {
             return ExitCode::from(1);
         }
     };
-    let label = match LabelFile::builder().path(&input).base_only(true).build() {
+    // Compile the bytes the archive is stamped with. A load from the
+    // path would graft the `<input>.bin.ra` this tool wrote earlier
+    // (whose sparse specs cannot be re-serialized) or pick a newer
+    // `<input>.bin` over the text.
+    let label = match LabelFile::builder().build_from_bytes(&src) {
         Ok(l) => l,
         Err(e) => {
-            eprintln!("rsfcontext_compile: load failed: {}", e);
+            eprintln!(
+                "rsfcontext_compile: load failed: {}: {}",
+                input.display(),
+                e
+            );
             return ExitCode::from(1);
         }
     };

@@ -494,6 +494,28 @@ fn compile_replaces_the_archive_by_rename() {
     std::fs::remove_dir_all(&dir).expect("clean up");
 }
 
+/// `rsfcontext_compile` compiles the text input, not the `.bin.ra` it
+/// wrote earlier: a sparse archive's specs cannot be re-serialized, so
+/// recompiling after `--sparse` fails if the tool loads the archive.
+/// Linux only, as above.
+#[cfg(target_os = "linux")]
+#[test]
+fn compile_reads_the_text_over_an_existing_sparse_archive() {
+    let dir = tmp_path("recompile");
+    std::fs::create_dir(&dir).expect("create dir");
+    let fc = dir.join("file_contexts");
+    std::fs::write(&fc, REPRESENTATIVE_FC).expect("write fc");
+    for args in [&["--sparse"][..], &[], &["--sparse"], &["--sparse"]] {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_rsfcontext_compile"))
+            .args(args)
+            .arg(&fc)
+            .output()
+            .expect("run rsfcontext_compile");
+        assert!(out.status.success(), "{args:?}: {out:?}");
+    }
+    std::fs::remove_dir_all(&dir).expect("clean up");
+}
+
 /// `rsfcontext_compile -o` replaces the regular file a symlink ends at
 /// and keeps the symlink, so `-o /dev/stdout` with stdout redirected to
 /// a file replaces that file. Outputs that do not end at a regular file
