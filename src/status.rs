@@ -402,16 +402,43 @@ impl Status {
 mod tests {
     use super::*;
 
+    /// Each `Field` loads the field it names: a file laid out as the
+    /// kernel's page, every field a different value, mapped the way
+    /// `Status` maps selinuxfs `status`.
+    #[test]
+    fn status_map_reads_each_field_by_name() {
+        let path = std::env::temp_dir().join(format!("rsguard-status-page-{}", std::process::id()));
+        let mut bytes = Vec::new();
+        // version, sequence, enforcing, policyload, deny_unknown
+        for v in [11u32, 22, 33, 44, 55] {
+            bytes.extend_from_slice(&v.to_ne_bytes());
+        }
+        std::fs::write(&path, &bytes).unwrap();
+        let file = File::open(&path).unwrap();
+        let map = StatusMap::new(&file, bytes.len()).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(map.read(Field::Sequence), 22);
+        assert_eq!(map.read(Field::Enforcing), 33);
+        assert_eq!(map.read(Field::Policyload), 44);
+        assert_eq!(map.read(Field::DenyUnknown), 55);
+    }
+
+    /// On a live system the page agrees with the selinuxfs files. No
+    /// test in this binary changes the mode.
     #[test]
     fn test_status_open() {
-        // This test will only work on systems with SELinux enabled
-        if let Ok(status) = Status::new() {
-            println!("SELinux status opened successfully");
-            println!("Enforcing: {}", status.is_enforcing());
-            println!("Policy load count: {}", status.policy_load_count());
-            println!("Deny unknown: {}", status.deny_unknown());
-        } else {
-            println!("SELinux not available or status page not accessible");
+        let Ok(selinux) = Selinux::as_self() else {
+            println!("SKIP: SELinux not available");
+            return;
+        };
+        let status = Status::new().expect("SELinux is on, so the status page opens");
+        match selinux.is_enforcing() {
+            Ok(enforce) => assert_eq!(status.is_enforcing(), enforce, "enforcing"),
+            Err(e) => println!("SKIP enforcing: {e}"),
+        }
+        match selinux.undefined_handling() {
+            Ok((_, deny)) => assert_eq!(status.deny_unknown(), deny, "deny_unknown"),
+            Err(e) => println!("SKIP deny_unknown: {e}"),
         }
     }
 
