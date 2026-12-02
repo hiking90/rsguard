@@ -216,6 +216,37 @@ fn memory_input_validates_like_a_file() {
     }
 }
 
+/// `build_from_bytes_named` puts its name where `build_from_bytes` puts
+/// `<memory>`, and opens nothing by that name.
+#[test]
+fn memory_input_errors_carry_the_given_name() {
+    let dup = b"/a\t<<none>>\n/a\t<<none>>\n";
+    let named = "/no/such/dir/file_contexts";
+    for (want, got) in [
+        (
+            named,
+            LabelFile::builder()
+                .validate(true)
+                .build_from_bytes_named(dup, named),
+        ),
+        (
+            "<memory>",
+            LabelFile::builder().validate(true).build_from_bytes(dup),
+        ),
+    ] {
+        match got {
+            Err(Error::DuplicateSpec { path, .. }) => assert_eq!(path, Path::new(want)),
+            Err(other) => panic!("expected DuplicateSpec, got {other:?}"),
+            Ok(_) => panic!("duplicate specs must fail a validating load"),
+        }
+    }
+
+    let label = LabelFile::builder()
+        .build_from_bytes_named(b"/a\t<<none>>\n", named)
+        .expect("load");
+    assert!(label.paths().is_empty());
+}
+
 /// Write `typed_kinds.fc` and its `.bin.ra` into `dir`, returning the
 /// text path the loader is pointed at.
 fn write_fixture_with_bin_ra(dir: &TempDir) -> PathBuf {

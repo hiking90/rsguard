@@ -1096,9 +1096,25 @@ impl LabelFileBuilder {
     /// [`path`](Self::path) and [`base_only`](Self::base_only) do not:
     /// there is no base path to look for overlays or `subs` files next
     /// to. The result's [`LabelFile::paths`] is empty, and its digest is
-    /// the SHA-1 of `data` with an empty spec-file list.
+    /// the SHA-1 of `data` with an empty spec-file list. Messages about
+    /// the input name it `<memory>`; see
+    /// [`build_from_bytes_named`](Self::build_from_bytes_named).
     pub fn build_from_bytes(self, data: &[u8]) -> Result<LabelFile> {
-        LabelFile::load_bytes(data, self.subset, self.validate.then_some(self.validator))
+        self.build_from_bytes_named(data, MEMORY_SOURCE)
+    }
+
+    /// [`build_from_bytes`](Self::build_from_bytes), with `name` in place
+    /// of `<memory>` in the warnings and errors the load reports (a
+    /// dropped spec, a parse error, a duplicate spec), so they point at
+    /// the file `data` was read from. `name` is not opened, and
+    /// [`LabelFile::paths`] stays empty.
+    pub fn build_from_bytes_named<P: AsRef<Path>>(self, data: &[u8], name: P) -> Result<LabelFile> {
+        LabelFile::load_bytes(
+            data,
+            name.as_ref(),
+            self.subset,
+            self.validate.then_some(self.validator),
+        )
     }
 }
 
@@ -1192,10 +1208,10 @@ impl LabelFile {
 
     fn load_bytes(
         data: &[u8],
+        name: &Path,
         subset: Option<String>,
         validation: Option<Option<Validator>>,
     ) -> Result<Self> {
-        let name = Path::new(MEMORY_SOURCE);
         let mut thiz = Self::empty(Vec::new(), SubsTable::new(), SubsTable::new(), validation);
         thiz.parse_buffer(data, subset.as_deref(), name, 0)?;
         if thiz.validating {

@@ -201,8 +201,9 @@ fn main() -> std::process::ExitCode {
     // Compile the bytes the archive is stamped with. A load from the
     // path would graft the `<input>.bin.ra` this tool wrote earlier
     // (whose sparse specs cannot be re-serialized) or pick a newer
-    // `<input>.bin` over the text.
-    let label = match LabelFile::builder().build_from_bytes(&src) {
+    // `<input>.bin` over the text. The name puts the input path in the
+    // load's warnings (a dropped spec) instead of `<memory>`.
+    let label = match LabelFile::builder().build_from_bytes_named(&src, &input) {
         Ok(l) => l,
         Err(e) => {
             eprintln!(
