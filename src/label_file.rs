@@ -548,6 +548,12 @@ pub struct LabelFile {
     /// See [`Self::flat_spec_order`].
     flat_spec_order: OnceLock<Vec<FlatSpecRef>>,
 
+    /// Number of `.bin.ra` archives grafted into [`Self::root`]. Unlike
+    /// `mmap_regions.len()`, an archive mapped and then rejected (the
+    /// load fell back to text) is not counted. Read by tests through
+    /// `__bench::grafted_archives`.
+    grafted_archives: usize,
+
     /// `.bin.ra` mmap handles backing any `Cow::Borrowed` `dfa_bytes`
     /// reachable from [`Self::root`]. Each loaded archive contributes
     /// one entry; the order here is irrelevant — what matters is
@@ -1196,8 +1202,14 @@ impl LabelFile {
             validated_contexts: HashMap::new(),
             digest: Digest::default(),
             flat_spec_order: OnceLock::new(),
+            grafted_archives: 0,
             mmap_regions: Vec::new(),
         }
+    }
+
+    /// The `grafted_archives` field.
+    pub(crate) fn grafted_archives(&self) -> usize {
+        self.grafted_archives
     }
 
     /// Drop what only the load needed.
@@ -1523,7 +1535,10 @@ impl LabelFile {
         }
 
         match self.graft_bin_ra(archive, inputno) {
-            Ok(()) => Ok(BinRaLoad::Loaded),
+            Ok(()) => {
+                self.grafted_archives += 1;
+                Ok(BinRaLoad::Loaded)
+            }
             Err(e) => Ok(BinRaLoad::Unusable(e)),
         }
     }

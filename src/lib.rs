@@ -123,6 +123,13 @@ pub mod __bench {
         crate::fcontext_bin_ra::deserialize_dfa(bytes)
     }
 
+    /// How many `.bin.ra` archives `label` grafted. An archive that was
+    /// rejected and replaced by a text parse is not counted, so a test
+    /// can tell the two loads apart when their lookups agree.
+    pub fn grafted_archives(label: &crate::LabelFile) -> usize {
+        label.grafted_archives()
+    }
+
     /// Put a class in the discovered-class cache as if selinuxfs had
     /// listed it, `perms[i]` being permission bit `1 << i`.
     pub fn seed_class(name: &str, value: crate::SecurityClass, perms: &[&str]) {

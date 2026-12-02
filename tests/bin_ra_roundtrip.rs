@@ -21,6 +21,7 @@
 use std::io::Write;
 use std::path::PathBuf;
 
+use rsguard::__bench::grafted_archives;
 use rsguard::label_file::{BinRaEncoding, LabelFile};
 
 const REPRESENTATIVE_FC: &[u8] = include_bytes!("corpus/representative.fc");
@@ -99,6 +100,9 @@ fn text_and_bin_ra_produce_identical_lookups() {
         .base_only(true)
         .build()
         .expect("archive load");
+    // A rejected archive falls back to the text, and the comparisons
+    // below would then compare the text with itself.
+    assert_eq!(grafted_archives(&label_archive), 1, "archive not grafted");
 
     // Sanity: the same number of specs landed via both paths.
     assert_eq!(
@@ -196,6 +200,11 @@ fn sparse_archive_round_trip_matches_text() {
         .base_only(true)
         .build()
         .expect("sparse archive load");
+    assert_eq!(
+        grafted_archives(&label_archive),
+        1,
+        "sparse archive not grafted"
+    );
 
     assert_eq!(
         label_text.num_specs(),
@@ -266,6 +275,7 @@ fn stale_archive_falls_back_to_text() {
         .base_only(true)
         .build()
         .expect("reload");
+    assert_eq!(grafted_archives(&label2), 0, "stale archive was grafted");
     let rec = label2
         .lookup("/tmp/extra_added_after_compile", 0)
         .expect("freshly added rule must be picked up after fallback");
@@ -322,6 +332,7 @@ fn concurrent_lookups_share_archive_safely() {
             .build()
             .expect("archive load"),
     );
+    assert_eq!(grafted_archives(&label), 1, "archive not grafted");
 
     let probes: &[&str] = &[
         "/etc/passwd",
@@ -412,6 +423,7 @@ fn drop_cycle_unmaps_cleanly_after_borrowed_lookups() {
             .base_only(true)
             .build()
             .expect("reload");
+        assert_eq!(grafted_archives(&label), 1, "archive not grafted");
         for p in ["/etc/passwd", "/bin/ls", "/var/log/messages"] {
             let _ = label.lookup(p, 0);
         }
