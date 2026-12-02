@@ -548,10 +548,9 @@ pub struct LabelFile {
     /// See [`Self::flat_spec_order`].
     flat_spec_order: OnceLock<Vec<FlatSpecRef>>,
 
-    /// Number of `.bin.ra` archives grafted into [`Self::root`]. Unlike
-    /// `mmap_regions.len()`, an archive mapped and then rejected (the
-    /// load fell back to text) is not counted. Read by tests through
-    /// `__bench::grafted_archives`.
+    /// Number of `.bin.ra` archives grafted into [`Self::root`]; an
+    /// archive rejected after it was mapped (the load fell back to text)
+    /// is not counted. Read by tests through `__bench::grafted_archives`.
     grafted_archives: usize,
 
     /// `.bin.ra` mmap handles backing any `Cow::Borrowed` `dfa_bytes`
@@ -1475,14 +1474,17 @@ impl LabelFile {
             let mmap = Arc::new(mmap);
             // SAFETY: the borrowed slices inside `archive` point into
             // `mmap.as_slice()`. The caller parks the mapping on `self`
-            // before validating or grafting, so even a partial-failure
-            // graft path (an `Err` return after some specs have been
-            // pushed into `self.root`) leaves a consistent state: the
-            // borrowed slices stay valid because the `Arc<Mmap>` lives
-            // on `self.mmap_regions`. `LabelFile::root` is declared
-            // above `mmap_regions`, so field-drop order guarantees every
-            // borrow expires before the mapping is torn down at
-            // LabelFile drop time. See the `read_mmap` safety contract.
+            // before validating or grafting, so the borrows the graft
+            // moves into `self.root` stay valid while the `Arc<Mmap>`
+            // lives on `self.mmap_regions`. `LabelFile::root` is
+            // declared above `mmap_regions`, so field-drop order
+            // guarantees every borrow expires before the mapping is
+            // torn down at LabelFile drop time. A graft that fails
+            // partway pops the mapping early; that relies on the graft
+            // leaving borrows only in this input's specs and in the
+            // stems of nodes it created, all of which `remove_input`
+            // deletes first (see the `Err` arm after `graft_bin_ra`).
+            // See the `read_mmap` safety contract.
             let archive =
                 unsafe { crate::fcontext_bin_ra::read_mmap(mmap.as_slice(), want_sha.as_ref())? };
             Ok((archive, mmap, len))
@@ -1492,12 +1494,6 @@ impl LabelFile {
             Err(e) => return Ok(BinRaLoad::Unusable(e)),
         };
         let node_count = archive.nodes.len();
-
-        // Mix the .bin.ra bytes into the load digest before grafting
-        // so a downstream restorecon partial-match digest reflects
-        // the source we consumed. Doing it before `mmap` is moved
-        // onto `self` keeps `mmap.as_slice()` borrow lifetime tight.
-        digest.add_specific(mmap.as_slice(), &candidate);
 
         log::debug!(
             "fcontext_bin_ra: loaded {} ({} nodes, {} bytes mmapped)",
@@ -1534,12 +1530,34 @@ impl LabelFile {
             }
         }
 
+        let num_specs = self.num_specs;
         match self.graft_bin_ra(archive, inputno) {
             Ok(()) => {
+                // Mix the .bin.ra bytes into the load digest only once
+                // grafted, so a downstream restorecon partial-match
+                // digest lists the source the specs came from and not
+                // an archive the load fell back from.
+                let mapped = self.mmap_regions.last().expect("pushed above");
+                digest.add_specific(mapped.as_slice(), &candidate);
                 self.grafted_archives += 1;
                 Ok(BinRaLoad::Loaded)
             }
-            Err(e) => Ok(BinRaLoad::Unusable(e)),
+            Err(e) => {
+                // The graft can fail after it inserted the specs of
+                // earlier nodes (a later spec's file kind is out of
+                // range; `read_mmap` does not check it). Take them out
+                // before the caller parses the text with the same input
+                // number, or both sets would be in the tree. With them
+                // gone nothing borrows from the mapping, so it is
+                // unmapped too: the archive was dropped in
+                // `graft_bin_ra`, and every node the graft created (its
+                // stem borrowed from the mapping) held only this input's
+                // specs or such nodes, so `remove_input` pruned it.
+                self.remove_input(inputno);
+                self.num_specs = num_specs;
+                self.mmap_regions.pop();
+                Ok(BinRaLoad::Unusable(e))
+            }
         }
     }
 
@@ -4908,6 +4926,88 @@ mod tests {
         let first = load(&[&spec]);
         let second = load(&[&empty, &spec]);
         assert_eq!(first.partial_cmp(&second), Some(std::cmp::Ordering::Equal));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A graft that fails partway (a later spec's file kind is out of
+    /// range, which `read_mmap` does not check) leaves none of the
+    /// archive's specs behind: the load falls back to the text alone,
+    /// and a validating load does not take the archive's specs for
+    /// duplicates of the text's.
+    #[test]
+    fn failed_graft_leaves_only_the_text() {
+        let dir =
+            std::env::temp_dir().join(format!("rsguard-partial-graft-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fc = dir.join("file_contexts");
+        let text = "/a/x\t<<none>>\n/b/y\t<<none>>\n/c/z(/.*)?\t<<none>>\n";
+        std::fs::write(&fc, text).unwrap();
+        let load = |validate: bool| {
+            LabelFile::builder()
+                .path(&fc)
+                .base_only(true)
+                .validate(validate)
+                .build()
+        };
+        let reference = load(false).unwrap();
+
+        let bytes = reference.to_bin_ra(text.as_bytes()).unwrap();
+        let mut ra = fc.as_os_str().to_os_string();
+        ra.push(".bin.ra");
+        let ra = PathBuf::from(ra);
+
+        // Intact, the archive is grafted and is a digest source.
+        std::fs::write(&ra, &bytes).unwrap();
+        let grafted = load(false).unwrap();
+        assert_eq!(grafted.grafted_archives(), 1);
+        assert!(grafted.digest_specfile_list().contains(&ra));
+
+        let mut archive = crate::fcontext_bin_ra::read(&bytes, None).unwrap();
+        let with_specs = |n: &crate::fcontext_bin_ra::RaNode| {
+            !n.literal_specs.is_empty() || !n.regex_specs.is_empty()
+        };
+        assert!(
+            archive.nodes.iter().filter(|n| with_specs(n)).count() >= 2,
+            "specs before the damaged one"
+        );
+        let last = archive
+            .nodes
+            .iter_mut()
+            .rev()
+            .find(|n| with_specs(n))
+            .unwrap();
+        match last.regex_specs.last_mut() {
+            Some(rx) => rx.file_kind = u8::MAX,
+            None => last.literal_specs.last_mut().unwrap().file_kind = u8::MAX,
+        }
+        let written = crate::fcontext_bin_ra::write(&archive).unwrap();
+        // The damage passes the reader and the stamp check, so it is the
+        // graft that fails.
+        let stamp = crate::fcontext_bin_ra::sha256_of(text.as_bytes());
+        crate::fcontext_bin_ra::read(&written, Some(&stamp)).expect("reader accepts it");
+        std::fs::write(&ra, written).unwrap();
+
+        for validate in [false, true] {
+            let label = load(validate).unwrap_or_else(|e| panic!("validate={validate}: {e}"));
+            assert_eq!(label.grafted_archives(), 0, "validate={validate}");
+            assert!(label.mmap_regions.is_empty(), "validate={validate}");
+            assert_eq!(
+                label.digest_specfile_list(),
+                reference.digest_specfile_list(),
+                "validate={validate}: the dropped archive is not a digest source"
+            );
+            assert_eq!(label.digest_bytes(), reference.digest_bytes());
+            assert_eq!(
+                label.num_specs(),
+                reference.num_specs(),
+                "validate={validate}"
+            );
+            assert_eq!(
+                label.stats().root_children,
+                reference.stats().root_children,
+                "validate={validate}"
+            );
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
