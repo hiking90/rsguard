@@ -292,23 +292,19 @@ fn login_entry(data: &[u8], service: Option<&str>) -> Result<Option<SeUserEntry>
 mod nss {
     use super::CString;
 
-    /// Buffer size the `_r` functions start from.
-    fn initial_buflen(name: libc::c_int) -> usize {
-        // SAFETY: sysconf has no memory-safety preconditions.
-        let n = unsafe { libc::sysconf(name) };
-        if n > 0 {
-            n as usize
-        } else {
-            1024
-        }
-    }
+    /// Buffer size the `_r` functions start from. libselinux asks
+    /// `sysconf(_SC_GETPW_R_SIZE_MAX)` / `_SC_GETGR_R_SIZE_MAX`, falling
+    /// back to 1024; glibc and bionic both answer 1024. The callers
+    /// double the buffer on `ERANGE`, so the start only sets how many
+    /// retries a large entry takes.
+    const INITIAL_BUFLEN: usize = 1024;
 
     /// The user's primary gid, `gid_t::MAX` (`(gid_t)-1`) when unknown.
     pub(super) fn primary_gid(user: &str) -> libc::gid_t {
         let Ok(user) = CString::new(user) else {
             return libc::gid_t::MAX;
         };
-        let mut buf = vec![0u8; initial_buflen(libc::_SC_GETPW_R_SIZE_MAX)];
+        let mut buf = vec![0u8; INITIAL_BUFLEN];
         loop {
             // SAFETY: zeroed is a valid `passwd` (pointers null); the
             // call fills it with pointers into `buf`, which outlives the
@@ -381,7 +377,7 @@ mod nss {
 
     #[cfg(not(target_os = "android"))]
     fn group_gid(group: &std::ffi::CStr) -> Option<libc::gid_t> {
-        let mut buf = vec![0u8; initial_buflen(libc::_SC_GETGR_R_SIZE_MAX)];
+        let mut buf = vec![0u8; INITIAL_BUFLEN];
         loop {
             // SAFETY: as for `getpwnam_r` above.
             let mut grp: libc::group = unsafe { std::mem::zeroed() };

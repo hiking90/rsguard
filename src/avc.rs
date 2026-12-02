@@ -27,6 +27,8 @@ use std::sync::{
 use lru::LruCache;
 
 use crate::init::Selinux;
+use crate::status::Snapshot;
+use crate::sync_gate::SyncGate;
 use crate::{
     errors::{Error, Result},
     status::Status,
@@ -692,8 +694,8 @@ impl Default for AvcTable {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[repr(u8)]
 pub enum AvcMode {
-    /// Follow the kernel's enforcing mode, as the status page and
-    /// [`crate::NetlinkListener`] report it. The default.
+    /// Follow the kernel's enforcing mode, as the status page reports
+    /// it. The default.
     #[default]
     Kernel = 0,
     /// Deny what the policy denies, whatever the kernel's mode.
@@ -726,14 +728,9 @@ impl AvcMode {
 pub struct Avc {
     pub(crate) table: AvcTable,
     pub(crate) status: Status,
-    /// Last policyload seqno we dispatched to user callbacks. Used to
-    /// deduplicate events that arrive on both a `NetlinkListener`
-    /// and the status-page polling path. `u32::MAX` is the
-    /// never-observed sentinel — guaranteed not to collide with any
-    /// kernel-issued seqno because the kernel's policyload counter
-    /// starts at 0 and the kernel cannot reload `u32::MAX` policies
-    /// in the lifetime of any real process.
-    last_dispatched_policyload: AtomicU32,
+    /// What of the status page this AVC has applied; see
+    /// [`sync_kernel_state`](Self::sync_kernel_state).
+    kernel: KernelSync,
     /// Registered (handle_id, callback) pairs. Indexed scan on
     /// dispatch — the expected count is tiny (≤ handful per process),
     /// so a Vec beats a HashMap on both code size and cache locality.
@@ -742,11 +739,40 @@ pub struct Avc {
     next_callback_id: std::sync::atomic::AtomicU64,
 }
 
+/// The status page state an [`Avc`] has applied.
+struct KernelSync {
+    gate: SyncGate,
+    /// Page sequence of the last applied snapshot.
+    applied_seqno: AtomicU32,
+    /// Policy load counter of the last applied snapshot. Written only
+    /// inside `gate`.
+    applied_policyload: AtomicU32,
+}
+
+impl KernelSync {
+    /// Start from `snap`, whose enforcing value the AVC was primed with.
+    fn new(snap: Snapshot) -> Self {
+        Self {
+            gate: SyncGate::default(),
+            applied_seqno: AtomicU32::new(snap.seqno),
+            applied_policyload: AtomicU32::new(snap.policyload),
+        }
+    }
+}
+
+/// Apply status page changes to the [`Selinux::avc`] singleton; see
+/// [`Avc::sync_kernel_state`]. Does nothing when SELinux is not enabled.
+pub(crate) fn sync_kernel_state() {
+    if let Ok(selinux) = Selinux::as_self() {
+        selinux.avc().sync_kernel_state();
+    }
+}
+
 impl Avc {
     /// A second AVC, detached from the [`Selinux::avc`] singleton. Tests
-    /// only: [`Status::updated`] applies kernel changes to the singleton,
-    /// so this instance never flushes its cache on a policy reload and
-    /// its callbacks never see `SetEnforcing`/`PolicyLoad`.
+    /// only: [`sync_kernel_state`] applies kernel changes to the
+    /// singleton, so this instance never flushes its cache on a policy
+    /// reload and its callbacks never see `SetEnforcing`/`PolicyLoad`.
     #[cfg(test)]
     pub(crate) fn new() -> Result<Self> {
         let selinux = crate::init::Selinux::as_self().map_err(|_| Error::SelinuxNotEnabled)?;
@@ -763,15 +789,20 @@ impl Avc {
         // any lookup). Without this the AVC would assume `enforcing` until
         // it observed a *transition*, so a host that boots permissive and
         // never toggles setenforce would have rsguard enforce denials the
-        // kernel itself permits.
+        // kernel itself permits. The snapshot also records which page
+        // sequence that value belongs to, so a change before the first
+        // `has_perm` is applied there; libselinux reads enforcing before
+        // it opens the page and records nothing until its first poll,
+        // which drops such a change.
+        let snap = status.snapshot();
         let table = AvcTable::default();
         table
             .kernel_enforcing
-            .store(status.is_enforcing(), Ordering::Relaxed);
+            .store(snap.enforcing, Ordering::Relaxed);
         Ok(Self {
             table,
             status,
-            last_dispatched_policyload: AtomicU32::new(u32::MAX),
+            kernel: KernelSync::new(snap),
             callbacks: Mutex::new(Vec::new()),
             next_callback_id: std::sync::atomic::AtomicU64::new(1),
         })
@@ -781,8 +812,9 @@ impl Avc {
     /// event. Returns a handle the caller stores and later passes back
     /// to `remove_callback`. The callback runs synchronously on the
     /// thread that triggered the event: for kernel events, the thread
-    /// whose status-page poll noticed the change or the one driving a
-    /// [`crate::NetlinkListener`]; for `Reset`, `Grant` and `Deny`, the
+    /// that applied the change from the status page, which is the one
+    /// whose poll or [`crate::NetlinkListener`] saw it unless another
+    /// thread was applying a change at that moment; for `Reset`, `Grant` and `Deny`, the
     /// thread that called [`reset`](Self::reset) or
     /// [`has_perm`](Self::has_perm).
     pub fn add_callback<F>(&self, cb: F) -> Result<CallbackHandle>
@@ -884,7 +916,7 @@ impl Avc {
         tsid: &SecurityId,
         tclass: SecurityClass,
     ) -> Result<SecurityId> {
-        let _ = self.status.updated();
+        sync_kernel_state();
         let key = AvcKey::new(ssid, tsid, tclass);
         let selinux = Selinux::as_self().map_err(|_| Error::SelinuxNotEnabled)?;
         let seqno = match self.table.create_entry(key)? {
@@ -1125,8 +1157,8 @@ impl AvcTable {
     }
 
     /// Record the kernel's enforcing mode. `false` when it is the value
-    /// already recorded: the status page and a netlink listener report
-    /// the same change.
+    /// already recorded: the page changed for a policy load, or the mode
+    /// changed and changed back between two reads.
     pub(crate) fn set_kernel_enforcing(&self, enforcing: bool) -> Result<bool> {
         self.change_enforcing(|t| {
             t.kernel_enforcing.swap(enforcing, Ordering::Relaxed) != enforcing
@@ -1214,6 +1246,7 @@ impl Avc {
 
     /// The kernel's enforcing mode as the AVC last saw it, whatever
     /// its [`mode`](Self::mode).
+    #[cfg(test)]
     pub(crate) fn kernel_enforcing(&self) -> bool {
         self.table.kernel_enforcing.load(Ordering::Relaxed)
     }
@@ -1254,37 +1287,86 @@ impl Avc {
         self.table.set_mode(mode)
     }
 
-    pub(crate) fn process_set_enforcing(&self, enforcing: bool) -> Result<()> {
-        // Idempotent: status-page polling and a NetlinkListener can
-        // both deliver the same kernel transition; a duplicate neither
-        // flushes the cache nor fires the callbacks.
-        if self.table.set_kernel_enforcing(enforcing)? {
-            self.dispatch(AvcEvent::SetEnforcing(enforcing));
-        }
-        Ok(())
+    /// Apply what changed on the status page since this AVC last applied
+    /// it: the kernel's enforcing mode and a policy load. This is the
+    /// only writer of that state. `has_perm`, `compute_create`,
+    /// `check_access` and [`Status::updated`] call it, and a
+    /// [`NetlinkListener`](crate::NetlinkListener) calls it when a
+    /// message arrives; a message's own value is never applied.
+    ///
+    /// The page is the only source because its sequence orders every
+    /// change. Values read at different times from different sources
+    /// (two threads, or a thread and a netlink message) carry no order,
+    /// and applying them as they arrive let an older value overwrite a
+    /// newer one until the next kernel change. A snapshot is read only
+    /// by the thread that applies it, under [`SyncGate`], so the AVC
+    /// never goes back to an older one.
+    ///
+    /// libselinux's `selinux_status_updated` has no lock, and its
+    /// `avc_has_perm` stops reading the page once a netlink thread or
+    /// `avc_netlink_acquire_fd` main loop is set up (`avc.c`), leaving
+    /// the netlink messages as the only source.
+    ///
+    /// Callbacks run on the applying thread after the state is
+    /// recorded, so a callback that panics is not run again for the
+    /// same change. Nor are the callbacks after it, or the change's other
+    /// event (`PolicyLoad` after `SetEnforcing`): the panic reaches the
+    /// caller once changes other threads saw meanwhile are applied.
+    /// While a callback runs, other threads do not wait;
+    /// what they see is applied when it returns. A change from enforcing
+    /// to permissive and back that falls between two reads is not
+    /// reported.
+    pub(crate) fn sync_kernel_state(&self) {
+        let kernel = &self.kernel;
+        kernel.gate.run(
+            || kernel.applied_seqno.load(Ordering::SeqCst) == self.status.read_sequence(),
+            || {
+                for event in self
+                    .commit_kernel_state(self.status.snapshot())
+                    .into_iter()
+                    .flatten()
+                {
+                    self.dispatch(event);
+                }
+            },
+        );
     }
 
-    pub(crate) fn process_policyload(&self, seqno: u32) -> Result<()> {
-        // Idempotent: see process_set_enforcing. We store the last
-        // dispatched seqno and skip if it matches. Note that
-        // `latest_notif` is monotonically increasing inside
-        // ss_reset, so a missed dedup here would not corrupt the
-        // cache — but the user callbacks would still double-fire.
-        let prev = self
-            .last_dispatched_policyload
-            .swap(seqno, Ordering::SeqCst);
-        if prev == seqno {
-            return Ok(());
-        }
-
-        self.ss_reset(seqno)?;
-
-        crate::stringrep::flush_class_cache();
-        crate::stringrep::refresh_mapping();
-        crate::policy_files::invalidate_caches();
-
-        self.dispatch(AvcEvent::PolicyLoad(seqno));
-        Ok(())
+    /// Record `snap` as the applied state and return the events to
+    /// dispatch for what changed. Runs inside [`SyncGate`].
+    fn commit_kernel_state(&self, snap: Snapshot) -> [Option<AvcEvent>; 2] {
+        let kernel = &self.kernel;
+        let set_enforcing = match self.table.set_kernel_enforcing(snap.enforcing) {
+            Ok(true) => Some(AvcEvent::SetEnforcing(snap.enforcing)),
+            Ok(false) => None,
+            Err(e) => {
+                log::error!("Failed to set enforcing mode: {}", e);
+                None
+            }
+        };
+        let prev = kernel
+            .applied_policyload
+            .swap(snap.policyload, Ordering::SeqCst);
+        // The kernel-issued policyload counter, not the page sequence:
+        // `ss_reset` stores it as `latest_notif`, which is compared with
+        // the seqno of `compute_av_flags_raw` (also the counter).
+        // Passing the sequence would put `latest_notif` ahead of every
+        // later `avd.seqno` and reject each `Avc::insert` as outdated.
+        let policy_load = match (prev != snap.policyload).then(|| self.ss_reset(snap.policyload)) {
+            None => None,
+            Some(Ok(())) => {
+                crate::stringrep::flush_class_cache();
+                crate::stringrep::refresh_mapping();
+                crate::policy_files::invalidate_caches();
+                Some(AvcEvent::PolicyLoad(snap.policyload))
+            }
+            Some(Err(e)) => {
+                log::error!("Failed to process policy load: {}", e);
+                None
+            }
+        };
+        kernel.applied_seqno.store(snap.seqno, Ordering::SeqCst);
+        [set_enforcing, policy_load]
     }
 
     /// libselinux `avc_has_perm` with no `auditdata`: decides
@@ -1366,7 +1448,7 @@ impl Avc {
         tclass: SecurityClass,
         requested: AccessVector,
     ) -> Result<AvcCheck<'a>> {
-        let _ = self.status.updated();
+        sync_kernel_state();
 
         // Stats are bumped exclusively inside `lookup` (entry_lookups +
         // either entry_hits or entry_misses). An earlier version of
@@ -1416,7 +1498,7 @@ impl Avc {
                         Err(e) => return Err(e),
                     };
 
-                    let entry = AvcEntry::new(avd.clone());
+                    let entry = AvcEntry::new(avd);
 
                     match self.insert(ssid, tsid, tclass, requested, entry) {
                         Ok(decision) => break decision,
@@ -1905,7 +1987,7 @@ mod tests {
     // answer as the shared cache would.
 
     fn ctx(raw: &str) -> SecurityContext {
-        SecurityContext::from_raw(raw.to_owned())
+        SecurityContext::from_raw(raw)
     }
 
     fn entry(allowed: AccessVector, decided: AccessVector, flags: u32) -> AvcEntry {

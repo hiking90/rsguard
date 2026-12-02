@@ -252,14 +252,15 @@ fn stale_archive_falls_back_to_text() {
             .append(true)
             .open(&text_path)
             .expect("reopen");
-        f.write_all(b"\n/tmp/extra_added_after_compile  system_u:object_r:tmp_t:s0\n")
+        f.write_all(b"\n/tmp/extra_added_after_compile  system_u:object_r:extra_t:s0\n")
             .expect("append");
     }
 
     // Reload: archive's stamp no longer matches the text — the loader
     // must log a fallback and parse the text instead. We verify by
-    // looking up the newly-added entry, which only the text path
-    // knows about.
+    // looking up the newly-added entry: no corpus rule yields
+    // `extra_t`, so a grafted stale archive answers `tmp_t` from
+    // `/tmp(/.*)?`.
     let label2 = LabelFile::builder()
         .path(text_path.clone())
         .base_only(true)
@@ -268,7 +269,11 @@ fn stale_archive_falls_back_to_text() {
     let rec = label2
         .lookup("/tmp/extra_added_after_compile", 0)
         .expect("freshly added rule must be picked up after fallback");
-    assert!(rec.raw().contains("tmp_t"), "wrong fallback context");
+    assert_eq!(
+        rec.raw(),
+        "system_u:object_r:extra_t:s0",
+        "stale archive was grafted"
+    );
 
     let _ = std::fs::remove_file(&text_path);
     let _ = std::fs::remove_file(&bin_ra_path);
@@ -414,4 +419,243 @@ fn drop_cycle_unmaps_cleanly_after_borrowed_lookups() {
 
     let _ = std::fs::remove_file(&text_path);
     let _ = std::fs::remove_file(&bin_ra_path);
+}
+
+/// `rsfcontext_compile` replaces its output by rename, with the input's
+/// mode. A `LabelFile` that has the old archive mapped keeps reading the
+/// old inode, so recompiling to different bytes (sparse over dense)
+/// leaves its answers unchanged. Linux only: `CARGO_BIN_EXE_*` is a host
+/// path the Android runner does not push.
+#[cfg(target_os = "linux")]
+#[test]
+fn compile_replaces_the_archive_by_rename() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let dir = tmp_path("compile");
+    std::fs::create_dir(&dir).expect("create dir");
+    let fc = dir.join("file_contexts");
+    std::fs::write(&fc, REPRESENTATIVE_FC).expect("write fc");
+    // An execute bit: `fs::write` (0o666 & !umask) cannot produce this
+    // mode under any umask, so only a copied mode passes.
+    std::fs::set_permissions(&fc, std::fs::Permissions::from_mode(0o750)).expect("chmod fc");
+    let archive = dir.join("file_contexts.bin.ra");
+    let compile = |args: &[&str]| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_rsfcontext_compile"))
+            .args(args)
+            .arg(&fc)
+            .output()
+            .expect("run rsfcontext_compile");
+        assert!(out.status.success(), "{out:?}");
+        let meta = std::fs::metadata(&archive).expect("archive written");
+        assert_eq!(
+            meta.mode() & 0o7777,
+            0o750,
+            "archive takes the input's mode"
+        );
+        meta.ino()
+    };
+
+    let first = compile(&[]);
+    // Load with the text moved away, so the archive is the only source
+    // and the label is known to read its DFAs from the mapping.
+    let away = dir.join("away");
+    std::fs::rename(&fc, &away).expect("move fc away");
+    let label = LabelFile::builder()
+        .path(fc.clone())
+        .base_only(true)
+        .build()
+        .expect("archive-only load");
+    std::fs::rename(&away, &fc).expect("move fc back");
+    let probes = [
+        "/etc/passwd",
+        "/bin/ls",
+        "/usr/local/bin/foo",
+        "/var/log/messages",
+    ];
+    let answers = |label: &LabelFile| -> Vec<Option<String>> {
+        probes
+            .iter()
+            .map(|p| label.lookup(p, 0).ok().map(|r| r.raw().to_owned()))
+            .collect()
+    };
+    let before = answers(&label);
+
+    let second = compile(&["--sparse"]);
+    assert_ne!(first, second, "the archive is a new inode");
+    assert_eq!(answers(&label), before, "the mapped archive did not change");
+
+    let mut names: Vec<_> = std::fs::read_dir(&dir)
+        .expect("read dir")
+        .map(|e| e.expect("dir entry").file_name())
+        .collect();
+    names.sort();
+    assert_eq!(
+        names,
+        ["file_contexts", "file_contexts.bin.ra"],
+        "no temporary file left"
+    );
+
+    drop(label);
+    std::fs::remove_dir_all(&dir).expect("clean up");
+}
+
+/// `rsfcontext_compile` compiles the text input, not the `.bin.ra` it
+/// wrote earlier: a sparse archive's specs cannot be re-serialized, so
+/// recompiling after `--sparse` fails if the tool loads the archive.
+/// Linux only, as above.
+#[cfg(target_os = "linux")]
+#[test]
+fn compile_reads_the_text_over_an_existing_sparse_archive() {
+    let dir = tmp_path("recompile");
+    std::fs::create_dir(&dir).expect("create dir");
+    let fc = dir.join("file_contexts");
+    std::fs::write(&fc, REPRESENTATIVE_FC).expect("write fc");
+    for args in [&["--sparse"][..], &[], &["--sparse"], &["--sparse"]] {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_rsfcontext_compile"))
+            .args(args)
+            .arg(&fc)
+            .output()
+            .expect("run rsfcontext_compile");
+        assert!(out.status.success(), "{args:?}: {out:?}");
+    }
+    std::fs::remove_dir_all(&dir).expect("clean up");
+}
+
+/// `rsfcontext_compile` takes an input and an `-o` path that are not
+/// UTF-8, as Linux paths may be. Linux only, as above.
+#[cfg(target_os = "linux")]
+#[test]
+fn compile_accepts_non_utf8_paths() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let dir = tmp_path("non-utf8");
+    let sub = dir.join(OsStr::from_bytes(b"\xff"));
+    std::fs::create_dir_all(&sub).expect("create dir");
+    let fc = sub.join("file_contexts");
+    std::fs::write(&fc, REPRESENTATIVE_FC).expect("write fc");
+    let compile = |args: &[&OsStr]| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_rsfcontext_compile"))
+            .args(args)
+            .arg(&fc)
+            .output()
+            .expect("run rsfcontext_compile");
+        assert!(out.status.success(), "{args:?}: {out:?}");
+    };
+
+    compile(&[]);
+    let mut archive = fc.as_os_str().to_os_string();
+    archive.push(".bin.ra");
+    assert!(PathBuf::from(archive).is_file(), "default output written");
+
+    let named = sub.join(OsStr::from_bytes(b"out-\xfe.bin.ra"));
+    compile(&[OsStr::new("-o"), named.as_os_str()]);
+    assert!(named.is_file(), "-o output written");
+
+    std::fs::remove_dir_all(&dir).expect("clean up");
+}
+
+/// `rsfcontext_compile -o` replaces the regular file a symlink ends at
+/// and keeps the symlink, so `-o /dev/stdout` with stdout redirected to
+/// a file replaces that file. Outputs that do not end at a regular file
+/// (a pipe on stdout, a directory) are refused before a temporary file
+/// is created. Linux only, as above.
+#[cfg(target_os = "linux")]
+#[test]
+fn compile_output_follows_symlinks_and_refuses_non_regular_files() {
+    use std::os::unix::fs::MetadataExt;
+    use std::path::Path;
+    use std::process::{Command, Output, Stdio};
+
+    let dir = tmp_path("compile-out");
+    std::fs::create_dir(&dir).expect("create dir");
+    let fc = dir.join("file_contexts");
+    std::fs::write(&fc, REPRESENTATIVE_FC).expect("write fc");
+    let run = |output: &Path, stdout: Stdio| -> Output {
+        Command::new(env!("CARGO_BIN_EXE_rsfcontext_compile"))
+            .arg("-o")
+            .arg(output)
+            .arg(&fc)
+            .stdout(stdout)
+            .output()
+            .expect("run rsfcontext_compile")
+    };
+
+    let real = dir.join("real.bin.ra");
+    let out = run(&real, Stdio::piped());
+    assert!(out.status.success(), "{out:?}");
+    let archive = std::fs::read(&real).expect("read archive");
+    // Each old file is held open, so its inode number cannot be reused
+    // by the file that replaces it.
+    let held = std::fs::File::open(&real).expect("hold archive");
+    let first = held.metadata().expect("stat archive").ino();
+
+    let link = dir.join("link");
+    std::os::unix::fs::symlink("real.bin.ra", &link).expect("symlink");
+    let out = run(&link, Stdio::piped());
+    assert!(out.status.success(), "{out:?}");
+    let link_meta = std::fs::symlink_metadata(&link).expect("lstat link");
+    assert!(link_meta.file_type().is_symlink(), "the symlink stays");
+    assert_ne!(
+        std::fs::metadata(&real).expect("stat archive").ino(),
+        first,
+        "the file the symlink ends at is a new inode"
+    );
+
+    // `/dev/stdout` needs `/proc`, which a sandbox may not mount.
+    if Path::new("/dev/stdout").exists() {
+        let redirected = dir.join("redirected");
+        let file = std::fs::File::create(&redirected).expect("create redirect target");
+        let held = file.try_clone().expect("hold redirect target");
+        let out = run(Path::new("/dev/stdout"), Stdio::from(file));
+        assert!(out.status.success(), "{out:?}");
+        assert_ne!(
+            std::fs::metadata(&redirected)
+                .expect("stat redirect target")
+                .ino(),
+            held.metadata().expect("stat held file").ino(),
+            "the redirect target is replaced, not written through stdout"
+        );
+        let got = std::fs::read(&redirected).expect("read redirect target");
+        assert!(
+            got == archive,
+            "redirect target holds the archive: {} bytes, archive {} bytes",
+            got.len(),
+            archive.len()
+        );
+
+        let out = run(Path::new("/dev/stdout"), Stdio::piped());
+        assert!(
+            !out.status.success(),
+            "a pipe on stdout is refused: {out:?}"
+        );
+        assert!(out.stdout.is_empty(), "nothing written to the pipe");
+        // Refused by the output check, not by a failed temporary file.
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("symlink does not resolve to a file"),
+            "{stderr}"
+        );
+    }
+
+    let sub = dir.join("sub");
+    std::fs::create_dir(&sub).expect("create subdir");
+    let out = run(&sub, Stdio::piped());
+    assert!(!out.status.success(), "a directory is refused: {out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("not a regular file"), "{stderr}");
+
+    let temps: Vec<_> = std::fs::read_dir(&dir)
+        .expect("read dir")
+        .map(|e| {
+            e.expect("dir entry")
+                .file_name()
+                .into_string()
+                .expect("utf-8 name")
+        })
+        .filter(|n| n.contains('.') && !n.ends_with(".bin.ra"))
+        .collect();
+    assert!(temps.is_empty(), "temporary files left: {temps:?}");
+
+    std::fs::remove_dir_all(&dir).expect("clean up");
 }

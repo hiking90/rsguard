@@ -251,9 +251,13 @@ impl SecurityContext {
     /// Build a `SecurityContext` from a raw (kernel-side) string.
     /// The trans form is left unmaterialized; it will be computed
     /// the first time [`trans`](Self::trans) is called.
-    pub(crate) fn from_raw(raw: String) -> Self {
+    ///
+    /// Takes anything that becomes an `Arc<str>`: building one copies
+    /// the bytes into a fresh allocation either way, so a caller holding
+    /// a `&str` passes it as is rather than making a `String` first.
+    pub(crate) fn from_raw(raw: impl Into<Arc<str>>) -> Self {
         Self {
-            raw: Arc::<str>::from(raw),
+            raw: raw.into(),
             trans: OnceLock::new(),
         }
     }
@@ -262,11 +266,14 @@ impl SecurityContext {
     /// trans form. Use when both representations are already known
     /// (e.g. policy-side lookup that emits the pair) to avoid the
     /// later setrans round-trip.
-    pub(crate) fn from_raw_with_trans(raw: String, trans: String) -> Self {
+    pub(crate) fn from_raw_with_trans(
+        raw: impl Into<Arc<str>>,
+        trans: impl Into<Arc<str>>,
+    ) -> Self {
         let cell = OnceLock::new();
-        let _ = cell.set(Arc::<str>::from(trans));
+        let _ = cell.set(trans.into());
         Self {
-            raw: Arc::<str>::from(raw),
+            raw: raw.into(),
             trans: cell,
         }
     }
@@ -290,7 +297,7 @@ impl SecurityContext {
     pub fn parse(trans_form: &str) -> Result<Self> {
         let raw = crate::trans::trans_to_raw_context(trans_form)?;
         Selinux::as_self()?.check_context_raw(&raw)?;
-        Ok(Self::from_raw_with_trans(raw, trans_form.to_owned()))
+        Ok(Self::from_raw_with_trans(raw, trans_form))
     }
 
     /// Raw-form counterpart of [`parse`](Self::parse). Use when the
@@ -301,7 +308,7 @@ impl SecurityContext {
     /// without `mcstransd`.
     pub fn parse_raw(raw_form: &str) -> Result<Self> {
         Selinux::as_self()?.check_context_raw(raw_form)?;
-        Ok(Self::from_raw(raw_form.to_owned()))
+        Ok(Self::from_raw(raw_form))
     }
 
     /// Re-validate this context against the *current* loaded policy.
@@ -539,9 +546,10 @@ impl SecurityContext {
             let per_user = crate::seusers::is_file_name(linux_user)
                 .then(|| paths.user_contexts().join(linux_user));
             let files = per_user
+                .as_deref()
                 .into_iter()
-                .chain([paths.default_context().to_owned()]);
-            for file in &files.collect::<Vec<_>>() {
+                .chain([paths.default_context()]);
+            for file in files {
                 if let Err(e) = crate::policy_files::process_ordered_context_file(
                     file,
                     fromrole,
@@ -857,7 +865,7 @@ impl SecurityContext {
 
         // Drain any pending kernel notifications so subsequent AVC
         // operations see fresh enforce/seqno values.
-        let _ = selinux.status_updated();
+        selinux.avc().sync_kernel_state();
 
         // Any lookup failure counts as "unknown", as in libselinux.
         let sclass = match SecurityClass::from_name(target_class) {
@@ -959,7 +967,7 @@ mod tests {
     /// should produce something a human can paste into `setfilecon`).
     #[test]
     fn display_emits_raw_form() {
-        let c = SecurityContext::from_raw("system_u:object_r:tmp_t:s0".into());
+        let c = SecurityContext::from_raw("system_u:object_r:tmp_t:s0");
         assert_eq!(format!("{}", c), "system_u:object_r:tmp_t:s0");
     }
 
@@ -967,11 +975,11 @@ mod tests {
     /// the rest of the context untouched, with or without an MLS level.
     #[test]
     fn with_type_swaps_type_field_only() {
-        let ctx = SecurityContext::from_raw("system_u:system_r:init_t:s0".into());
+        let ctx = SecurityContext::from_raw("system_u:system_r:init_t:s0");
         let out = ctx.with_type("bin_t").unwrap();
         assert_eq!(out.raw(), "system_u:system_r:bin_t:s0");
 
-        let ctx = SecurityContext::from_raw("user_u:user_r:user_t".into());
+        let ctx = SecurityContext::from_raw("user_u:user_r:user_t");
         let out = ctx.with_type("rpm_script_t").unwrap();
         assert_eq!(out.raw(), "user_u:user_r:rpm_script_t");
     }
@@ -979,10 +987,10 @@ mod tests {
     /// `with_type` rejects raw forms missing the third (`type`) field.
     #[test]
     fn with_type_rejects_malformed_context() {
-        assert!(SecurityContext::from_raw("notenough".into())
+        assert!(SecurityContext::from_raw("notenough")
             .with_type("x")
             .is_err());
-        assert!(SecurityContext::from_raw("only:two".into())
+        assert!(SecurityContext::from_raw("only:two")
             .with_type("x")
             .is_err());
     }
@@ -991,7 +999,7 @@ mod tests {
     /// leave the rest untouched.
     #[test]
     fn with_user_and_role_swap_correct_segments() {
-        let ctx = SecurityContext::from_raw("system_u:system_r:init_t:s0".into());
+        let ctx = SecurityContext::from_raw("system_u:system_r:init_t:s0");
         assert_eq!(
             ctx.with_user("staff_u").unwrap().raw(),
             "staff_u:system_r:init_t:s0"
@@ -1002,7 +1010,7 @@ mod tests {
         );
 
         // 3-tuple (no MLS) — user/role still swappable.
-        let ctx = SecurityContext::from_raw("u:r:t".into());
+        let ctx = SecurityContext::from_raw("u:r:t");
         assert_eq!(ctx.with_user("u2").unwrap().raw(), "u2:r:t");
         assert_eq!(ctx.with_role("r2").unwrap().raw(), "u:r2:t");
     }
@@ -1010,7 +1018,7 @@ mod tests {
     /// `with_range` replaces the 4th segment when present.
     #[test]
     fn with_range_replaces_when_present() {
-        let ctx = SecurityContext::from_raw("system_u:system_r:init_t:s0".into());
+        let ctx = SecurityContext::from_raw("system_u:system_r:init_t:s0");
         assert_eq!(
             ctx.with_range("s0-s0:c0.c1023").unwrap().raw(),
             "system_u:system_r:init_t:s0-s0:c0.c1023"
@@ -1021,7 +1029,7 @@ mod tests {
     /// allows this; rsguard mirrors the behavior).
     #[test]
     fn with_range_extends_three_tuple_context() {
-        let ctx = SecurityContext::from_raw("user_u:user_r:user_t".into());
+        let ctx = SecurityContext::from_raw("user_u:user_r:user_t");
         assert_eq!(
             ctx.with_range("s0").unwrap().raw(),
             "user_u:user_r:user_t:s0"
@@ -1033,24 +1041,24 @@ mod tests {
     /// `compare_user_insensitive` ignores the user field.
     #[test]
     fn cmp_user_insensitive_drops_user_field() {
-        let a = SecurityContext::from_raw("system_u:system_r:init_t:s0".into());
-        let b = SecurityContext::from_raw("staff_u:system_r:init_t:s0".into());
+        let a = SecurityContext::from_raw("system_u:system_r:init_t:s0");
+        let b = SecurityContext::from_raw("staff_u:system_r:init_t:s0");
         assert_eq!(a.compare_user_insensitive(&b), Ordering::Equal);
     }
 
     /// Role differences still drive the ordering.
     #[test]
     fn cmp_user_insensitive_role_drives_ordering() {
-        let a = SecurityContext::from_raw("system_u:a_r:t:s0".into());
-        let b = SecurityContext::from_raw("system_u:b_r:t:s0".into());
+        let a = SecurityContext::from_raw("system_u:a_r:t:s0");
+        let b = SecurityContext::from_raw("system_u:b_r:t:s0");
         assert_eq!(a.compare_user_insensitive(&b), Ordering::Less);
     }
 
     /// Type ordering kicks in when role matches.
     #[test]
     fn cmp_user_insensitive_falls_through_to_type() {
-        let a = SecurityContext::from_raw("system_u:system_r:a_t:s0".into());
-        let b = SecurityContext::from_raw("system_u:system_r:b_t:s0".into());
+        let a = SecurityContext::from_raw("system_u:system_r:a_t:s0");
+        let b = SecurityContext::from_raw("system_u:system_r:b_t:s0");
         assert_eq!(a.compare_user_insensitive(&b), Ordering::Less);
     }
 
@@ -1060,8 +1068,8 @@ mod tests {
     /// `…:t-s0` — the opposite of the old positional split.
     #[test]
     fn cmp_user_insensitive_matches_strcmp_on_range_separator() {
-        let a = SecurityContext::from_raw("u:r:t:s0".into());
-        let b = SecurityContext::from_raw("u:r:t-s0".into());
+        let a = SecurityContext::from_raw("u:r:t:s0");
+        let b = SecurityContext::from_raw("u:r:t-s0");
         assert_eq!(a.compare_user_insensitive(&b), Ordering::Greater);
         assert_eq!(b.compare_user_insensitive(&a), Ordering::Less);
     }
@@ -1069,8 +1077,8 @@ mod tests {
     /// 3-tuple (no range) sorts before 4-tuple with same other fields.
     #[test]
     fn cmp_user_insensitive_no_range_sorts_first() {
-        let short = SecurityContext::from_raw("u:r:t".into());
-        let long = SecurityContext::from_raw("u:r:t:s0".into());
+        let short = SecurityContext::from_raw("u:r:t");
+        let long = SecurityContext::from_raw("u:r:t:s0");
         assert_eq!(short.compare_user_insensitive(&long), Ordering::Less);
         assert_eq!(long.compare_user_insensitive(&short), Ordering::Greater);
     }
@@ -1085,7 +1093,7 @@ mod tests {
         // `Selinux::as_self()` succeeds without an mcstransd socket
         // *and* on hosts without SELinux at all (Err path returns
         // false). Both branches yield the same answer here.
-        let ctx = SecurityContext::from_raw("system_u:object_r:tmp_t:s0".into());
+        let ctx = SecurityContext::from_raw("system_u:object_r:tmp_t:s0");
         if !crate::init::Selinux::has_trans() {
             assert!(!ctx.is_raw_format());
         }
@@ -1097,7 +1105,7 @@ mod tests {
     /// `sensitivity:categories` MLS forms).
     #[test]
     fn mutators_reject_invalid_input() {
-        let ctx = SecurityContext::from_raw("u:r:t:s0".into());
+        let ctx = SecurityContext::from_raw("u:r:t:s0");
         for op in &[
             SecurityContext::with_user,
             SecurityContext::with_role,
@@ -1116,7 +1124,7 @@ mod tests {
         // The range field accepts `:` (MLS levels embed it).
         assert!(ctx.with_range("s0:c0").is_ok());
 
-        let short = SecurityContext::from_raw("only:two".into());
+        let short = SecurityContext::from_raw("only:two");
         assert!(short.with_user("x").is_err());
         assert!(short.with_role("x").is_err());
         assert!(short.with_range("s0").is_err());
@@ -1180,7 +1188,7 @@ mod tests {
             ),
         ];
         for (raw, want) in cases {
-            let ctx = SecurityContext::from_raw((*raw).into());
+            let ctx = SecurityContext::from_raw(*raw);
             assert_eq!(getters(&ctx), *want, "{raw}");
         }
         for raw in [
@@ -1194,7 +1202,7 @@ mod tests {
             "u:r:t\n",
             "u:r:t:s0\r",
         ] {
-            let ctx = SecurityContext::from_raw(raw.into());
+            let ctx = SecurityContext::from_raw(raw);
             assert_eq!(getters(&ctx), (None, None, None, None), "{raw:?}");
         }
     }
@@ -1203,18 +1211,18 @@ mod tests {
     /// do, and fill in a missing range or type.
     #[test]
     fn mutators_follow_context_new() {
-        let ctx = SecurityContext::from_raw("u:r:t:".into());
+        let ctx = SecurityContext::from_raw("u:r:t:");
         assert_eq!(ctx.with_range("s0").unwrap().raw(), "u:r:t:s0");
         assert_eq!(ctx.with_user("x").unwrap().raw(), "x:r:t");
 
-        let no_type = SecurityContext::from_raw("u:r:".into());
+        let no_type = SecurityContext::from_raw("u:r:");
         assert_eq!(no_type.with_type("t").unwrap().raw(), "u:r:t");
         // libselinux's `context_str` would give `x:r` and `u:r:s0`.
         assert!(no_type.with_user("x").is_err());
         assert!(no_type.with_range("s0").is_err());
 
         for raw in ["u:r:t:s0:c0:c1:c2", "u r:r:t", "u:r:t\n"] {
-            let ctx = SecurityContext::from_raw(raw.into());
+            let ctx = SecurityContext::from_raw(raw);
             assert!(ctx.with_type("x").is_err(), "{raw:?}");
             assert!(ctx.with_range("s0").is_err(), "{raw:?}");
         }
@@ -1423,8 +1431,8 @@ mod tests {
     /// side has materialized its trans cache.
     #[test]
     fn equality_ignores_trans_cache() {
-        let a = SecurityContext::from_raw("system_u:object_r:tmp_t:s0".into());
-        let b = SecurityContext::from_raw("system_u:object_r:tmp_t:s0".into());
+        let a = SecurityContext::from_raw("system_u:object_r:tmp_t:s0");
+        let b = SecurityContext::from_raw("system_u:object_r:tmp_t:s0");
         // Force one side to materialize the trans form.
         let _ = a.trans();
         assert_eq!(a, b);

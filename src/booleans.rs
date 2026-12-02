@@ -101,8 +101,8 @@ pub fn get_boolean_names() -> Result<Vec<String>> {
     let entries = fs::read_dir(&dir).map_err(|e| Error::from_io_path("read_dir", &dir, e))?;
     let mut names = Vec::new();
     for entry in entries.flatten() {
-        if let Some(s) = entry.file_name().to_str() {
-            names.push(s.to_owned());
+        if let Ok(s) = entry.file_name().into_string() {
+            names.push(s);
         }
     }
     Ok(names)
@@ -175,7 +175,7 @@ pub fn set_boolean_list(values: &[(String, bool)]) -> Result<()> {
     // Snapshot the current pending value of every name we are about
     // to touch. We only need to undo names we successfully staged, so
     // remember the prior value as we go.
-    let mut undo: Vec<(String, bool)> = Vec::with_capacity(values.len());
+    let mut undo: Vec<(&str, bool)> = Vec::with_capacity(values.len());
     for (name, val) in values {
         // Pre-read the existing pending value so we can restore it if
         // a later set fails.
@@ -190,7 +190,7 @@ pub fn set_boolean_list(values: &[(String, bool)]) -> Result<()> {
             rollback(&undo);
             return Err(e);
         }
-        undo.push((name.clone(), prior));
+        undo.push((name, prior));
     }
     Ok(())
 }
@@ -199,7 +199,7 @@ pub fn set_boolean_list(values: &[(String, bool)]) -> Result<()> {
 /// rollback are logged rather than propagated — the caller already
 /// has a primary error to return, and a noisier secondary error
 /// would crowd it out.
-fn rollback(undo: &[(String, bool)]) {
+fn rollback(undo: &[(&str, bool)]) {
     for (name, prior) in undo {
         if let Err(e) = set_boolean(name, *prior) {
             log::warn!("set_boolean_list rollback failed for {}: {}", name, e);

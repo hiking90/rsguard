@@ -126,15 +126,13 @@ mod tests {
         assert_eq!(other_peer.raw(), me.raw());
     }
 
-    /// On systems without SO_PEERSEC support (extremely rare; e.g.
-    /// non-Linux kernels reusing this crate by mistake), the call
-    /// must return a clean error rather than panic.
+    /// A descriptor that is not a socket gives a clean error rather
+    /// than a panic: the kernel answers `ENOTSOCK`, which is not the
+    /// `ERANGE` that grows the buffer.
     #[test]
-    fn getpeercon_on_invalid_fd_errors_cleanly() {
-        // fd 1024 is plausibly unused; the kernel rejects the call
-        // with EBADF, which must surface as a clean error.
-        let bogus = unsafe { BorrowedFd::borrow_raw(1024) };
-        let err = getpeercon(bogus);
+    fn getpeercon_on_a_non_socket_errors_cleanly() {
+        let devnull = std::fs::File::open("/dev/null").expect("open /dev/null");
+        let err = getpeercon(devnull.as_fd());
         assert!(err.is_err());
     }
 }

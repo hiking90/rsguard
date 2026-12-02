@@ -28,8 +28,6 @@ use std::{
     os::unix::net::UnixStream,
 };
 
-use rustix::path::Arg;
-
 use crate::{
     errors::*,
     init::{Selinux, SETRANS_UNIX_SOCKET},
@@ -178,7 +176,8 @@ fn recv_request(stream: &mut UnixStream, function: TransFunction) -> Result<Stri
     // embedded trailing '\0'.
     data.truncate(data_size - 1);
 
-    Ok(data.to_string_lossy().to_string())
+    Ok(String::from_utf8(data)
+        .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
 }
 
 /// Issue one round-trip to mcstransd. Wraps the open/send/recv triple

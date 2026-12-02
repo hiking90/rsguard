@@ -387,8 +387,7 @@ impl Selinux {
         // Kernel writes a NUL-terminated context.
         let end = bytes.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
         let raw = std::str::from_utf8(&bytes[..end])
-            .map_err(|e| Error::not_utf8("initial_sid_context", e))?
-            .to_owned();
+            .map_err(|e| Error::not_utf8("initial_sid_context", e))?;
         Ok(SecurityContext::from_raw(raw))
     }
 
@@ -406,10 +405,6 @@ impl Selinux {
     /// as in libselinux.
     pub fn avc(&self) -> &Avc {
         &self.avc
-    }
-
-    pub(crate) fn status_updated(&self) -> bool {
-        self.avc.status.updated()
     }
 
     /// Ask the kernel whether subject `scon` may do `requested` on

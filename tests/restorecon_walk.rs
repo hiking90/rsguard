@@ -39,6 +39,16 @@ impl Drop for Scratch {
     }
 }
 
+/// A mount point detached on drop, so a failed assertion leaves no
+/// mount behind.
+struct Unmount(PathBuf);
+
+impl Drop for Unmount {
+    fn drop(&mut self) {
+        let _ = rustix::mount::unmount(&self.0, rustix::mount::UnmountFlags::DETACH);
+    }
+}
+
 /// `true` after printing SKIP when the policy refuses to create a test
 /// fixture: Android's `shell` domain may not make FIFOs or hard links
 /// under /data/local/tmp. Any other error fails the test.
@@ -321,33 +331,11 @@ fn bind_mount_cycles_are_skipped() {
     std::fs::create_dir_all(&looped).unwrap();
     std::fs::write(root.join("a/f"), b"").unwrap();
 
-    let src = std::ffi::CString::new(root.join("a").as_os_str().as_bytes()).unwrap();
-    let dst = std::ffi::CString::new(looped.as_os_str().as_bytes()).unwrap();
-    // SAFETY: both strings are NUL-terminated and outlive the call.
-    let rc = unsafe {
-        libc::mount(
-            src.as_ptr(),
-            dst.as_ptr(),
-            std::ptr::null(),
-            libc::MS_BIND,
-            std::ptr::null(),
-        )
-    };
-    if rc != 0 {
-        eprintln!(
-            "SKIP bind_mount_cycles_are_skipped: mount: {}",
-            std::io::Error::last_os_error()
-        );
+    if let Err(e) = rustix::mount::mount_bind(root.join("a"), &looped) {
+        eprintln!("SKIP bind_mount_cycles_are_skipped: mount: {e}");
         return;
     }
-    struct Unmount(std::ffi::CString);
-    impl Drop for Unmount {
-        fn drop(&mut self) {
-            // SAFETY: a NUL-terminated path.
-            unsafe { libc::umount2(self.0.as_ptr(), libc::MNT_DETACH) };
-        }
-    }
-    let _unmount = Unmount(dst);
+    let _unmount = Unmount(looped.clone());
 
     for threads in [1, 4] {
         let stats = dry_run_threads(&label, &root, threads);
@@ -372,35 +360,17 @@ fn read_only_mount_is_skipped() {
     std::fs::write(root.join("f"), b"").unwrap();
     std::fs::write(root.join("d/g"), b"").unwrap();
 
-    let dir = std::ffi::CString::new(root.as_os_str().as_bytes()).unwrap();
-    let mount = |flags| {
-        // SAFETY: `dir` is NUL-terminated and outlives the call.
-        let rc = unsafe {
-            libc::mount(
-                dir.as_ptr(),
-                dir.as_ptr(),
-                std::ptr::null(),
-                flags,
-                std::ptr::null(),
-            )
-        };
-        (rc == 0)
-            .then_some(())
-            .ok_or_else(std::io::Error::last_os_error)
-    };
-    if let Err(e) = mount(libc::MS_BIND) {
+    if let Err(e) = rustix::mount::mount_bind(&root, &root) {
         eprintln!("SKIP read_only_mount_is_skipped: mount: {e}");
         return;
     }
-    struct Unmount(std::ffi::CString);
-    impl Drop for Unmount {
-        fn drop(&mut self) {
-            // SAFETY: a NUL-terminated path.
-            unsafe { libc::umount2(self.0.as_ptr(), libc::MNT_DETACH) };
-        }
-    }
-    let _unmount = Unmount(dir.clone());
-    mount(libc::MS_REMOUNT | libc::MS_BIND | libc::MS_RDONLY).expect("remount read-only");
+    let _unmount = Unmount(root.clone());
+    rustix::mount::mount_remount(
+        &root,
+        rustix::mount::MountFlags::BIND | rustix::mount::MountFlags::RDONLY,
+        "",
+    )
+    .expect("remount read-only");
 
     for threads in [1, 4] {
         let stats = label
