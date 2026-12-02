@@ -76,11 +76,15 @@ log "device up: API level $sdk, ABIs $abis, SELinux $(adb shell getenforce | tr 
 
 # --- step 2: root ----------------------------------------------------------------
 if [[ "$ANDROID_ROOT" != 0 ]]; then
-    adb root >/dev/null
-    adb wait-for-device
+    # Right after boot, adbd can close the connection that `adb root`
+    # opens ("unable to connect for root: closed"), so ask again until
+    # the shell runs as root. Once adbd runs as root, `adb root` does
+    # not restart it.
     SECONDS=0
     until [[ "$(adb shell id -u 2>/dev/null | tr -d '\r')" == 0 ]]; do
         (( SECONDS < 30 )) || die "adbd did not restart as root (a user build?); try ANDROID_ROOT=0"
+        adb root >/dev/null 2>&1 || true
+        adb wait-for-device
         sleep 1
     done
 fi
