@@ -99,6 +99,16 @@ pub mod __bench {
                 .flat_map(|node| &node.regex_specs)
                 .map(|rx| rx.dfa_bytes.as_ref())
         }
+
+        /// The file_contexts regex of every regex spec, in the order of
+        /// [`regex_blobs`](Self::regex_blobs).
+        pub fn regex_patterns(&self) -> impl Iterator<Item = &str> {
+            self.inner
+                .nodes
+                .iter()
+                .flat_map(|node| &node.regex_specs)
+                .map(|rx| rx.regex_str.as_ref())
+        }
     }
 
     pub fn sha256_of(text: &[u8]) -> [u8; SHA256_LEN] {

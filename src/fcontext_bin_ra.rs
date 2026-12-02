@@ -577,8 +577,8 @@ pub(crate) fn deserialize_sparse_dfa(
     Ok(dfa_view.to_owned())
 }
 
-/// Bench-only alias; preserves the old `deserialize_dfa` name used by
-/// `benches/regex_engine_compare.rs` and the `__bench` escape hatch.
+/// Bench-only alias behind `__bench::deserialize_dfa`, which
+/// `benches/bin_ra_components.rs` and `fuzz/fuzz_targets/bin_ra.rs` call.
 #[doc(hidden)]
 pub(crate) fn deserialize_dfa(bytes: &[u8]) -> Result<DenseDFA<Vec<u32>>> {
     deserialize_dense_dfa(bytes)

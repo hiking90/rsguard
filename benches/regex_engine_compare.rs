@@ -456,7 +456,7 @@ fn bench_load_plus_match(c: &mut Criterion) {
 
     group.bench_function("rsguard_archive_load_then_lookup", |b| {
         b.iter(|| {
-            let label = LabelFile::open(fc.clone()).expect("load");
+            let label = LabelFile::open(&fc).expect("load");
             for &path in PROBE_PATHS {
                 let _ = label.lookup(path, 0);
             }
@@ -486,17 +486,23 @@ fn bench_load_plus_match(c: &mut Criterion) {
 // ===========================================================================
 // Deserialize cost: PCRE2 `pcre2_serialize_decode_8` vs `.bin.ra`
 // `DFA::from_bytes`. This is the "load precompiled cache
-// off disk and restore in-memory state" hot path. PCRE2's serialized
-// form is what libselinux's `file_contexts.bin` v6 embeds; the
-// rsguard side uses dense DFA bytes from `.bin.ra`.
+// off disk and restore in-memory state" hot path. All three arms take
+// the regex specs of one `.bin.ra` archive (literal specs carry no
+// regex). libselinux's `file_contexts.bin` v6 holds one PCRE2 blob per
+// spec (`regex_writef` encodes one code at a time) and `regex_load_mmap`
+// decodes each and creates its match data; the PCRE2 arm does the same.
+// The rsguard arms read the archive's dense DFA bytes, and sparse bytes
+// converted from the same DFAs.
 
+/// One serialized PCRE2 blob per pattern, as `file_contexts.bin` v6
+/// stores them, and the number of patterns PCRE2 rejected.
 #[cfg(target_os = "linux")]
-fn build_pcre2_serialized(patterns: &[String]) -> Vec<u8> {
+fn build_pcre2_serialized<'a>(patterns: impl Iterator<Item = &'a str>) -> (Vec<Vec<u8>>, usize) {
     use pcre2_sys::*;
     use std::ptr;
 
-    // Compile each pattern with raw pcre2_compile_8.
-    let mut codes: Vec<*mut pcre2_code_8> = Vec::with_capacity(patterns.len());
+    let mut blobs = Vec::new();
+    let mut rejected = 0;
     for p in patterns {
         let anchored = anchor(p);
         let mut errcode: i32 = 0;
@@ -519,52 +525,44 @@ fn build_pcre2_serialized(patterns: &[String]) -> Vec<u8> {
             )
         };
         if code.is_null() {
-            // Pattern rejected — skip (matches pcre2 crate's behavior).
+            rejected += 1;
             continue;
         }
-        codes.push(code);
-    }
-    eprintln!("pcre2 raw: serialized {} compiled patterns", codes.len());
 
-    // serialize_encode all at once.
-    let mut blob: *mut u8 = ptr::null_mut();
-    let mut blob_len: usize = 0;
-    let codes_const: Vec<*const pcre2_code_8> = codes.iter().map(|&c| c as *const _).collect();
-    // SAFETY: `codes_const` holds `codes.len()` non-null codes from
-    // pcre2_compile_8, none freed yet; PCRE2 only reads the array (the C
-    // parameter is `const pcre2_code **`; the `*mut` cast is the
-    // binding's signature). blob and blob_len are valid out-params; a
-    // null general context selects malloc/free.
-    let rc = unsafe {
-        pcre2_serialize_encode_8(
-            codes_const.as_ptr() as *mut *const pcre2_code_8,
-            codes.len() as i32,
-            &mut blob,
-            &mut blob_len,
-            ptr::null_mut(),
-        )
-    };
-    assert!(rc > 0, "pcre2_serialize_encode_8 returned {}", rc);
+        let mut blob: *mut u8 = ptr::null_mut();
+        let mut blob_len: usize = 0;
+        let one = [code as *const pcre2_code_8];
+        // SAFETY: `one` holds one non-null code from pcre2_compile_8,
+        // not freed yet; PCRE2 only reads the array (the C parameter is
+        // `const pcre2_code **`; the `*mut` cast is the binding's
+        // signature). blob and blob_len are valid out-params; a null
+        // general context selects malloc/free.
+        let rc = unsafe {
+            pcre2_serialize_encode_8(
+                one.as_ptr() as *mut *const pcre2_code_8,
+                1,
+                &mut blob,
+                &mut blob_len,
+                ptr::null_mut(),
+            )
+        };
+        assert!(rc > 0, "pcre2_serialize_encode_8 returned {}", rc);
 
-    // Copy the blob out so we own it after `pcre2_serialize_free_8`.
-    // SAFETY: rc > 0 (asserted above), so encode set `blob` to a
-    // non-null allocation of `blob_len` initialized bytes, which stays
-    // valid until pcre2_serialize_free_8 below; the slice is copied
-    // before that.
-    let owned = unsafe { std::slice::from_raw_parts(blob, blob_len).to_vec() };
+        // SAFETY: rc > 0 (asserted above), so encode set `blob` to a
+        // non-null allocation of `blob_len` initialized bytes, which
+        // stays valid until pcre2_serialize_free_8 below; the slice is
+        // copied before that.
+        blobs.push(unsafe { std::slice::from_raw_parts(blob, blob_len).to_vec() });
 
-    // Free the C-allocated blob and the compiled patterns.
-    // SAFETY: `blob` came from pcre2_serialize_encode_8 and each code
-    // from pcre2_compile_8; `codes` is consumed, so each is freed once.
-    // The blob holds copies of the codes, so `owned` does not depend on
-    // them.
-    unsafe {
-        pcre2_serialize_free_8(blob);
-        for code in codes {
+        // SAFETY: `blob` came from pcre2_serialize_encode_8 and `code`
+        // from pcre2_compile_8, each freed once here. The copied blob
+        // holds its own copy of the code.
+        unsafe {
+            pcre2_serialize_free_8(blob);
             pcre2_code_free_8(code);
         }
     }
-    owned
+    (blobs, rejected)
 }
 
 #[cfg(target_os = "linux")]
@@ -589,14 +587,7 @@ fn bench_deserialize_only(c: &mut Criterion) {
         return;
     }
 
-    let text = std::fs::read_to_string(&fc).expect("read fc");
-    let patterns = parse_patterns(&text);
-
-    // Precompute serialized forms once outside the bench.
-    let pcre_blob = build_pcre2_serialized(&patterns);
     let bin_ra_raw = std::fs::read(&bin_ra).expect("read .bin.ra");
-
-    // Extract dense dfa_bytes list out of the .bin.ra (pure deserialize).
     let archive = rsguard::__bench::read_archive(&bin_ra_raw, None).expect("parse archive");
     let dense_blobs: Vec<Vec<u8>> = archive.regex_blobs().map(<[u8]>::to_vec).collect();
     // An archive written with `rsfcontext_compile --sparse` holds sparse
@@ -612,27 +603,37 @@ fn bench_deserialize_only(c: &mut Criterion) {
         return;
     }
 
-    // Build sparse DFA blobs from the same patterns. This is the
-    // "what if .bin.ra used sparse instead of dense" measurement —
-    // sparse trades a smaller on-disk footprint for slower matching.
-    let dense_dfas = compile_dfa(&patterns);
-    let sparse_dfas = compile_sparse_dfa(&dense_dfas);
-    // sparse `to_bytes_little_endian` returns Vec<u8> directly,
-    // unlike dense's `(Vec<u8>, usize)` tuple.
-    let sparse_blobs: Vec<Vec<u8>> = sparse_dfas
+    // Precompute serialized forms once outside the bench, from the
+    // archive's regex specs.
+    let (pcre_blobs, pcre_rejected) = build_pcre2_serialized(archive.regex_patterns());
+
+    // Sparse bytes converted from the archive's own dense DFAs: the
+    // "what if .bin.ra used sparse instead of dense" measurement, over
+    // the same DFAs. Sparse trades a smaller footprint for slower
+    // matching.
+    let sparse_blobs: Vec<Vec<u8>> = dense_blobs
         .iter()
-        .map(|s| s.to_bytes_little_endian())
+        .map(|b| {
+            let (dense, _) = regex_automata::dfa::dense::DFA::from_bytes(b).expect("dense");
+            dense
+                .to_sparse()
+                .expect("to_sparse")
+                .to_bytes_little_endian()
+        })
         .collect();
 
+    let pcre_total: usize = pcre_blobs.iter().map(|b| b.len()).sum();
     let dense_total: usize = dense_blobs.iter().map(|b| b.len()).sum();
     let sparse_total: usize = sparse_blobs.iter().map(|b| b.len()).sum();
     eprintln!(
-        "deserialize bench sizes:\n\
-         \tpcre2 single blob = {} bytes ({} patterns)\n\
-         \tdense  dfa blobs   = {} bytes across {} dfas\n\
-         \tsparse dfa blobs   = {} bytes across {} dfas ({:.0}% of dense)",
-        pcre_blob.len(),
-        patterns.len(),
+        "deserialize bench sizes ({} regex specs):\n\
+         \tpcre2 blobs  = {} bytes across {} blobs ({} rejected by PCRE2)\n\
+         \tdense  dfas  = {} bytes across {} dfas\n\
+         \tsparse dfas  = {} bytes across {} dfas ({:.0}% of dense)",
+        dense_blobs.len(),
+        pcre_total,
+        pcre_blobs.len(),
+        pcre_rejected,
         dense_total,
         dense_blobs.len(),
         sparse_total,
@@ -643,38 +644,29 @@ fn bench_deserialize_only(c: &mut Criterion) {
     let mut group = c.benchmark_group("deserialize");
     group.sample_size(50);
 
-    let pcre_n = patterns.len() as i32;
     group.bench_function("pcre2_serialize_decode_all", |b| {
         b.iter(|| {
-            // Null-initialized: the free loop below relies on it.
-            let mut codes: Vec<*mut pcre2_code_8> = vec![ptr::null_mut(); pcre_n as usize];
-            // SAFETY: `codes` has `pcre_n` writable slots. The blob may
-            // hold fewer codes (rejected patterns are skipped); decode
-            // clamps the count to the blob's own (pcre2_serialize.c,
-            // `number_of_codes > data->number_of_codes`) and leaves the
-            // rest null. `pcre_blob` came from pcre2_serialize_encode_8
-            // in this process with the same library, so its magic,
-            // version and config match; its `Vec<u8>` buffer comes from
-            // malloc, aligned for the header struct decode reads. A
-            // null general context selects malloc/free.
-            let rc = unsafe {
-                pcre2_serialize_decode_8(
-                    codes.as_mut_ptr(),
-                    pcre_n,
-                    pcre_blob.as_ptr(),
-                    ptr::null_mut(),
-                )
-            };
-            assert!(rc > 0, "decode returned {}", rc);
-            // Free each restored pattern so we don't leak across iters.
-            // SAFETY: each non-null slot is a code decode allocated in
-            // this iteration; `codes` is consumed, so each is freed once,
-            // and null slots are skipped.
-            unsafe {
-                for code in codes {
-                    if !code.is_null() {
-                        pcre2_code_free_8(code);
-                    }
+            for blob in &pcre_blobs {
+                let mut code: *mut pcre2_code_8 = ptr::null_mut();
+                // SAFETY: `code` is one writable slot and the count is 1.
+                // `blob` came from pcre2_serialize_encode_8 in this
+                // process with the same library, so its magic, version
+                // and config match; its `Vec<u8>` buffer comes from
+                // malloc, aligned for the header struct decode reads. A
+                // null general context selects malloc/free.
+                let rc = unsafe {
+                    pcre2_serialize_decode_8(&mut code, 1, blob.as_ptr(), ptr::null_mut())
+                };
+                assert_eq!(rc, 1, "decode returned {}", rc);
+                // SAFETY: rc == 1, so `code` is a non-null code decode
+                // allocated; the match data and the code are freed once
+                // each. The match data does not refer to the code once
+                // created, so the order does not matter.
+                unsafe {
+                    let md = pcre2_match_data_create_from_pattern_8(code, ptr::null_mut());
+                    assert!(!md.is_null(), "match data");
+                    pcre2_match_data_free_8(md);
+                    pcre2_code_free_8(code);
                 }
             }
         });
