@@ -13,6 +13,7 @@
 //! rsfcontext_compile <file_contexts>           # dense (default)
 //! rsfcontext_compile --sparse <file_contexts>  # ~50% smaller, 2× slower match
 //! rsfcontext_compile -o /tmp/out.bin.ra <file>
+//! rsfcontext_compile -- -file-  # after `--`, the input even if it starts with `-`
 //! ```
 //!
 //! The archive is written to a new file in the directory of the file
@@ -34,6 +35,7 @@
 //! pipe on stdout, a FIFO, a device, a directory, a dangling symlink)
 //! is refused.
 
+use std::ffi::OsStr;
 use std::fs::{File, OpenOptions, Permissions};
 use std::io::{ErrorKind, Read, Write};
 use std::os::unix::ffi::OsStrExt;
@@ -129,6 +131,9 @@ fn read_input(input: &Path) -> std::io::Result<(Vec<u8>, Permissions)> {
     Ok((src, perm))
 }
 
+const USAGE: &str =
+    "usage: rsfcontext_compile [--sparse | --dense] [-o <out>] [--] <file_contexts>";
+
 fn main() -> std::process::ExitCode {
     use std::process::ExitCode;
 
@@ -142,18 +147,26 @@ fn main() -> std::process::ExitCode {
     let mut input: Option<PathBuf> = None;
     let mut output: Option<PathBuf> = None;
     let mut encoding = BinRaEncoding::Dense;
+    // Arguments are read as getopt (and so `sefcontext_compile`) reads
+    // them: after `--` every argument is the input path, even one
+    // starting with `-`; a lone `-` is a path; `-o` takes its value
+    // attached or as the next argument.
+    let mut options_done = false;
     while let Some(a) = args.next() {
-        match a.to_str() {
+        let option = if options_done { None } else { a.to_str() };
+        match option {
             Some("-h" | "--help") => {
                 println!(
-                    "usage: rsfcontext_compile [--sparse] [-o <out>] <file_contexts>\n\
+                    "{USAGE}\n\
                      \n\
                      options:\n\
-                     \t--sparse    use sparse DFA encoding (~50% smaller, ~2× slower match)\n\
-                     \t-o <path>   output path (default: <input>.bin.ra)"
+                     \t--sparse            use sparse DFA encoding (~50% smaller, ~2× slower match)\n\
+                     \t--dense             use dense DFA encoding (default)\n\
+                     \t-o, --output <path> output path (default: <input>.bin.ra)"
                 );
                 return ExitCode::from(0);
             }
+            Some("--") => options_done = true,
             Some("-o" | "--output") => match args.next() {
                 Some(p) => output = Some(PathBuf::from(p)),
                 None => {
@@ -163,7 +176,16 @@ fn main() -> std::process::ExitCode {
             },
             Some("--sparse") => encoding = BinRaEncoding::Sparse,
             Some("--dense") => encoding = BinRaEncoding::Dense,
-            _ if a.as_bytes().starts_with(b"-") => {
+            // `-o<path>` and `--output=<path>`, the value attached, as
+            // getopt and getopt_long take them.
+            _ if !options_done && a.len() > 2 && a.as_bytes().starts_with(b"-o") => {
+                output = Some(PathBuf::from(OsStr::from_bytes(&a.as_bytes()[2..])));
+            }
+            _ if !options_done && a.as_bytes().starts_with(b"--output=") => {
+                output = Some(PathBuf::from(OsStr::from_bytes(&a.as_bytes()[9..])));
+            }
+            // A lone `-` is an operand to getopt, not an option.
+            _ if !options_done && a.len() > 1 && a.as_bytes().starts_with(b"-") => {
                 eprintln!("unknown option: {}", a.to_string_lossy());
                 return ExitCode::from(2);
             }
@@ -180,7 +202,7 @@ fn main() -> std::process::ExitCode {
     let input = match input {
         Some(p) => p,
         None => {
-            eprintln!("usage: rsfcontext_compile [-o <out>] <file_contexts>");
+            eprintln!("{USAGE}");
             return ExitCode::from(2);
         }
     };
@@ -201,8 +223,9 @@ fn main() -> std::process::ExitCode {
     // Compile the bytes the archive is stamped with. A load from the
     // path would graft the `<input>.bin.ra` this tool wrote earlier
     // (whose sparse specs cannot be re-serialized) or pick a newer
-    // `<input>.bin` over the text.
-    let label = match LabelFile::builder().build_from_bytes(&src) {
+    // `<input>.bin` over the text. The name puts the input path in the
+    // load's warnings (a dropped spec) instead of `<memory>`.
+    let label = match LabelFile::builder().build_from_bytes_named(&src, &input) {
         Ok(l) => l,
         Err(e) => {
             eprintln!(

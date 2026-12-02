@@ -99,6 +99,16 @@ pub mod __bench {
                 .flat_map(|node| &node.regex_specs)
                 .map(|rx| rx.dfa_bytes.as_ref())
         }
+
+        /// The file_contexts regex of every regex spec, in the order of
+        /// [`regex_blobs`](Self::regex_blobs).
+        pub fn regex_patterns(&self) -> impl Iterator<Item = &str> {
+            self.inner
+                .nodes
+                .iter()
+                .flat_map(|node| &node.regex_specs)
+                .map(|rx| rx.regex_str.as_ref())
+        }
     }
 
     pub fn sha256_of(text: &[u8]) -> [u8; SHA256_LEN] {
@@ -111,6 +121,13 @@ pub mod __bench {
 
     pub fn deserialize_dfa(bytes: &[u8]) -> Result<DFA<Vec<u32>>> {
         crate::fcontext_bin_ra::deserialize_dfa(bytes)
+    }
+
+    /// How many `.bin.ra` archives `label` grafted. An archive that was
+    /// rejected and replaced by a text parse is not counted, so a test
+    /// can tell the two loads apart when their lookups agree.
+    pub fn grafted_archives(label: &crate::LabelFile) -> usize {
+        label.grafted_archives()
     }
 
     /// Put a class in the discovered-class cache as if selinuxfs had

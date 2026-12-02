@@ -21,6 +21,7 @@
 use std::io::Write;
 use std::path::PathBuf;
 
+use rsguard::__bench::grafted_archives;
 use rsguard::label_file::{BinRaEncoding, LabelFile};
 
 const REPRESENTATIVE_FC: &[u8] = include_bytes!("corpus/representative.fc");
@@ -99,6 +100,9 @@ fn text_and_bin_ra_produce_identical_lookups() {
         .base_only(true)
         .build()
         .expect("archive load");
+    // A rejected archive falls back to the text, and the comparisons
+    // below would then compare the text with itself.
+    assert_eq!(grafted_archives(&label_archive), 1, "archive not grafted");
 
     // Sanity: the same number of specs landed via both paths.
     assert_eq!(
@@ -196,6 +200,11 @@ fn sparse_archive_round_trip_matches_text() {
         .base_only(true)
         .build()
         .expect("sparse archive load");
+    assert_eq!(
+        grafted_archives(&label_archive),
+        1,
+        "sparse archive not grafted"
+    );
 
     assert_eq!(
         label_text.num_specs(),
@@ -266,6 +275,7 @@ fn stale_archive_falls_back_to_text() {
         .base_only(true)
         .build()
         .expect("reload");
+    assert_eq!(grafted_archives(&label2), 0, "stale archive was grafted");
     let rec = label2
         .lookup("/tmp/extra_added_after_compile", 0)
         .expect("freshly added rule must be picked up after fallback");
@@ -322,6 +332,7 @@ fn concurrent_lookups_share_archive_safely() {
             .build()
             .expect("archive load"),
     );
+    assert_eq!(grafted_archives(&label), 1, "archive not grafted");
 
     let probes: &[&str] = &[
         "/etc/passwd",
@@ -412,6 +423,7 @@ fn drop_cycle_unmaps_cleanly_after_borrowed_lookups() {
             .base_only(true)
             .build()
             .expect("reload");
+        assert_eq!(grafted_archives(&label), 1, "archive not grafted");
         for p in ["/etc/passwd", "/bin/ls", "/var/log/messages"] {
             let _ = label.lookup(p, 0);
         }
@@ -551,6 +563,67 @@ fn compile_accepts_non_utf8_paths() {
     let named = sub.join(OsStr::from_bytes(b"out-\xfe.bin.ra"));
     compile(&[OsStr::new("-o"), named.as_os_str()]);
     assert!(named.is_file(), "-o output written");
+
+    std::fs::remove_dir_all(&dir).expect("clean up");
+}
+
+/// After `--`, an input whose name starts with `-` is compiled, as
+/// getopt-based `sefcontext_compile` takes it; without `--` it is an
+/// unknown option. `-o<path>` and a lone `-` follow getopt too. Both
+/// usage messages print the full usage line. Linux only, as above.
+#[cfg(target_os = "linux")]
+#[test]
+fn compile_takes_the_input_after_double_dash() {
+    let dir = tmp_path("double-dash");
+    std::fs::create_dir_all(&dir).expect("create dir");
+    std::fs::write(dir.join("-fc"), REPRESENTATIVE_FC).expect("write fc");
+    let run = |args: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_rsfcontext_compile"))
+            .args(args)
+            .current_dir(&dir)
+            .output()
+            .expect("run rsfcontext_compile")
+    };
+
+    let out = run(&["--", "-fc"]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(dir.join("-fc.bin.ra").is_file(), "archive written");
+
+    let out = run(&["-fc"]);
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("unknown option: -fc"));
+
+    let out = run(&["--", "-fc", "other"]);
+    assert_eq!(out.status.code(), Some(2), "one input only: {out:?}");
+
+    // getopt's other two forms: the value attached to -o, and a lone
+    // `-` as a path.
+    let out = run(&["-oattached.bin.ra", "--", "-fc"]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(dir.join("attached.bin.ra").is_file(), "-o<path> output");
+    let out = run(&["--output=equals.bin.ra", "--", "-fc"]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        dir.join("equals.bin.ra").is_file(),
+        "--output=<path> output"
+    );
+    std::fs::write(dir.join("-"), REPRESENTATIVE_FC).expect("write -");
+    let out = run(&["-"]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(dir.join("-.bin.ra").is_file(), "lone - is the input");
+
+    let no_input = run(&[]);
+    let help = run(&["--help"]);
+    assert_eq!(no_input.status.code(), Some(2));
+    assert!(help.status.success());
+    let usage = "usage: rsfcontext_compile [--sparse | --dense] [-o <out>] [--] <file_contexts>";
+    let no_input = String::from_utf8_lossy(&no_input.stderr);
+    let help = String::from_utf8_lossy(&help.stdout);
+    assert!(no_input.contains(usage), "{no_input}");
+    assert!(help.contains(usage), "{help}");
+    for line in ["\t--sparse ", "\t--dense ", "\t-o, --output <path> "] {
+        assert!(help.contains(line), "help lacks {line:?}: {help}");
+    }
 
     std::fs::remove_dir_all(&dir).expect("clean up");
 }
