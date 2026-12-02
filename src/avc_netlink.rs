@@ -183,7 +183,8 @@ pub(crate) fn parse_message(buf: &[u8]) -> Result<Option<AvcEvent>> {
 /// The message's own value is not applied: the status page is the only
 /// source of the AVC's kernel state, because its sequence orders the
 /// changes and a message carries no order (see `Avc::sync_kernel_state`).
-/// The kernel can send the message before it updates the page, so after
+/// The kernel sends the message before it updates the page
+/// (`sel_write_enforce`, `selinux_notify_policy_change`), so after
 /// emptying the socket the listener waits, at most 50 ms, until the page
 /// shows the last message's change. So a burst such as
 /// `setenforce 0; setenforce 1` read after both changes produces no
@@ -327,9 +328,16 @@ impl NetlinkListener {
     /// Wait, until `deadline`, for the status page to show the batch's
     /// last announced change or to change at all. `true` when something
     /// arrived on the socket instead, so the caller receives it rather
-    /// than waiting. The kernel can send a message before it updates the
-    /// page. If the page already shows a later change that undid the last
-    /// one and no message follows, the wait runs to the deadline.
+    /// than waiting. The kernel sends a message before it updates the
+    /// page, and only when the value changes (a `setenforce` to the
+    /// current mode sends nothing). So a page that already shows a later
+    /// change has that change's message queued, and the wait ends when it
+    /// is seen. The wait runs to the deadline only when the kernel's page
+    /// update is delayed past it, as when the writing task is preempted
+    /// between the message and the update or waits on `status_lock`, or
+    /// when the kernel sends no message for a change: `selnl_notify`
+    /// drops it, without setting `ENOBUFS`, when it cannot allocate the
+    /// skb. The page is applied at the deadline either way.
     fn wait_for_page(&self, batch: &mut Batch, deadline: Instant) -> bool {
         let Some(last) = batch.last else {
             return false;
