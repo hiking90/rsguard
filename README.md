@@ -36,13 +36,14 @@ library.
 | `trans` | `setrans_client.c` (`mcstransd` translation and colors) |
 | `seusers` | `getseuserbyname` (with `%group` lines and `REQUIRESEUSERS`), `getseuser` |
 | `policy_files` | `is_context_customizable`, `selinux_check_securetty_context`, `get_default_type`, `matchmediacon` |
-| `PolicyRoot`, `SelinuxPaths` | `selinux_policy_root`, `selinux_getpolicytype`, the `selinux_*_path` family; `PolicyRoot::at` builds the root `selinux_set_policy_root` sets, as a value |
+| `PolicyRoot`, `SelinuxPaths` | `selinux_policy_root`, `selinux_getpolicytype`, the `selinux_*_path` family, `selinux_policy_open` as `PolicyRoot::open`; `PolicyRoot::at` builds the root `selinux_set_policy_root` sets, as a value |
 
 `LabelFile` reads text `file_contexts` with its `.local` / `.homedirs`
 overlays and `.subs` tables, compiled `file_contexts.bin` (v5 and v6;
 the embedded PCRE2 blobs are skipped and the regexes recompiled), and
 rsguard's own `.bin.ra` archive. Several files can be loaded in order,
-as Android does with one file per partition.
+as Android does with one file per partition and libselinux 3.12 does
+with several `SELABEL_OPT_PATH`.
 
 ## Examples
 
@@ -139,10 +140,13 @@ items separated by commas).
   libselinux, 20 bytes) or a SHA-256 (Fedora's libselinux, 32 bytes);
   each libselinux build reads only its own length. The hashed input
   differs between libselinux releases (3.0 to 3.7, 3.8, 3.9 and 3.10,
-  3.11), so a value matches only the digest of the release that wrote
-  it. restorecon computes and writes the input of one release
-  (`SehashFormat`, `rsrestorecon --sehash-libselinux X.Y`): 3.11 on
+  3.11, 3.12), so a value matches only the digest of the release that
+  wrote it. restorecon computes and writes the input of one release
+  (`SehashFormat`, `rsrestorecon --sehash-libselinux X.Y`): 3.12 on
   Linux, and on Android the one the device's init uses (AOSP's 3.7).
+  Whether Fedora's SHA-256 patch also covers the substitution digest
+  that 3.12 added is not yet known; rsguard hashes it with the
+  algorithm it uses for the others.
 - On Android, restorecon writes the whole spec context to a file whose
   label differs (`RestoreconRun::set_specfile_ctx` defaults to on), as
   `selinux_android_restorecon` does; libselinux elsewhere resets only
@@ -216,7 +220,39 @@ items separated by commas).
     `default_type` and `media` lines into fixed buffers (a page, 250
     bytes, `PATH_MAX`), splitting a longer line, and its `matchmediacon`
     drops the last character of a last line without a newline.
-- Some fixes from libselinux 3.12 are taken ahead of its release:
+- Behavior that libselinux 3.12 changed follows 3.12 (on every target
+  unless noted):
+  - on Linux, the configuration roots `/etc/selinux` and then
+    `/usr/lib/selinux` are searched: the config, every policy file a
+    `PolicyRoot` lookup reads (`PolicyRoot::open`, the counterpart of
+    `selinux_policy_open`), the binary policy (for each version, every
+    root before the next lower version), and each default
+    `file_contexts` input, base, overlays and subs files, on its own. A
+    missing or unreadable (`EACCES`) file passes to the next root.
+    `PolicyRoot::at`, like `selinux_set_policy_root`, searches nothing
+    else. Android keeps one root, as AOSP's libselinux does;
+  - of `file_contexts` and `file_contexts.bin`, only one this process can
+    read is chosen, so an unreadable newer `.bin` does not hide the text;
+  - selinuxfs is looked for, and mounted by `init_load_policy`, at
+    `/sys/fs/selinux` only;
+  - a `*` in a `file_contexts.subs` source is one whole path component
+    and stands for one component of the path; a `*` inside a component
+    fails the load;
+  - on Linux, with several `file_contexts` paths, only the first one's
+    subs files are read, and a validating load rejects a spec repeated
+    within one file but not one a later file restates. Android keeps
+    AOSP's behavior, which rejects both;
+  - `security.sehash` for a directory a subs entry could rewrite, one
+    below it or an ancestor of it (so `/` whenever an entry is loaded),
+    and any path with `//`, is one digest of the whole policy and the
+    subs entries (`SehashInput::V3_12`), and `partial_match` is true
+    there;
+  - a lookup that reaches a regex spec whose pattern does not compile
+    fails with `EINVAL`, as `compile_regex` leaves it (3.12 fails with
+    `EIO` on a match error), and `lookup_best_match` with it; a
+    partial match is assumed, and the `security.sehash` digest is what
+    each release gives. Earlier rsguard took the spec as matching
+    nothing;
   - a `file_contexts` regex matches the whole path as `^(?:re)$`
     (3.11 and earlier compiled `^re$`, so `/a|/b` also matched `/abc`
     and `/x/b`);
@@ -224,8 +260,9 @@ items separated by commas).
     (3.11 and earlier accepted only ASCII); a comment or a later field
     may hold any bytes, and fields are split on C `isspace` bytes, so
     a Unicode space stays inside a field;
-  - any number of input files may be loaded (3.11 and earlier failed
-    past eight when a digest was requested; rsguard always keeps one);
+  - up to 254 input files may be loaded, as 3.12 takes them (3.11 and
+    earlier failed past eight when a digest was requested; rsguard
+    always keeps one);
   - `getseuser` skips the `logins/` file for a user name that starts
     with `.` or contains `/`;
   - restorecon leaves a directory alone with a warning when it meets it
@@ -276,6 +313,36 @@ items separated by commas).
 - `PropertyContexts` follows `init`'s property_info rules (`exact` entries
   match whole names only) rather than libselinux's prefix-only property
   backend.
+- `XContexts::open` and `DbContexts::open` read the path given and do
+  not search the configuration roots. libselinux 3.12 also searches for
+  a `SELABEL_OPT_PATH` below the policy root; these take no
+  `PolicyRoot`, and searching the system's would read a file the caller
+  did not name. `open_in` and `open_default` search.
+- A `file_contexts` lookup picks, among the specs that match in the
+  nodes it visits, the one of the latest input and line, literals
+  first: libselinux 3.7's result, which AOSP's libselinux gives. 3.8
+  and later walk from the deepest node up and stop earlier, so on Linux
+  a few results differ from theirs: a `<<none>>` spec in a deeper node
+  under a later match in an ancestor (3.8 gives no label), a spec in
+  the node one level below the path's deepest one (3.8 does not try
+  it), and two literals of one pattern and input (3.8 takes the first
+  one after its `qsort`, which with glibc is the one loaded first).
+  Whether a lookup fails on a regex that does not compile already
+  follows 3.8's walk on every target, and so does `lookup_best_match`
+  stopping at such a failure on Linux.
+- A `file_contexts` regex that uses a feature only PCRE2 has
+  (lookaround, a backreference, a possessive quantifier, a conditional
+  group) is dropped at load with a warning and counted in
+  `LabelFile::stats`; libselinux compiles it and matches it. Lookups it
+  would answer go to another spec, and since the substitution digest of
+  `SehashInput::V3_12` hashes every spec, that digest differs from
+  libselinux's whenever a spec is dropped.
+- libselinux 3.12 fails a lookup with `EIO` when PCRE2 hits its match
+  limit on a pathological pattern and path. rsguard's DFAs do not
+  backtrack and give the answer PCRE2 would give with no limit.
+- The substitution digest of `SehashInput::V3_12` hashes two literal
+  specs of the same pattern and input in the order they were loaded;
+  libselinux sorts them with `qsort`, which need not keep that order.
 - An `XContexts` or `DbContexts` line whose context is not UTF-8 is
   skipped; libselinux returns its bytes. Patterns are matched by the C
   library's `fnmatch`, as libselinux does, so they match as they do for
