@@ -965,9 +965,14 @@ fn validate_context(
     Ok(replaced)
 }
 
-/// Most `file_contexts` paths one [`LabelFile`] loads. Each path, and
-/// each of the two overlays, gets its own `u8` input number.
-const MAX_SPEC_FILES: usize = 200;
+/// Most `file_contexts` paths one [`LabelFile`] loads, as libselinux 3.12
+/// takes them: its `init` refuses more than `UINT8_MAX` options, each
+/// path is one, and so is `SELABEL_OPT_BASEONLY` when given; without it
+/// the two overlays take input numbers 254 and 255. Either way 254
+/// paths, each with its own `u8` input number. libselinux also counts
+/// `SELABEL_OPT_VALIDATE` and `SELABEL_OPT_SUBSET` as options, which
+/// lowers its limit further; rsguard does not count them.
+const MAX_SPEC_FILES: usize = u8::MAX as usize - 1;
 
 impl LabelFileBuilder {
     /// Override the base `file_contexts` path; same as `paths([p])`.
@@ -981,8 +986,13 @@ impl LabelFileBuilder {
     ///
     /// A spec in a later file outranks one in an earlier file, as a
     /// later line outranks an earlier one. The `.homedirs` / `.local`
-    /// overlays are looked for next to the first file only; on Linux
-    /// each file's `.subs_dist` / `.subs` are read. At most 200 files.
+    /// overlays are looked for next to the first file only, and on Linux
+    /// only the first file's `.subs_dist` / `.subs` are read, as in
+    /// libselinux 3.12. With [`validate`](Self::validate), a spec stated
+    /// twice in one file fails the load; on Linux a later file may
+    /// restate one of an earlier file (3.12), on Android it may not
+    /// (AOSP). At most 254 files, as in libselinux 3.12; see
+    /// `MAX_SPEC_FILES`.
     ///
     /// The default, when no path is given, is
     /// [`SelinuxPaths::file_context`](crate::path::SelinuxPaths::file_context)
@@ -1229,7 +1239,7 @@ impl LabelFile {
         let mut thiz = Self::empty(Vec::new(), SubsTable::new(), SubsTable::new(), validation);
         thiz.parse_buffer(data, subset.as_deref(), name, 0)?;
         if thiz.validating {
-            thiz.check_no_duplicate_specs(name)?;
+            thiz.check_no_duplicate_specs(true, |_| name)?;
         }
         thiz.digest.update(data);
         thiz.digest.finalize();
@@ -1247,7 +1257,7 @@ impl LabelFile {
         let validating = validation.is_some();
         if paths.len() > MAX_SPEC_FILES {
             return Err(Error::invalid_data(
-                "LabelFile: more than 200 file_contexts paths",
+                "LabelFile: more than 254 file_contexts paths",
             ));
         }
         let prefix = subset;
@@ -1263,17 +1273,23 @@ impl LabelFile {
         // `thiz.paths` while loading.
         let mut thiz = Self::empty(Vec::new(), dist_subs, subs, validation);
 
-        // Base files, inputno 0..n in the given order. Equivalent to
-        // libselinux's file_context_init pass (one pass per
-        // SELABEL_OPT_PATH in AOSP's libselinux).
+        // Base files, inputno 0..n in the given order, as libselinux
+        // 3.12's `init` (one pass per SELABEL_OPT_PATH). Duplicates are
+        // checked in validating mode only, before the overlays are added.
+        // Linux follows 3.12 (1550c8aa): one check after every base file,
+        // within each file, so a later file may restate a spec. Android
+        // follows AOSP's libselinux: a check after each base file over
+        // every spec loaded so far.
         for (inputno, path) in paths.iter().enumerate() {
             thiz.process_file(path, prefix.as_deref(), &mut digest, inputno as u8)?;
-            // libselinux checks for duplicates in validating mode only,
-            // after each base file and before the overlays are added.
-            // The check covers every spec loaded so far.
+            #[cfg(target_os = "android")]
             if validating {
-                thiz.check_no_duplicate_specs(path)?;
+                thiz.check_no_duplicate_specs(false, |_| path)?;
             }
+        }
+        #[cfg(not(target_os = "android"))]
+        if validating {
+            thiz.check_no_duplicate_specs(true, |inputno| &paths[inputno])?;
         }
 
         // file_contexts.homedirs (inputno n) and file_contexts.local
@@ -1285,8 +1301,9 @@ impl LabelFile {
             let n = paths.len() as u8;
             // A missing overlay is fine; a present but broken one fails
             // the load, as libselinux's `status && errno != ENOENT`.
-            for (inputno, overlay) in (n..).zip(&overlays) {
-                thiz.process_optional_file(overlay, &mut digest, inputno, prefix.as_deref())?;
+            // `n + i` stays within `u8`: the check above keeps n ≤ 254.
+            for (i, overlay) in (0u8..).zip(&overlays) {
+                thiz.process_optional_file(overlay, &mut digest, n + i, prefix.as_deref())?;
             }
         }
 
@@ -2001,22 +2018,42 @@ impl LabelFile {
     /// patterns always land in the same node, so checking per pattern
     /// rather than per node changes nothing. Which pair is reported can
     /// differ from libselinux.
-    fn check_no_duplicate_specs(&self, path: &Path) -> Result<()> {
+    ///
+    /// With `per_input`, only specs of the same input count, as in
+    /// libselinux 3.12 (1550c8aa), where a later file may restate what an
+    /// earlier one says. Without it every pair counts, as AOSP's
+    /// libselinux checks after each file. The error names
+    /// `input_path(inputno)` for the input of the pair's earlier spec.
+    fn check_no_duplicate_specs<'p>(
+        &self,
+        per_input: bool,
+        input_path: impl Fn(usize) -> &'p Path,
+    ) -> Result<()> {
         use std::collections::HashMap;
 
+        /// A spec as the check sees it: pattern, input, kind, context.
+        type Spec<'a> = (&'a str, usize, FileKind, &'a str);
+        /// The first pair: pattern, the earlier spec's input, kind and
+        /// context, and the later spec's context.
+        type Pair<'a> = (&'a str, usize, FileKind, &'a str, &'a str);
+        /// Specs seen so far by (pattern, scope): input, kind, context.
+        type Seen<'a> = HashMap<(&'a str, usize), Vec<(usize, FileKind, &'a str)>>;
+
         fn first_duplicate<'a>(
-            specs: impl Iterator<Item = (&'a str, FileKind, &'a str)>,
-        ) -> Option<(&'a str, FileKind, &'a str, &'a str)> {
-            let mut seen: HashMap<&str, Vec<(FileKind, &str)>> = HashMap::new();
-            for (pattern, kind, ctx) in specs {
-                let earlier = seen.entry(pattern).or_default();
-                if let Some(&(k, c)) = earlier
+            per_input: bool,
+            specs: impl Iterator<Item = Spec<'a>>,
+        ) -> Option<Pair<'a>> {
+            let mut seen = Seen::new();
+            for (pattern, inputno, kind, ctx) in specs {
+                let scope = if per_input { inputno } else { 0 };
+                let earlier = seen.entry((pattern, scope)).or_default();
+                if let Some(&(i, k, c)) = earlier
                     .iter()
-                    .find(|(k, _)| *k == kind || *k == FileKind::All || kind == FileKind::All)
+                    .find(|(_, k, _)| *k == kind || *k == FileKind::All || kind == FileKind::All)
                 {
-                    return Some((pattern, k, c, ctx));
+                    return Some((pattern, i, k, c, ctx));
                 }
-                earlier.push((kind, ctx));
+                earlier.push((inputno, kind, ctx));
             }
             None
         }
@@ -2033,6 +2070,7 @@ impl LabelFile {
         let literals = nodes.iter().flat_map(|n| &n.literal_specs).map(|s| {
             (
                 s.literal_match.as_ref(),
+                s.inputno,
                 s.file_kind,
                 s.lookup_rec.ctx_raw.as_ref(),
             )
@@ -2040,19 +2078,21 @@ impl LabelFile {
         let regexes = nodes.iter().flat_map(|n| &n.regex_specs).map(|s| {
             (
                 s.regex_str.as_ref(),
+                s.inputno,
                 s.file_kind,
                 s.lookup_rec.ctx_raw.as_ref(),
             )
         });
         // Checked separately: a literal and a regex never duplicate
         // each other, even when the strings coincide.
-        let dup = first_duplicate(literals).or_else(|| first_duplicate(regexes));
+        let dup =
+            first_duplicate(per_input, literals).or_else(|| first_duplicate(per_input, regexes));
 
         match dup {
             None => Ok(()),
-            Some((spec, file_kind, first, second)) => {
+            Some((spec, inputno, file_kind, first, second)) => {
                 let err = Error::DuplicateSpec {
-                    path: path.to_owned(),
+                    path: input_path(inputno).to_owned(),
                     spec: spec.to_owned(),
                     file_kind,
                     first: first.to_owned(),
@@ -3074,9 +3114,11 @@ impl Inputs {
 /// is loaded is then decided within that directory, so a compiled file
 /// in a later root never stands in for the text in an earlier one.
 ///
-/// Given paths each bring their own sibling subs tables, as AOSP's
-/// libselinux reads them on non-Android builds, and are not searched.
-/// Neither needs SELinux to be enabled, as in libselinux.
+/// Given paths are not searched, and only the first one's sibling subs
+/// tables are read, as in libselinux 3.12 (1550c8aa); up to 3.11
+/// libselinux took one path, and rsguard read every path's tables, as
+/// AOSP's libselinux does on non-Android builds. Neither needs SELinux
+/// to be enabled, as in libselinux.
 ///
 /// [`PolicyRoot::resolve`]: crate::PolicyRoot::resolve
 #[cfg(not(target_os = "android"))]
@@ -3111,10 +3153,9 @@ fn resolve_default_paths_and_subs(
             subs,
         });
     }
-    for path in &paths {
-        subs_init(&with_suffix(path, "subs_dist"), digest, &mut dist_subs)?;
-        subs_init(&with_suffix(path, "subs"), digest, &mut subs)?;
-    }
+    // Only the first path's, as in libselinux 3.12 (1550c8aa).
+    subs_init(&with_suffix(&paths[0], "subs_dist"), digest, &mut dist_subs)?;
+    subs_init(&with_suffix(&paths[0], "subs"), digest, &mut subs)?;
     Ok(Inputs::of_paths(paths, dist_subs, subs))
 }
 
@@ -3949,7 +3990,7 @@ mod tests {
     // ---- validate(true): duplicate specs ---------------------------------
 
     fn duplicate_of(buf: &str) -> Option<(String, FileKind, String, String)> {
-        match label_from_text(buf).check_no_duplicate_specs(Path::new("<memory>")) {
+        match label_from_text(buf).check_no_duplicate_specs(true, |_| Path::new("<memory>")) {
             Ok(()) => None,
             Err(Error::DuplicateSpec {
                 spec,
