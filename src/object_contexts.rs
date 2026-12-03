@@ -33,9 +33,9 @@
 use std::ffi::{CStr, CString};
 use std::path::{Path, PathBuf};
 
-use crate::android_contexts::{read_regular, MEMORY_SOURCE};
+use crate::android_contexts::{read_opened_regular, read_regular, MEMORY_SOURCE};
 use crate::config::{FilePathIndex, PolicyRoot};
-use crate::errors::Result;
+use crate::errors::{Error, Result};
 
 macro_rules! object_kinds {
     (
@@ -307,7 +307,11 @@ macro_rules! object_contexts {
         }
 
         impl $name {
-            /// Load `path`, which must be a regular file.
+            /// Load `path`, which must be a regular file. `path` is
+            /// opened as given; unlike [`open_in`](Self::open_in), no
+            /// other configuration root is searched, where libselinux
+            /// 3.12 also searches for a `SELABEL_OPT_PATH` that lies
+            /// below the policy root.
             pub fn open<P: AsRef<Path>>(path: P) -> Result<Self> {
                 let path = path.as_ref();
                 let data = read_regular(path)?;
@@ -328,10 +332,20 @@ macro_rules! object_contexts {
 
             #[doc = concat!(
                 "[`open_default`](Self::open_default) below `root`, as `", $c_path,
-                "` gives it after `selinux_set_policy_root`.",
+                "` gives it after `selinux_set_policy_root`. The file is found ",
+                "through the configuration roots, as [`PolicyRoot::open`] finds it, ",
+                "and [`path`](Self::path) names the one opened.",
             )]
             pub fn open_in(root: &PolicyRoot) -> Result<Self> {
-                Self::open(root.path($index))
+                let path = root.path($index);
+                let (opened, file) = root
+                    .open_path(path)
+                    .map_err(|e| Error::from_io_path("open", path, e))?;
+                let data = read_opened_regular(file, &opened)?;
+                Ok(Self {
+                    specs: $parse(&data, &opened),
+                    path: Some(opened),
+                })
             }
 
             /// Parse one file's worth of lines held in memory.

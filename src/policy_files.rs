@@ -30,7 +30,6 @@
 //! absence.
 
 use std::io;
-use std::path::Path;
 use std::sync::{Arc, RwLock};
 
 use crate::config::{FilePathIndex, PolicyRoot};
@@ -74,19 +73,17 @@ pub(crate) fn invalidate_caches() {
     }
 }
 
-/// The bytes of `path`. ENOENT collapses to `Ok(None)` — the "policy
-/// ships no such file, treat as empty" fallback. Other IO errors
-/// propagate.
+/// The bytes of `root`'s file `idx`, found through the configuration
+/// roots as libselinux 3.12's `selinux_policy_fopen` finds it (see
+/// [`PolicyRoot::open`]). A file no root has collapses to `Ok(None)` —
+/// the "policy ships no such file, treat as empty" fallback. Other IO
+/// errors propagate.
 ///
 /// The readers below take the bytes apart as libselinux does (see
 /// [`crate::text`]): only a `\n` ends a line, so a `\r` before it stays
 /// part of the line, as after libselinux's newline strip.
-fn read_optional(path: &Path) -> Result<Option<Vec<u8>>> {
-    match std::fs::read(path) {
-        Ok(data) => Ok(Some(data)),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(Error::from_io_path("policy_files::read", path, e)),
-    }
+fn read_optional(root: &PolicyRoot, idx: FilePathIndex) -> Result<Option<Vec<u8>>> {
+    root.read_optional(root.path(idx))
 }
 
 /// Parse `customizable_types`: each line whole, as libselinux's
@@ -109,26 +106,32 @@ fn parse_securetty(data: &[u8]) -> Vec<String> {
         .collect()
 }
 
-fn customizable_list(path: &Path) -> Result<Arc<Vec<String>>> {
+fn customizable_list(root: &PolicyRoot) -> Result<Arc<Vec<String>>> {
     if let Ok(g) = caches().customizable.read() {
         if let Some(list) = g.as_ref() {
             return Ok(Arc::clone(list));
         }
     }
-    let list = Arc::new(read_optional(path)?.map_or_else(Vec::new, |d| parse_customizable(&d)));
+    let list = Arc::new(
+        read_optional(root, FilePathIndex::CustomizableTypes)?
+            .map_or_else(Vec::new, |d| parse_customizable(&d)),
+    );
     if let Ok(mut g) = caches().customizable.write() {
         *g = Some(Arc::clone(&list));
     }
     Ok(list)
 }
 
-fn securetty_list(path: &Path) -> Result<Arc<Vec<String>>> {
+fn securetty_list(root: &PolicyRoot) -> Result<Arc<Vec<String>>> {
     if let Ok(g) = caches().securetty.read() {
         if let Some(list) = g.as_ref() {
             return Ok(Arc::clone(list));
         }
     }
-    let list = Arc::new(read_optional(path)?.map_or_else(Vec::new, |d| parse_securetty(&d)));
+    let list = Arc::new(
+        read_optional(root, FilePathIndex::SecurettyTypes)?
+            .map_or_else(Vec::new, |d| parse_securetty(&d)),
+    );
     if let Ok(mut g) = caches().securetty.write() {
         *g = Some(Arc::clone(&list));
     }
@@ -150,12 +153,12 @@ pub(crate) fn is_customizable_type(type_name: &str) -> Result<bool> {
 /// once and kept until a policy load, as libselinux keeps its own;
 /// another root's is read on every call.
 pub(crate) fn customizable_types(root: &PolicyRoot) -> Result<Arc<Vec<String>>> {
-    let path = root.path(FilePathIndex::CustomizableTypes);
     if std::ptr::eq(root, PolicyRoot::system()) {
-        return customizable_list(path);
+        return customizable_list(root);
     }
     Ok(Arc::new(
-        read_optional(path)?.map_or_else(Vec::new, |d| parse_customizable(&d)),
+        read_optional(root, FilePathIndex::CustomizableTypes)?
+            .map_or_else(Vec::new, |d| parse_customizable(&d)),
     ))
 }
 
@@ -170,12 +173,12 @@ pub(crate) fn is_securetty_type(type_name: &str) -> Result<bool> {
 
 /// The `securetty_types` of `root`, kept like [`customizable_types`].
 pub(crate) fn securetty_types(root: &PolicyRoot) -> Result<Arc<Vec<String>>> {
-    let path = root.path(FilePathIndex::SecurettyTypes);
     if std::ptr::eq(root, PolicyRoot::system()) {
-        return securetty_list(path);
+        return securetty_list(root);
     }
     Ok(Arc::new(
-        read_optional(path)?.map_or_else(Vec::new, |d| parse_securetty(&d)),
+        read_optional(root, FilePathIndex::SecurettyTypes)?
+            .map_or_else(Vec::new, |d| parse_securetty(&d)),
     ))
 }
 
@@ -186,14 +189,19 @@ pub(crate) fn securetty_types(root: &PolicyRoot) -> Result<Arc<Vec<String>>> {
 ///
 /// Equivalent to libselinux's `get_default_type`.
 pub fn default_type_for_role(role: &str) -> Result<Option<String>> {
-    default_type_for_role_in(PolicyRoot::system().path(FilePathIndex::DefaultType), role)
+    default_type_for_role_in(PolicyRoot::system(), role)
 }
 
-pub(crate) fn default_type_for_role_in(path: &Path, role: &str) -> Result<Option<String>> {
-    let Some(data) = read_optional(path)? else {
-        return Ok(None);
-    };
-    for line in text::c_lines(&data) {
+pub(crate) fn default_type_for_role_in(root: &PolicyRoot, role: &str) -> Result<Option<String>> {
+    match read_optional(root, FilePathIndex::DefaultType)? {
+        Some(data) => find_default_type(&data, role),
+        None => Ok(None),
+    }
+}
+
+/// The type of the first `<role>:` line of a `default_type` file.
+fn find_default_type(data: &[u8], role: &str) -> Result<Option<String>> {
+    for line in text::c_lines(data) {
         // The rest of the first `<role>:` line, trailing blanks and all,
         // as `find_default_type` copies it.
         let start = text::trim_start(line);
@@ -214,17 +222,22 @@ pub(crate) fn default_type_for_role_in(path: &Path, role: &str) -> Result<Option
 /// Returns `Ok(None)` when the file is missing or no entry matches.
 /// Equivalent to libselinux's `matchmediacon`.
 pub fn context_for_media(media: &str) -> Result<Option<SecurityContext>> {
-    context_for_media_in(
-        PolicyRoot::system().path(FilePathIndex::MediaContexts),
-        media,
-    )
+    context_for_media_in(PolicyRoot::system(), media)
 }
 
-pub(crate) fn context_for_media_in(path: &Path, media: &str) -> Result<Option<SecurityContext>> {
-    let Some(data) = read_optional(path)? else {
-        return Ok(None);
-    };
-    for line in text::c_lines(&data) {
+pub(crate) fn context_for_media_in(
+    root: &PolicyRoot,
+    media: &str,
+) -> Result<Option<SecurityContext>> {
+    match read_optional(root, FilePathIndex::MediaContexts)? {
+        Some(data) => find_media_context(&data, media),
+        None => Ok(None),
+    }
+}
+
+/// The context of the first `<media>` line of a `media` file.
+fn find_media_context(data: &[u8], media: &str) -> Result<Option<SecurityContext>> {
+    for line in text::c_lines(data) {
         // The first token is the media name; a line with nothing after
         // it is skipped, as in `matchmediacon`.
         let (key, rest) = text::split_token(text::trim_start(line));
@@ -316,7 +329,7 @@ pub(crate) fn build_user_context(
 
 /// Process one file in the `get_ordered_context_list` algorithm.
 ///
-/// Scans `path` for the first line whose leading token matches
+/// Scans `data` for the first line whose leading token matches
 /// `<fromrole>:<fromtype>`, then for each remaining whitespace-
 /// separated partial context on that same line:
 /// 1. Builds the full context via [`build_user_context`].
@@ -324,23 +337,20 @@ pub(crate) fn build_user_context(
 /// 3. Validates it via `Selinux::check_context_raw` and appends on
 ///    success.
 ///
-/// Missing file → `Ok(())` (libselinux silently moves on). Other IO
-/// errors propagate. Each file's first match wins — subsequent lines
-/// in the same file are *not* inspected. Mirrors libselinux's
-/// `get_context_user` exactly.
+/// `data` is the file's bytes; the caller reads it, and a missing file
+/// is skipped as libselinux silently moves on. Each file's first match
+/// wins — subsequent lines in the same file are *not* inspected.
+/// Mirrors libselinux's `get_context_user` exactly.
 pub(crate) fn process_ordered_context_file(
-    path: &Path,
+    data: &[u8],
     fromrole: &str,
     fromtype: &str,
     fromlevel: Option<&str>,
     linux_user: &str,
     selinux: &crate::init::Selinux,
     reachable: &mut Vec<String>,
-) -> Result<()> {
-    let Some(data) = read_optional(path)? else {
-        return Ok(());
-    };
-    for line in text::c_lines(&data) {
+) {
+    for line in text::c_lines(data) {
         let Some(partials) = parse_context_line(line, fromrole, fromtype) else {
             continue;
         };
@@ -364,7 +374,6 @@ pub(crate) fn process_ordered_context_file(
         // contributes.
         break;
     }
-    Ok(())
 }
 
 /// libselinux's `get_failsafe_context`: `<user>:<first line of the
@@ -379,12 +388,15 @@ pub(crate) fn process_ordered_context_file(
 /// appended to a context without one) before the check, as libselinux
 /// 3.12's `get_failsafe_context` does (fb81f2f5).
 pub(crate) fn failsafe_context(
-    path: &Path,
+    root: &PolicyRoot,
     user: &str,
     level: Option<&str>,
     selinux: &crate::init::Selinux,
 ) -> Result<String> {
-    let data = std::fs::read(path).map_err(|e| Error::from_io_path("failsafe_context", path, e))?;
+    let path = root.path(FilePathIndex::FailsafeContext);
+    let data = root.read_optional(path)?.ok_or_else(|| {
+        Error::from_io_path("failsafe_context", path, io::ErrorKind::NotFound.into())
+    })?;
     let line = failsafe_line(&data)
         .ok_or_else(|| Error::invalid_data("failsafe_context: empty or not UTF-8"))?;
     let ctx = with_level(format!("{user}:{line}"), level)?;
@@ -426,6 +438,7 @@ fn failsafe_line(data: &[u8]) -> Option<&str> {
 mod tests {
     use super::*;
     use std::io::Write;
+    use std::path::Path;
 
     /// [`super::parse_context_line`] on a `&str` line, for the tests.
     fn parse_context_line<'a>(line: &'a str, role: &str, ty: &str) -> Option<Vec<&'a str>> {
@@ -454,6 +467,16 @@ mod tests {
         let mut f = std::fs::File::create(&path).expect("create fixture");
         f.write_all(contents.as_ref()).expect("write fixture");
         path
+    }
+
+    /// [`find_default_type`] on the bytes of `path`.
+    fn default_type_at(path: &Path, role: &str) -> Result<Option<String>> {
+        find_default_type(&std::fs::read(path).unwrap(), role)
+    }
+
+    /// [`find_media_context`] on the bytes of `path`.
+    fn media_context_at(path: &Path, media: &str) -> Result<Option<SecurityContext>> {
+        find_media_context(&std::fs::read(path).unwrap(), media)
     }
 
     /// A requested level replaces the failsafe range, or is appended to
@@ -507,11 +530,11 @@ mod tests {
             "default-type",
             "\n   \nuser_r:user_t\nstaff_r:staff_t\nuser_r:other_t\n",
         );
-        let v = default_type_for_role_in(&p, "user_r").unwrap();
+        let v = default_type_at(&p, "user_r").unwrap();
         assert_eq!(v.as_deref(), Some("user_t"));
-        let v = default_type_for_role_in(&p, "staff_r").unwrap();
+        let v = default_type_at(&p, "staff_r").unwrap();
         assert_eq!(v.as_deref(), Some("staff_t"));
-        let v = default_type_for_role_in(&p, "no_such_r").unwrap();
+        let v = default_type_at(&p, "no_such_r").unwrap();
         assert_eq!(v, None);
         let _ = std::fs::remove_file(&p);
     }
@@ -522,7 +545,7 @@ mod tests {
     #[test]
     fn default_type_for_role_keeps_a_cr_as_libselinux_does() {
         let p = write_fixture("default-type-crlf", "user_r:user_t\r\nstaff_r:staff_t\r\n");
-        let v = default_type_for_role_in(&p, "user_r").unwrap();
+        let v = default_type_at(&p, "user_r").unwrap();
         assert_eq!(v.as_deref(), Some("user_t\r"));
         let _ = std::fs::remove_file(&p);
     }
@@ -532,11 +555,11 @@ mod tests {
     #[test]
     fn default_type_for_role_reads_bytes() {
         let p = write_fixture("default-type-bytes", b"\xff_r:x_t\n\x0buser_r:user_t\n");
-        let v = default_type_for_role_in(&p, "user_r").unwrap();
+        let v = default_type_at(&p, "user_r").unwrap();
         assert_eq!(v.as_deref(), Some("user_t"));
         let _ = std::fs::remove_file(&p);
         let p = write_fixture("default-type-bad", b"user_r:\xff_t\n");
-        assert!(default_type_for_role_in(&p, "user_r").is_err());
+        assert!(default_type_at(&p, "user_r").is_err());
         let _ = std::fs::remove_file(&p);
     }
 
@@ -548,7 +571,7 @@ mod tests {
             "media-crlf",
             "cdrom    system_u:object_r:removable_t:s0\r\n",
         );
-        let v = context_for_media_in(&p, "cdrom").unwrap();
+        let v = media_context_at(&p, "cdrom").unwrap();
         assert_eq!(
             v.as_ref().map(SecurityContext::raw),
             Some("system_u:object_r:removable_t:s0\r"),
@@ -561,20 +584,20 @@ mod tests {
         let mut body = b"\xff x\n".to_vec();
         body.extend_from_slice("cd\u{3000}rom u:r:a_t\ncdrom\x0bu:r:b_t\0junk\n".as_bytes());
         let p = write_fixture("media-bytes", body);
-        let v = context_for_media_in(&p, "cdrom").unwrap();
+        let v = media_context_at(&p, "cdrom").unwrap();
         assert_eq!(v.as_ref().map(SecurityContext::raw), Some("u:r:b_t"));
-        let v = context_for_media_in(&p, "cd\u{3000}rom").unwrap();
+        let v = media_context_at(&p, "cd\u{3000}rom").unwrap();
         assert_eq!(v.as_ref().map(SecurityContext::raw), Some("u:r:a_t"));
         let _ = std::fs::remove_file(&p);
         let p = write_fixture("media-bad", b"cdrom u:r:\xff_t\n");
-        assert!(context_for_media_in(&p, "cdrom").is_err());
+        assert!(media_context_at(&p, "cdrom").is_err());
         let _ = std::fs::remove_file(&p);
     }
 
     #[test]
     fn default_type_for_role_missing_file_is_none() {
-        let v =
-            default_type_for_role_in(Path::new("/nonexistent/rsguard/default_type"), "x").unwrap();
+        let root = PolicyRoot::at("/nonexistent/rsguard/targeted").unwrap();
+        let v = default_type_for_role_in(&root, "x").unwrap();
         assert_eq!(v, None);
     }
 
@@ -586,25 +609,25 @@ mod tests {
              cdrom    system_u:object_r:removable_t:s0\n\
              floppy   system_u:object_r:removable_t\n",
         );
-        let v = context_for_media_in(&p, "cdrom").unwrap();
+        let v = media_context_at(&p, "cdrom").unwrap();
         assert_eq!(
             v.as_ref().map(SecurityContext::raw),
             Some("system_u:object_r:removable_t:s0"),
         );
-        let v = context_for_media_in(&p, "floppy").unwrap();
+        let v = media_context_at(&p, "floppy").unwrap();
         assert_eq!(
             v.as_ref().map(SecurityContext::raw),
             Some("system_u:object_r:removable_t"),
         );
-        let v = context_for_media_in(&p, "dvd").unwrap();
+        let v = media_context_at(&p, "dvd").unwrap();
         assert!(v.is_none());
         let _ = std::fs::remove_file(&p);
     }
 
     #[test]
     fn context_for_media_missing_file_is_none() {
-        let v =
-            context_for_media_in(Path::new("/nonexistent/rsguard/media_context"), "cdrom").unwrap();
+        let root = PolicyRoot::at("/nonexistent/rsguard/targeted").unwrap();
+        let v = context_for_media_in(&root, "cdrom").unwrap();
         assert!(v.is_none());
     }
 
