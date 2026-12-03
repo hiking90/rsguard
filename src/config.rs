@@ -310,6 +310,14 @@ impl PolicyRoot {
         Ok(Some(data))
     }
 
+    /// [`dir`](Self::dir), then each fallback root, in search order:
+    /// libselinux's `selinux_policy_roots`.
+    #[cfg(not(target_os = "android"))]
+    pub(crate) fn roots(&self) -> impl Iterator<Item = &Path> {
+        std::iter::once(self.policy_root.as_path())
+            .chain(self.fallback_roots.iter().map(PathBuf::as_path))
+    }
+
     /// `path` below each fallback root, in order, when it lies below
     /// [`dir`](Self::dir); nothing otherwise. libselinux's
     /// `selinux_policy_remap` compares strings and requires a `/` or the

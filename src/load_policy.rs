@@ -3,7 +3,7 @@
 
 //! Loading the installed policy: libselinux's `selinux_mkload_policy`
 //! ([`Selinux::load_policy_file`](crate::Selinux::load_policy_file)) and
-//! `selinux_init_load_policy` ([`init_load_policy`]), as in 3.11.
+//! `selinux_init_load_policy` ([`init_load_policy`]), as in 3.12.
 //!
 //! Neither converts a policy to an older version. libselinux does that
 //! through libsepol when the installed `policy.<N>` is newer than the
@@ -72,65 +72,116 @@ fn versioned(base: &Path, vers: u32) -> PathBuf {
     PathBuf::from(path)
 }
 
+/// `<root>/policy/policy`, the base of the versioned policy files.
+fn policy_base(root: &Path) -> PathBuf {
+    root.join("policy").join("policy")
+}
+
 /// Open the policy file `selinux_mkload_policy` would load for a kernel
-/// that takes at most `kernvers`: `<root>/policy/policy.<vers>` from
-/// `kernvers` down to [`DEFAULT_POLICY_VERSION`], going on only past
-/// files that do not exist.
+/// that takes at most `kernvers`, as libselinux 3.12 searches for it
+/// (80b47173, 88871139): for each version from `kernvers` down to
+/// [`DEFAULT_POLICY_VERSION`], `<root>/policy/policy.<vers>` in each
+/// configuration root in turn. So a file in `/etc/selinux` wins over
+/// one of the same version in `/usr/lib/selinux`, and a newer one in
+/// `/usr/lib/selinux` wins over an older one in `/etc/selinux`.
+///
+/// A missing file is passed over, and so is an unreadable one
+/// (`EACCES`), with a warning; any other error ends the search. When
+/// nothing opens, the error is that of the last file tried, as
+/// libselinux keeps the last `open`'s `errno`: `EACCES` naming it if it
+/// was unreadable, else `ENOENT`. Unlike [`PolicyRoot::open`], an
+/// unreadable file tried earlier does not turn the error into `EACCES`.
 pub(crate) fn find_policy_file(root: &PolicyRoot, kernvers: u32) -> Result<(PathBuf, fs::File)> {
-    let base = root.paths().binary_policy();
-    let mut vers = kernvers;
-    loop {
-        let path = versioned(base, vers);
-        match fs::File::open(&path) {
-            Ok(file) => return Ok((path, file)),
-            Err(e) if e.kind() == io::ErrorKind::NotFound && vers > DEFAULT_POLICY_VERSION => {
-                vers -= 1;
-            }
-            Err(e) => {
-                log::error!(
-                    "SELinux:  Could not open policy file <= {}:  {e}",
-                    versioned(base, kernvers).display()
-                );
-                if e.kind() != io::ErrorKind::NotFound {
+    let mut last_refused: Option<(PathBuf, io::Error)> = None;
+    let mut skipped_unreadable = false;
+    for vers in (DEFAULT_POLICY_VERSION..=kernvers).rev() {
+        for dir in root.roots() {
+            let path = versioned(&policy_base(dir), vers);
+            match fs::File::open(&path) {
+                Ok(file) => return Ok((path, file)),
+                Err(e) if !crate::config::passes_to_next_root(&e) => {
+                    log::error!(
+                        "SELinux:  Could not open policy file <= {}:  {e}",
+                        versioned(root.paths().binary_policy(), kernvers).display()
+                    );
                     return Err(Error::from_io_path("open", path, e));
                 }
-                let (path, message) = match newest_policy_above(base, kernvers) {
-                    Some(newer) => (
-                        versioned(base, newer),
-                        format!(
-                            "only this newer policy is installed; the kernel takes at most \
-                             version {kernvers}, and rsguard does not convert policies to an \
-                             older version"
-                        ),
-                    ),
-                    None => (
-                        versioned(base, kernvers),
-                        format!("no policy file at this version or below, down to {vers}"),
-                    ),
-                };
-                return Err(Error::from_io_path(
-                    "open",
-                    path,
-                    io::Error::new(io::ErrorKind::NotFound, message),
-                ));
+                Err(e) if e.kind() == io::ErrorKind::NotFound => last_refused = None,
+                Err(e) => {
+                    log::warn!(
+                        "SELinux: Skipping unreadable policy file {}: {e}",
+                        path.display()
+                    );
+                    last_refused = Some((path, e));
+                    skipped_unreadable = true;
+                }
             }
         }
     }
+    let base = root.paths().binary_policy();
+    log::error!(
+        "SELinux:  Could not open policy file <= {}:  no readable file",
+        versioned(base, kernvers).display()
+    );
+    if let Some((path, e)) = last_refused {
+        return Err(Error::from_io_path("open", path, e));
+    }
+    let newer = newest_policy_above(root, kernvers);
+    let (path, message) = match newer {
+        // An unreadable file at a version the kernel takes was skipped:
+        // the permissions, not the version, kept it from loading.
+        _ if skipped_unreadable => (
+            versioned(base, kernvers),
+            "no readable policy file at this version or below; unreadable \
+             files were skipped (see the warnings)"
+                .to_owned(),
+        ),
+        Some(newer) => (
+            newer,
+            format!(
+                "only this newer policy is installed; the kernel takes at most \
+                 version {kernvers}, and rsguard does not convert policies to an \
+                 older version"
+            ),
+        ),
+        None => (
+            versioned(base, kernvers),
+            format!(
+                "no policy file at this version or below, down to \
+                 {DEFAULT_POLICY_VERSION}, in any configuration root"
+            ),
+        ),
+    };
+    Err(Error::from_io_path(
+        "open",
+        path,
+        io::Error::new(io::ErrorKind::NotFound, message),
+    ))
 }
 
-/// The highest `N > kernvers` with a `<base>.<N>` file, for the error
-/// when only policies newer than the kernel takes are installed.
-fn newest_policy_above(base: &Path, kernvers: u32) -> Option<u32> {
-    let dir = base.parent()?;
-    let prefix = format!("{}.", base.file_name()?.to_str()?);
-    fs::read_dir(dir)
-        .ok()?
-        .filter_map(|entry| {
-            let name = entry.ok()?.file_name();
-            name.to_str()?.strip_prefix(&prefix)?.parse::<u32>().ok()
-        })
-        .filter(|&vers| vers > kernvers)
-        .max()
+/// The policy file with the highest `N > kernvers` in any configuration
+/// root (the first root holding that version), for the error when only
+/// policies newer than the kernel takes are installed.
+fn newest_policy_above(root: &PolicyRoot, kernvers: u32) -> Option<PathBuf> {
+    let newest_in = |dir: &Path| -> Option<u32> {
+        fs::read_dir(dir.join("policy"))
+            .ok()?
+            .filter_map(|entry| {
+                let name = entry.ok()?.file_name();
+                name.to_str()?.strip_prefix("policy.")?.parse::<u32>().ok()
+            })
+            .filter(|&vers| vers > kernvers)
+            .max()
+    };
+    let mut best: Option<(u32, &Path)> = None;
+    for dir in root.roots() {
+        if let Some(vers) = newest_in(dir) {
+            if best.is_none_or(|(v, _)| vers > v) {
+                best = Some((vers, dir));
+            }
+        }
+    }
+    best.map(|(vers, dir)| versioned(&policy_base(dir), vers))
 }
 
 /// `selinux_mkload_policy` on the selinuxfs at `mount`: load the file
@@ -301,7 +352,7 @@ fn mount_selinuxfs() -> std::result::Result<(), Errno> {
 }
 
 /// Mount selinuxfs, set the kernel's mode and load the installed
-/// policy, as libselinux 3.11's `selinux_init_load_policy` does for an
+/// policy, as libselinux 3.12's `selinux_init_load_policy` does for an
 /// init process.
 ///
 /// In order:
@@ -553,18 +604,96 @@ mod tests {
         assert_eq!(found(&root, 20), "policy.15");
     }
 
-    /// An error other than a missing file stops the search, as in 3.11.
+    /// An unreadable policy is passed over, as in 3.12 (cf632d54). When
+    /// nothing opens, the error is the last file's, as libselinux keeps
+    /// the last `errno`: a missing `policy.15` after unreadable newer
+    /// files gives `ENOENT`, an unreadable `policy.15` gives `EACCES`.
     #[test]
-    fn an_unreadable_policy_stops_the_search() {
+    fn an_unreadable_policy_is_passed_over() {
         if rustix::process::geteuid().is_root() {
-            eprintln!("SKIP an_unreadable_policy_stops_the_search: root reads any file");
+            eprintln!("SKIP an_unreadable_policy_is_passed_over: root reads any file");
             return;
         }
         use std::os::unix::fs::PermissionsExt as _;
         let (dir, root) = policy_dir(&["policy.31", "policy.33"]);
-        let newer = dir.path().join("targeted/policy/policy.33");
-        fs::set_permissions(&newer, fs::Permissions::from_mode(0o000)).unwrap();
+        let policy = dir.path().join("targeted/policy");
+        let unreadable = |name: &str| {
+            fs::set_permissions(policy.join(name), fs::Permissions::from_mode(0o000)).unwrap()
+        };
+        unreadable("policy.33");
+        assert_eq!(found(&root, 33), "policy.31");
+        unreadable("policy.31");
+        // A newer policy beside them does not turn the error into "only
+        // a newer policy": the skipped files are the cause.
+        fs::write(policy.join("policy.35"), "").unwrap();
+        let err = find_policy_file(&root, 33).err().unwrap();
+        assert_ne!(err.errno(), Some(Errno::ACCESS), "{err}");
+        let msg = err.to_string();
+        assert!(msg.contains("policy.33"), "{msg}");
+        assert!(msg.contains("unreadable files were skipped"), "{msg}");
+
+        fs::write(policy.join("policy.15"), "").unwrap();
+        unreadable("policy.15");
         let err = find_policy_file(&root, 33).err().unwrap();
         assert_eq!(err.errno(), Some(Errno::ACCESS), "{err}");
+        assert!(err.to_string().contains("policy.15"), "{err}");
+    }
+
+    /// An error other than a missing or unreadable file stops the search:
+    /// `etc`'s `policy` is a file (`ENOTDIR`), and the readable
+    /// `policy.31` in `usr/lib` is not reached.
+    #[test]
+    fn other_errors_stop_the_search() {
+        let (dir, _) = policy_dir(&[]);
+        let etc = dir.path().join("etc/selinux/targeted");
+        let usr = dir.path().join("usr/lib/selinux/targeted/policy");
+        fs::create_dir_all(&etc).unwrap();
+        fs::create_dir_all(&usr).unwrap();
+        fs::write(etc.join("policy"), "not a directory").unwrap();
+        fs::write(usr.join("policy.31"), "").unwrap();
+        let root = PolicyRoot::under(dir.path());
+        let err = find_policy_file(&root, 33).err().unwrap();
+        assert_eq!(err.errno(), Some(Errno::NOTDIR), "{err}");
+    }
+
+    /// For each version every root is tried before the next lower
+    /// version: `/etc` wins at the same version, a newer `/usr/lib` wins
+    /// over an older `/etc` (80b47173).
+    #[test]
+    fn each_version_is_tried_in_every_root_first() {
+        let (dir, _) = policy_dir(&[]);
+        let etc = dir.path().join("etc/selinux/targeted/policy");
+        let usr = dir.path().join("usr/lib/selinux/targeted/policy");
+        fs::create_dir_all(&etc).unwrap();
+        fs::create_dir_all(&usr).unwrap();
+        let root = PolicyRoot::under(dir.path());
+        let loaded = |kernvers| {
+            let (path, _) = find_policy_file(&root, kernvers).unwrap();
+            path.strip_prefix(dir.path()).unwrap().to_owned()
+        };
+
+        fs::write(etc.join("policy.31"), "").unwrap();
+        fs::write(usr.join("policy.31"), "").unwrap();
+        assert_eq!(
+            loaded(33),
+            Path::new("etc/selinux/targeted/policy/policy.31")
+        );
+        fs::write(usr.join("policy.33"), "").unwrap();
+        assert_eq!(
+            loaded(33),
+            Path::new("usr/lib/selinux/targeted/policy/policy.33")
+        );
+        assert_eq!(
+            loaded(32),
+            Path::new("etc/selinux/targeted/policy/policy.31")
+        );
+
+        // A policy newer than the kernel takes is named wherever it is.
+        fs::write(usr.join("policy.35"), "").unwrap();
+        let err = find_policy_file(&root, 30).err().unwrap().to_string();
+        assert!(
+            err.contains("usr/lib/selinux/targeted/policy/policy.35"),
+            "{err}"
+        );
     }
 }

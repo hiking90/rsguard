@@ -237,11 +237,17 @@ impl Selinux {
     }
 
     /// Load the installed policy of `root` and return the file loaded.
-    /// Equivalent to libselinux 3.11's `selinux_mkload_policy`.
+    /// Equivalent to libselinux 3.12's `selinux_mkload_policy`.
     ///
-    /// The file is `<root>/policy/policy.<N>` for the highest `N` from
-    /// the kernel's `policyvers` down to 15; the search goes on only
-    /// past files that do not exist. The kernel carries the current
+    /// The file is `policy/policy.<N>` for the highest `N` from the
+    /// kernel's `policyvers` down to 15, in the first configuration
+    /// root that has it: `root`'s [`dir`](crate::PolicyRoot::dir), then,
+    /// for a root from [`system`](crate::PolicyRoot::system) or
+    /// [`under`](crate::PolicyRoot::under), `<sysroot>/usr/lib/selinux/<type>`
+    /// (see [`PolicyRoot`](crate::PolicyRoot)); a root from
+    /// [`at`](crate::PolicyRoot::at) has no other. The search passes over
+    /// files that are missing or unreadable (`EACCES`) and stops at any
+    /// other error. The kernel carries the current
     /// boolean values over, so nothing like the unused `preservebools`
     /// argument of libselinux is needed.
     ///
