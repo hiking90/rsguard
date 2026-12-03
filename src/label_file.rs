@@ -505,12 +505,12 @@ pub struct LabelFile {
     /// Base `file_contexts` files, in load order; empty for a
     /// [`LabelFile::from_bytes`] load. Exposed via `paths()`.
     paths: Vec<PathBuf>,
-    /// Distribution substitutions (`file_contexts.subs_dist`).
-    /// Internal — `subs.rs`-equivalent lookup is performed inside
-    /// `apply_subs`.
-    pub(crate) dist_subs: Vec<(PathBuf, PathBuf)>,
-    /// Local substitutions (`file_contexts.subs`). Same caveat.
-    pub(crate) subs: Vec<(PathBuf, PathBuf)>,
+    /// Distribution substitutions (`file_contexts.subs_dist`), applied
+    /// by `apply_subs`.
+    dist_subs: SubsTable,
+    /// Local substitutions (`file_contexts.subs`), applied by
+    /// `apply_subs` before `dist_subs`.
+    subs: SubsTable,
 
     /// Root of the spec tree. `SpecNode` is intentionally private;
     /// callers should drive lookups through `Backend` methods.
@@ -2261,9 +2261,9 @@ impl LabelFile {
 }
 
 impl LabelFile {
-    /// Apply the loaded `subs` / `subs_dist` aliases to `key`. The substitution
-    /// rule is a literal prefix swap — if a rule says `src dst` then any key
-    /// of the form `src` or `src/...` is rewritten with `dst` in front.
+    /// Apply the loaded `subs` / `subs_dist` aliases to `key`: the first
+    /// entry that applies ([`Sub::matched_len`]) replaces the start of
+    /// the key with its destination.
     ///
     /// As libselinux's `selabel_sub_key`: `subs` is applied first, then
     /// `subs_dist` to that result (or to the key when `subs` has no
@@ -2271,25 +2271,10 @@ impl LabelFile {
     /// `parse_subs` for the order. A `/` destination does not double
     /// the slash that follows the source.
     fn apply_subs<'a>(&self, key: &'a [u8]) -> Cow<'a, [u8]> {
-        fn try_one(key: &[u8], table: &[(PathBuf, PathBuf)]) -> Option<Vec<u8>> {
-            for (src, dst) in table {
-                let src_b = src.as_os_str().as_bytes();
-                let dst_b = dst.as_os_str().as_bytes();
-                if let Some(rest) = key.strip_prefix(src_b) {
-                    if rest.is_empty() || rest.starts_with(b"/") {
-                        let rest = if dst_b == b"/" {
-                            rest.strip_prefix(b"/").unwrap_or(rest)
-                        } else {
-                            rest
-                        };
-                        let mut out = Vec::with_capacity(dst_b.len() + rest.len());
-                        out.extend_from_slice(dst_b);
-                        out.extend_from_slice(rest);
-                        return Some(out);
-                    }
-                }
-            }
-            None
+        fn try_one(key: &[u8], table: &[Sub]) -> Option<Vec<u8>> {
+            table
+                .iter()
+                .find_map(|sub| sub.matched_len(key).map(|len| sub.replace(key, len)))
         }
 
         match try_one(key, &self.subs) {
@@ -3066,10 +3051,115 @@ impl LabelFile {
     }
 }
 
-/// One entry in a `file_contexts.subs` / `file_contexts.subs_dist`
-/// table: `(prefix, replacement)`. Matches the shape stored on
-/// [`LabelFile::dist_subs`] and [`LabelFile::subs`].
-type SubsTable = Vec<(PathBuf, PathBuf)>;
+/// One entry of a `file_contexts.subs` / `file_contexts.subs_dist`
+/// table, as libselinux 3.12's `struct selabel_sub`: a key starting
+/// with `src` has that start replaced by `dst`. Paths are bytes.
+///
+/// A `*` in `src` is a whole path component and stands for one
+/// non-empty component of the key (3340da21).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Sub {
+    src: Vec<u8>,
+    dst: Vec<u8>,
+    /// Length of the literal start of `src`, before its first `*`; all
+    /// of `src` when it has none.
+    plen: usize,
+}
+
+impl Sub {
+    /// The entry `src dst`, or `None` when a `*` in `src` is only part
+    /// of a component, which libselinux 3.12 rejects.
+    #[cfg_attr(all(target_os = "android", not(test)), allow(dead_code))]
+    fn new(src: &[u8], dst: &[u8]) -> Option<Sub> {
+        let mut plen = src.len();
+        for (j, &b) in src.iter().enumerate() {
+            if b != b'*' {
+                continue;
+            }
+            let starts = j == 0 || src[j - 1] == b'/';
+            let ends = matches!(src.get(j + 1), None | Some(b'/'));
+            if !(starts && ends) {
+                return None;
+            }
+            plen = plen.min(j);
+        }
+        Some(Sub {
+            src: src.to_vec(),
+            dst: dst.to_vec(),
+            plen,
+        })
+    }
+
+    fn has_wild(&self) -> bool {
+        self.plen < self.src.len()
+    }
+
+    /// How many leading bytes of `key` this entry replaces, or `None`
+    /// when it does not apply: libselinux 3.12's prefix test in
+    /// `selabel_apply_subs`, and `selabel_sub_match_wild` for an entry
+    /// with a `*`.
+    ///
+    /// Without a `*`, `key` must be `src` or continue it with `/`. With
+    /// one, each `*` consumes one non-empty component of `key`; a `src`
+    /// ending in `*` applies only when `key` goes on with `/`, so
+    /// `/var/lib/extensions/*` applies to `/var/lib/extensions/foo/usr`
+    /// but not to `/var/lib/extensions/foo`.
+    fn matched_len(&self, key: &[u8]) -> Option<usize> {
+        if !key.starts_with(&self.src[..self.plen]) {
+            return None;
+        }
+        if !self.has_wild() {
+            return matches!(key.get(self.plen), None | Some(b'/')).then_some(self.plen);
+        }
+        let src = &self.src;
+        let (mut p, mut i) = (self.plen, self.plen);
+        let mut trailing_wild = false;
+        while p < src.len() {
+            let whole_component =
+                (p == 0 || src[p - 1] == b'/') && matches!(src.get(p + 1), None | Some(b'/'));
+            if src[p] == b'*' && whole_component {
+                if matches!(key.get(i), None | Some(b'/')) {
+                    return None;
+                }
+                while matches!(key.get(i), Some(&b) if b != b'/') {
+                    i += 1;
+                }
+                trailing_wild = p + 1 == src.len();
+                p += 1;
+            } else if key.get(i) == Some(&src[p]) {
+                trailing_wild = false;
+                p += 1;
+                i += 1;
+            } else {
+                return None;
+            }
+        }
+        let applies = match key.get(i) {
+            Some(b'/') => true,
+            None => !trailing_wild,
+            Some(_) => false,
+        };
+        applies.then_some(i)
+    }
+
+    /// `key` with its first `len` bytes replaced by `dst`; a `/`
+    /// destination does not double the slash that follows.
+    fn replace(&self, key: &[u8], len: usize) -> Vec<u8> {
+        let mut rest = &key[len..];
+        if self.dst == b"/" {
+            rest = rest.strip_prefix(b"/").unwrap_or(rest);
+        }
+        let mut out = Vec::with_capacity(self.dst.len() + rest.len());
+        out.extend_from_slice(&self.dst);
+        out.extend_from_slice(rest);
+        out
+    }
+}
+
+/// A `file_contexts.subs` / `file_contexts.subs_dist` table, in the
+/// order its entries are tried. Stored on [`LabelFile::dist_subs`] and
+/// [`LabelFile::subs`].
+type SubsTable = Vec<Sub>;
 
 /// The inputs of a load, as [`resolve_default_paths_and_subs`] settles
 /// them.
@@ -3184,7 +3274,7 @@ fn resolve_default_paths_and_subs(
 }
 
 #[cfg(not(target_os = "android"))]
-fn subs_init(path: &Path, digest: &mut Digest, subs: &mut Vec<(PathBuf, PathBuf)>) -> Result<()> {
+fn subs_init(path: &Path, digest: &mut Digest, subs: &mut SubsTable) -> Result<()> {
     let mut cfg = match File::open(path) {
         Ok(cfg) => cfg,
         Err(e) => {
@@ -3200,16 +3290,20 @@ fn subs_init(path: &Path, digest: &mut Digest, subs: &mut Vec<(PathBuf, PathBuf)
     cfg.read_to_end(&mut buffer)
         .map_err(|e| Error::from_io_path("subs_init::cfg.read_to_end", path, e))?;
 
-    parse_subs(&buffer, subs);
+    parse_subs(&buffer, path, subs)?;
     digest.add_specific(&buffer, path);
 
     Ok(())
 }
 
-/// Append the aliases of one `.subs` file, as libselinux 3.11's
+/// Append the aliases of one `.subs` file, as libselinux 3.12's
 /// `selabel_subs_init` reads them: skip leading whitespace and lines
 /// starting with `#`, take the first two tokens, ignore the rest, skip
 /// a line with fewer than two. Paths are kept as bytes.
+///
+/// A source with a `*` that is not a whole path component fails the
+/// file with `EINVAL`, and with it the load, as in 3.12 (3340da21); 3.11
+/// compared `*` as a plain byte. Nothing of the file is added then.
 ///
 /// The file's aliases are appended last line first, as libselinux
 /// stores them ("LIFO order for backward compatibility"), so when two
@@ -3219,7 +3313,7 @@ fn subs_init(path: &Path, digest: &mut Digest, subs: &mut Vec<(PathBuf, PathBuf)
 /// libselinux reads with a 1024-byte `fgets` buffer, so it splits a
 /// longer line into several; rsguard reads each line whole.
 #[cfg(not(target_os = "android"))]
-fn parse_subs(buffer: &[u8], subs: &mut Vec<(PathBuf, PathBuf)>) {
+fn parse_subs(buffer: &[u8], path: &Path, subs: &mut SubsTable) -> Result<()> {
     // C `isspace` in the C locale; `u8::is_ascii_whitespace` leaves
     // out `\v`.
     let is_space = |b: &u8| matches!(b, b' ' | b'\t'..=b'\r');
@@ -3233,12 +3327,23 @@ fn parse_subs(buffer: &[u8], subs: &mut Vec<(PathBuf, PathBuf)>) {
             continue;
         }
         let Some(dst) = tokens.next() else { continue };
-        subs.push((
-            PathBuf::from(OsStr::from_bytes(src)),
-            PathBuf::from(OsStr::from_bytes(dst)),
-        ));
+        let Some(sub) = Sub::new(src, dst) else {
+            log::error!(
+                "{}: '*' in substitution source '{}' is not a whole path component",
+                path.display(),
+                String::from_utf8_lossy(src)
+            );
+            subs.truncate(first);
+            return Err(Error::from_io_path(
+                "subs_init",
+                path,
+                std::io::Error::from_raw_os_error(rustix::io::Errno::INVAL.raw_os_error()),
+            ));
+        };
+        subs.push(sub);
     }
     subs[first..].reverse();
+    Ok(())
 }
 
 /// The first three fields of a text `file_contexts` line, as
@@ -4327,11 +4432,65 @@ mod tests {
         assert_eq!(rec.raw(), "system_u:object_r:local_t:s0");
     }
 
+    /// The subs entry `src dst`.
+    fn sub(src: &str, dst: &str) -> Sub {
+        Sub::new(src.as_bytes(), dst.as_bytes()).unwrap()
+    }
+
+    /// A `*` stands for one non-empty component, as libselinux 3.12's
+    /// `selabel_sub_match_wild`; one that is not a whole component is
+    /// refused (3340da21).
+    #[test]
+    fn subs_wildcards_match_one_component() {
+        for bad in ["/foo*", "/*x", "/a/b*c/d", "*x"] {
+            assert_eq!(Sub::new(bad.as_bytes(), b"/x"), None, "{bad}");
+        }
+        let apply = |src: &str, key: &str| {
+            let s = sub(src, "/dst");
+            s.matched_len(key.as_bytes())
+                .map(|len| String::from_utf8(s.replace(key.as_bytes(), len)).unwrap())
+        };
+        let ext = "/var/lib/extensions/*";
+        assert_eq!(sub(ext, "/").plen, ext.len() - 1);
+        assert_eq!(
+            apply(ext, "/var/lib/extensions/foo/usr/bin").as_deref(),
+            Some("/dst/usr/bin")
+        );
+        // A trailing `*` needs the key to go on with `/`.
+        assert_eq!(apply(ext, "/var/lib/extensions/foo"), None);
+        assert_eq!(apply(ext, "/var/lib/extensions/"), None);
+        assert_eq!(apply(ext, "/var/lib/extensions"), None);
+        // A `*` inside the source.
+        let mid = "/srv/*/www";
+        assert_eq!(apply(mid, "/srv/a/www").as_deref(), Some("/dst"));
+        assert_eq!(apply(mid, "/srv/a/www/x").as_deref(), Some("/dst/x"));
+        assert_eq!(apply(mid, "/srv/a/b/www"), None);
+        assert_eq!(apply(mid, "/srv//www"), None);
+        assert_eq!(apply(mid, "/srv/a/wwwx"), None);
+        // Two of them, and one at the start.
+        assert_eq!(apply("/*/*", "/a/b/c").as_deref(), Some("/dst/c"));
+        assert_eq!(apply("/*/*", "/a"), None);
+        assert_eq!(apply("*", "/a"), None);
+        // Without a `*`, the prefix test of 3.11.
+        assert_eq!(apply("/a", "/a/b").as_deref(), Some("/dst/b"));
+        assert_eq!(apply("/a", "/ab"), None);
+    }
+
+    /// A subs file with a `*` that is not a whole component fails the
+    /// load, and adds nothing.
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn a_partial_wildcard_fails_the_subs_file() {
+        let mut subs = vec![sub("/kept", "/x")];
+        let err = parse_subs(b"/a /b\n/c* /d\n", Path::new("f.subs"), &mut subs).unwrap_err();
+        assert_eq!(err.errno(), Some(rustix::io::Errno::INVAL), "{err}");
+        assert_eq!(subs, [sub("/kept", "/x")]);
+    }
+
     #[test]
     fn subs_alias_rewrites_path() {
         let mut lf = label_from_text("/var/log/.*\tsystem_u:object_r:log_t:s0\n");
-        lf.subs
-            .push((PathBuf::from("/logs"), PathBuf::from("/var/log")));
+        lf.subs.push(sub("/logs", "/var/log"));
         let rec = lf.lookup("/logs/messages", 0).unwrap();
         assert_eq!(rec.raw(), "system_u:object_r:log_t:s0");
     }
@@ -4349,10 +4508,10 @@ mod tests {
             /l\xffgs /var/log\n\
             /last /e";
         let mut subs = Vec::new();
-        parse_subs(file, &mut subs);
+        parse_subs(file, Path::new("<memory>"), &mut subs).unwrap();
         let got: Vec<(&[u8], &[u8])> = subs
             .iter()
-            .map(|(s, d)| (s.as_os_str().as_bytes(), d.as_os_str().as_bytes()))
+            .map(|s| (s.src.as_slice(), s.dst.as_slice()))
             .collect();
         // Last line first, as libselinux stores them.
         let want: [(&[u8], &[u8]); 4] = [
@@ -4396,10 +4555,9 @@ mod tests {
              /etc/passwd\tsystem_u:object_r:passwd_t:s0\n\
              /var/log(/.*)?\tsystem_u:object_r:log_t:s0\n",
         );
-        lf.subs.push((PathBuf::from("/root"), PathBuf::from("/")));
-        lf.subs.push((PathBuf::from("/a"), PathBuf::from("/b")));
-        lf.dist_subs
-            .push((PathBuf::from("/b"), PathBuf::from("/var/log")));
+        lf.subs.push(sub("/root", "/"));
+        lf.subs.push(sub("/a", "/b"));
+        lf.dist_subs.push(sub("/b", "/var/log"));
         let raw = |key: &str| lf.lookup(key, 0).unwrap().raw().to_owned();
         assert_eq!(raw("/root/etc/passwd"), "system_u:object_r:passwd_t:s0");
         assert_eq!(raw("/a/x"), "system_u:object_r:log_t:s0");
@@ -4434,10 +4592,7 @@ mod tests {
     fn non_utf8_subs_entry_is_applied() {
         use std::os::unix::ffi::OsStrExt;
         let mut lf = label_from_text("/var/log/.*\tsystem_u:object_r:log_t:s0\n");
-        lf.subs.push((
-            PathBuf::from(OsStr::from_bytes(b"/l\xffgs")),
-            PathBuf::from("/var/log"),
-        ));
+        lf.subs.push(Sub::new(b"/l\xffgs", b"/var/log").unwrap());
         let rec = lf.lookup(OsStr::from_bytes(b"/l\xffgs/x"), 0).unwrap();
         assert_eq!(rec.raw(), "system_u:object_r:log_t:s0");
     }
