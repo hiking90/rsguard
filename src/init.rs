@@ -3,15 +3,14 @@
 
 //! SELinux mount discovery and crate-wide [`Selinux`] singleton.
 //!
-//! [`Selinux::as_self()`] locates the `selinuxfs` mount (`/sys/fs/selinux`,
-//! `/selinux`, or whatever `/proc/mounts` advertises) once per process,
+//! [`Selinux::as_self()`] checks for the `selinuxfs` mount at
+//! `/sys/fs/selinux`, the only place libselinux 3.12 looks (77ce3696
+//! dropped `/selinux` and the `/proc/mounts` search), once per process,
 //! caches the result, and exposes the AVC handle plus selinuxfs-backed
 //! primitives (`compute_av_flags_raw`, `compute_create_raw`). Hosts
 //! without SELinux see a clean `Err` from `as_self` — no panic.
 
 use std::{
-    fs,
-    io::{self, BufRead},
     path::{Path, PathBuf},
     sync::OnceLock,
 };
@@ -19,8 +18,6 @@ use std::{
 use crate::{avc::Avc, errors::*, AccessVector, SecurityClass, SecurityContext};
 
 pub(crate) const SELINUXMNT: &str = "/sys/fs/selinux";
-pub(crate) const OLDSELINUXMNT: &str = "/selinux";
-pub(crate) const SELINUXFS: &str = "selinuxfs";
 
 pub(crate) const SELINUX_TRANS_DIR: &str = "/var/run/setrans";
 pub(crate) const SETRANS_UNIX_SOCKET: &str = "/var/run/setrans/.setrans-unix";
@@ -42,26 +39,6 @@ pub(crate) fn page_size() -> usize {
     }
 }
 
-/// libselinux's `selinuxfs_exists`: whether `/proc/filesystems` lists
-/// selinuxfs, or `true` when it cannot be opened.
-pub(crate) fn selinuxfs_exists() -> bool {
-    // Similar to C code, assume it exists if we fail to open the file (fail-safe)
-    let file = match fs::File::open("/proc/filesystems") {
-        Ok(file) => file,
-        Err(_) => return true, // Fail as if it exists
-    };
-
-    let reader = io::BufReader::new(file);
-    for line in reader.lines().map_while(|r| r.ok()) {
-        // Check if SELINUXFS("selinuxfs") is present in each line
-        // Ensure exact matching in whitespace-separated fields
-        if line.split_whitespace().any(|field| field == SELINUXFS) {
-            return true;
-        }
-    }
-    false
-}
-
 pub struct Selinux {
     page_size: usize,
     path: PathBuf,
@@ -70,41 +47,13 @@ pub struct Selinux {
 }
 
 impl Selinux {
+    /// libselinux 3.12's `init_selinuxmnt`: selinuxfs at
+    /// `/sys/fs/selinux`, or none. Up to 3.11 it also tried `/selinux`
+    /// and searched `/proc/mounts`; selinuxfs has been mounted at
+    /// `/sys/fs/selinux` since Linux 3.0, and Android's `init` mounts it
+    /// there too.
     fn init_mount() -> Result<PathBuf> {
-        // First try standard mount points
-        if let Ok(path) = Self::verify_mount(Path::new(SELINUXMNT)) {
-            return Ok(path);
-        }
-
-        if let Ok(path) = Self::verify_mount(Path::new(OLDSELINUXMNT)) {
-            return Ok(path);
-        }
-
-        // Drop back to detecting it the long way
-        if !selinuxfs_exists() {
-            return Err(Error::PathIsInvalid("SELinux filesystem not found".into()));
-        }
-
-        // At this point, the usual spot doesn't have an selinuxfs so
-        // we look around for it in /proc/mounts
-        let file = fs::File::open("/proc/mounts")
-            .map_err(|err| Error::from_io_path("open", "/proc/mounts", err))?;
-        let reader = io::BufReader::new(file);
-
-        for line in reader.lines() {
-            let line = line.map_err(|err| Error::from_io_path("read_line", "/proc/mounts", err))?;
-            let parts: Vec<&str> = line.split_whitespace().collect();
-
-            // Check if this line has the format: device mountpoint filesystem ...
-            if parts.len() >= 3 && parts[2] == SELINUXFS {
-                let mount_path = Path::new(parts[1]);
-                if let Ok(path) = Self::verify_mount(mount_path) {
-                    return Ok(path);
-                }
-            }
-        }
-
-        Err(Error::PathIsInvalid("No valid SELinux mount found".into()))
+        Self::verify_mount(Path::new(SELINUXMNT))
     }
 
     fn verify_mount(path: &Path) -> Result<PathBuf> {

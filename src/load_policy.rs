@@ -17,7 +17,7 @@
 use std::{
     ffi::OsString,
     fs,
-    io::{self, Read as _},
+    io::{self, BufRead as _, Read as _},
     path::{Path, PathBuf},
 };
 
@@ -28,10 +28,24 @@ use rustix::{
 
 use crate::{
     errors::*,
-    init::{page_size, selinuxfs_exists, write_selinuxfs, OLDSELINUXMNT, SELINUXFS, SELINUXMNT},
+    init::{page_size, write_selinuxfs, SELINUXMNT},
     text::is_c_space,
     PolicyRoot,
 };
+
+const SELINUXFS: &str = "selinuxfs";
+
+/// libselinux's `selinuxfs_exists`: whether `/proc/filesystems` lists
+/// selinuxfs, or `true` when it cannot be opened.
+fn selinuxfs_exists() -> bool {
+    let Ok(file) = fs::File::open("/proc/filesystems") else {
+        return true;
+    };
+    io::BufReader::new(file)
+        .lines()
+        .map_while(|r| r.ok())
+        .any(|line| line.split_whitespace().any(|field| field == SELINUXFS))
+}
 
 /// libselinux's `DEFAULT_POLICY_VERSION`: the lowest version searched,
 /// and the kernel's version when selinuxfs has no `policyvers`.
@@ -274,19 +288,16 @@ fn strtol(s: &[u8]) -> Option<libc::c_long> {
     Some((if negative { -value } else { value }) as libc::c_long)
 }
 
-/// What a selinuxfs mount attempt gave: the mount point, or the errno
-/// of the last attempt.
-fn mount_selinuxfs() -> std::result::Result<&'static str, Errno> {
-    let attempt =
-        |target: &str, flags| match rustix::mount::mount(SELINUXFS, target, SELINUXFS, flags, None)
-        {
-            Ok(()) | Err(Errno::BUSY) => Ok(()),
-            Err(e) => Err(e),
-        };
+/// Mount selinuxfs on `/sys/fs/selinux`; `EBUSY` (mounted already)
+/// counts as done. libselinux 3.12 no longer falls back to `/selinux`
+/// (77ce3696).
+fn mount_selinuxfs() -> std::result::Result<(), Errno> {
     // MS_NODEV can't be set: Android uses the selinuxfs `null` device.
-    attempt(SELINUXMNT, MountFlags::NOEXEC | MountFlags::NOSUID)
-        .map(|()| SELINUXMNT)
-        .or_else(|_| attempt(OLDSELINUXMNT, MountFlags::empty()).map(|()| OLDSELINUXMNT))
+    let flags = MountFlags::NOEXEC | MountFlags::NOSUID;
+    match rustix::mount::mount(SELINUXFS, SELINUXMNT, SELINUXFS, flags, None) {
+        Ok(()) | Err(Errno::BUSY) => Ok(()),
+        Err(e) => Err(e),
+    }
 }
 
 /// Mount selinuxfs, set the kernel's mode and load the installed
@@ -300,8 +311,8 @@ fn mount_selinuxfs() -> std::result::Result<&'static str, Errno> {
 /// 2. Mount `/proc`, read `enforcing=` from `/proc/cmdline`, and decide
 ///    the mode: the command line, else the config's `SELINUX=`, else
 ///    permissive.
-/// 3. Mount `/sys`, then selinuxfs on `/sys/fs/selinux`, or on
-///    `/selinux` if that fails. Unmount the `/proc` mounted in 2.
+/// 3. Mount `/sys`, then selinuxfs on `/sys/fs/selinux`; libselinux
+///    3.12 no longer tries `/selinux`. Unmount the `/proc` mounted in 2.
 /// 4. With `SELINUX=disabled`, write `disable` and, if that succeeds,
 ///    unmount selinuxfs and load nothing. Kernels since the removal
 ///    of runtime disable take the write and do nothing, so SELinux
@@ -337,8 +348,8 @@ pub fn init_load_policy() -> InitPolicyLoad {
     };
 
     let _ = rustix::mount::mount("sysfs", "/sys", "sysfs", MountFlags::empty(), None);
-    let mount = match mount_selinuxfs() {
-        Ok(mount) => mount,
+    match mount_selinuxfs() {
+        Ok(()) => {}
         Err(errno) => {
             let outcome = if errno == Errno::NODEV || !selinuxfs_exists() {
                 InitPolicyLoad::Disabled
@@ -352,11 +363,11 @@ pub fn init_load_policy() -> InitPolicyLoad {
             unmount_proc();
             return outcome;
         }
-    };
+    }
     unmount_proc();
-    let mount_path = Path::new(mount);
+    let mount_path = Path::new(SELINUXMNT);
     let unmount_selinuxfs = || {
-        let _ = rustix::mount::unmount(mount, UnmountFlags::empty());
+        let _ = rustix::mount::unmount(SELINUXMNT, UnmountFlags::empty());
     };
 
     if config == ConfigMode::Disabled {
