@@ -547,6 +547,9 @@ pub struct LabelFile {
     digest: Digest,
     /// See [`Self::flat_spec_order`].
     flat_spec_order: OnceLock<Vec<FlatSpecRef>>,
+    /// See [`Self::substitution_digest`]; one per [`SehashAlgorithm`],
+    /// SHA-1 first.
+    substitution_digests: [OnceLock<Vec<u8>>; 2],
 
     /// Number of `.bin.ra` archives grafted into [`Self::root`]; an
     /// archive rejected after it was mapped (the load fell back to text)
@@ -1214,6 +1217,7 @@ impl LabelFile {
             validated_contexts: HashMap::new(),
             digest: Digest::default(),
             flat_spec_order: OnceLock::new(),
+            substitution_digests: Default::default(),
             grafted_archives: 0,
             mmap_regions: Vec::new(),
         }
@@ -2513,12 +2517,88 @@ impl LabelFile {
     /// Return `true` if there is *any* spec that could match a
     /// continuation of `key`. Used by `restorecon` to skip whole
     /// directory subtrees that the policy can't label.
+    ///
+    /// A `key` a `subs` or `subs_dist` entry could rewrite, one below or
+    /// above such a key, or one with `//` while any entry is loaded, is
+    /// `true` without a lookup, as in libselinux 3.12 (6e29e27f): with a wildcard entry,
+    /// `/srv/web` may match nothing while `/srv/web/x/...`, rewritten,
+    /// matches, so the tree below must be walked.
     pub fn partial_match(&self, key: impl AsRef<OsStr>) -> Result<bool> {
         let key = key.as_ref().as_bytes();
         if key.is_empty() {
             return Ok(false);
         }
+        if self.substitution_affected(key) {
+            return Ok(true);
+        }
         Ok(self.partial_match_internal(&self.prepare_key(key)))
+    }
+
+    /// libselinux 3.12's `substitution_affected`: whether a `subs` or
+    /// `subs_dist` entry could rewrite `key` (taken as given, before the
+    /// key is normalized or rewritten), a key below it, or a key it
+    /// leads to by a chain of rewrites.
+    ///
+    /// A key with `//` counts whenever any entry is loaded, since the
+    /// lookup collapses it first. Otherwise an entry counts when its
+    /// literal start (before its first `*`) is empty, equals `key`, or
+    /// is a path ancestor or descendant of `key`.
+    fn substitution_affected(&self, key: &[u8]) -> bool {
+        if key.is_empty() {
+            return false;
+        }
+        if key.windows(2).any(|w| w == b"//") {
+            return !(self.subs.is_empty() && self.dist_subs.is_empty());
+        }
+        let overlaps = |sub: &Sub| {
+            let (len, plen) = (key.len(), sub.plen);
+            let common = len.min(plen);
+            if key[..common] != sub.src[..common] {
+                return false;
+            }
+            len == plen
+                || common == 0
+                || (len < plen && (key[len - 1] == b'/' || sub.src[len] == b'/'))
+                || (len > plen && (sub.src[plen - 1] == b'/' || key[plen] == b'/'))
+        };
+        self.subs.iter().chain(&self.dist_subs).any(overlaps)
+    }
+
+    /// libselinux 3.12's substitution digest (`gen_substitution_digest`),
+    /// hashed with `algorithm`: the value [`SehashInput::V3_12`] gives
+    /// every key [`Self::substitution_affected`] names. Computed once.
+    ///
+    /// The bytes, in order: `selabel-substitution-inputs-v1` and its
+    /// NUL; every spec of the tree ([`hash_spec_tree`]); each `subs`
+    /// entry's source and destination with their NULs, in the order they
+    /// are tried; `distribution substitutions` and its NUL; the same for
+    /// `subs_dist`.
+    fn substitution_digest(&self, algorithm: SehashAlgorithm) -> &[u8] {
+        fn compute<D: sha2::Digest>(lf: &LabelFile) -> Vec<u8> {
+            let mut hasher = D::new();
+            hasher.update(b"selabel-substitution-inputs-v1\0");
+            hash_spec_tree(&mut hasher, &lf.root);
+            let table = |hasher: &mut D, subs: &[Sub]| {
+                for sub in subs {
+                    hasher.update(&sub.src);
+                    hasher.update([0u8]);
+                    hasher.update(&sub.dst);
+                    hasher.update([0u8]);
+                }
+            };
+            table(&mut hasher, &lf.subs);
+            hasher.update(b"distribution substitutions\0");
+            table(&mut hasher, &lf.dist_subs);
+            hasher.finalize().to_vec()
+        }
+        match algorithm {
+            SehashAlgorithm::Sha1 => {
+                self.substitution_digests[0].get_or_init(|| compute::<sha1::Sha1>(self))
+            }
+            SehashAlgorithm::Sha256 => {
+                self.substitution_digests[1].get_or_init(|| compute::<sha2::Sha256>(self))
+            }
+        }
     }
 
     /// The specs the tree lookup of libselinux 3.8 and later,
@@ -2581,7 +2661,8 @@ impl LabelFile {
 
         let node = path[path.len() - 1];
         let mut out = Vec::new();
-        if let (Some(rest), SehashInput::V3_11) = (rest, input) {
+        let since_3_11 = matches!(input, SehashInput::V3_11 | SehashInput::V3_12);
+        if let (Some(rest), true) = (rest, since_3_11) {
             let mut children: Vec<&SpecNode> = node
                 .children
                 .iter()
@@ -2605,7 +2686,7 @@ impl LabelFile {
                 }
             }
         }
-        if input != SehashInput::V3_11 && matched.iter().any(|s| s.2 == NONE_CONTEXT) {
+        if !since_3_11 && matched.iter().any(|s| s.2 == NONE_CONTEXT) {
             return None;
         }
         out.extend(matched.into_iter().filter(|s| s.2 != NONE_CONTEXT));
@@ -2755,6 +2836,9 @@ impl LabelFile {
         if key.is_empty() {
             return Ok(Vec::new());
         }
+        if format.input == SehashInput::V3_12 && self.substitution_affected(key) {
+            return Ok(self.substitution_digest(format.algorithm).to_vec());
+        }
         let key = self.prepare_key(key);
         let specs = match format.input {
             SehashInput::V3_0 | SehashInput::V3_0Mode16 => {
@@ -2867,6 +2951,40 @@ fn hash_specs<D: sha2::Digest>(specs: &[DigestSpec<'_>], input: SehashInput) -> 
         hasher.update([0u8]);
     }
     hasher.finalize().to_vec()
+}
+
+/// libselinux 3.12's `hash_spec_tree`: `node`'s specs, then each child
+/// in stem order, recursively, as the sorted tree holds them. A literal
+/// spec gives its regex and its NUL, the file kind and the input number
+/// as one byte each, and its context and NUL; a regex spec gives its
+/// line number as a native-endian 32-bit value first. `<<none>>` specs
+/// count.
+///
+/// Literal specs are in [`sorted_literals`] order. libselinux sorts them
+/// with `qsort`, which need not keep two specs of the same literal and
+/// input in the order they were added; rsguard keeps it (as glibc's
+/// merge sort does). Regex specs are in the order they were added.
+fn hash_spec_tree<D: sha2::Digest>(hasher: &mut D, node: &SpecNode) {
+    for lit in sorted_literals(node, SehashInput::V3_12) {
+        hasher.update(lit.regex_str.as_bytes());
+        hasher.update([0u8]);
+        hasher.update([u8::from(lit.file_kind), lit.inputno as u8]);
+        hasher.update(lit.lookup_rec.ctx_raw.as_bytes());
+        hasher.update([0u8]);
+    }
+    for rx in regexes_in_input_order(node) {
+        hasher.update((rx.lineno as u32).to_ne_bytes());
+        hasher.update(rx.regex_str.as_bytes());
+        hasher.update([0u8]);
+        hasher.update([u8::from(rx.file_kind), rx.inputno as u8]);
+        hasher.update(rx.lookup_rec.ctx_raw.as_bytes());
+        hasher.update([0u8]);
+    }
+    let mut children: Vec<&SpecNode> = node.children.iter().collect();
+    children.sort_by(|a, b| a.stem.cmp(&b.stem));
+    for child in children {
+        hash_spec_tree(hasher, child);
+    }
 }
 
 /// The `mode_t` libselinux 3.7's `string_to_mode` gives `kind`: the
@@ -4836,13 +4954,124 @@ mod tests {
         assert_eq!(of("3.9"), Some(V3_9));
         assert_eq!(of("3.10"), Some(V3_9));
         assert_eq!(of("3.11\n"), Some(V3_11));
-        assert_eq!(of("3.12"), None);
+        assert_eq!(of("3.12"), Some(V3_12));
+        assert_eq!(of("3.13"), None);
         assert_eq!(of("x"), None);
         if cfg!(target_os = "android") {
             assert!(matches!(SehashInput::default(), V3_0 | V3_0Mode16));
         } else {
-            assert_eq!(SehashInput::default(), V3_11);
+            assert_eq!(SehashInput::default(), V3_12);
         }
+    }
+
+    /// The keys libselinux 3.12's `substitution_affected` names: equal
+    /// to, an ancestor of, or below an entry's literal start, and any key
+    /// with `//` once an entry is loaded.
+    #[test]
+    fn substitution_affected_keys() {
+        let mut lf = label_from_text("/.*\tsystem_u:object_r:default_t:s0\n");
+        assert!(!lf.substitution_affected(b"/a//b"));
+        lf.subs.push(sub("/srv/*/www", "/var/www"));
+        lf.dist_subs.push(sub("/home2", "/home"));
+        let affected = |key: &str| lf.substitution_affected(key.as_bytes());
+        // The literal start of the wildcard entry is `/srv/`.
+        for key in [
+            "/",
+            "/srv",
+            "/srv/",
+            "/srv/a",
+            "/srv/a/www/x",
+            "/home2",
+            "/home2/u",
+        ] {
+            assert!(affected(key), "{key}");
+        }
+        for key in ["/sr", "/srvx", "/home", "/home22", "/etc", ""] {
+            assert!(!affected(key), "{key}");
+        }
+        assert!(affected("/etc//passwd"));
+
+        // A partial match at an affected key is assumed, where no spec
+        // could match; an unaffected key is still looked up.
+        let mut lf = label_from_text("/a\tsystem_u:object_r:a_t:s0\n");
+        assert!(!lf.partial_match("/srv/nothing-labels-this").unwrap());
+        lf.subs.push(sub("/srv/*/www", "/var/www"));
+        assert!(lf.partial_match("/srv/nothing-labels-this").unwrap());
+        assert!(!lf.partial_match("/etc").unwrap());
+
+        // An empty literal start (`*` first) covers every key.
+        let mut lf = label_from_text("/a\tsystem_u:object_r:a_t:s0\n");
+        lf.subs.push(sub("*", "/x"));
+        assert!(lf.substitution_affected(b"/anything"));
+    }
+
+    /// `V3_12` gives an affected key the substitution digest, built as
+    /// `gen_substitution_digest` builds it, and every other key the 3.11
+    /// value. Without subs entries it is 3.11 throughout.
+    #[test]
+    fn v3_12_hashes_the_tree_and_the_substitutions_for_affected_keys() {
+        use sha1::{Digest as _, Sha1};
+        let text = "/b(/.*)?\tsystem_u:object_r:b_t:s0\n\
+                    /a\t--\tsystem_u:object_r:a_t:s0\n\
+                    /a/x\t<<none>>\n";
+        let plain = label_from_text(text);
+        for key in ["/a", "/b", "/b/c"] {
+            assert_eq!(
+                digest_of(&plain, key, SehashInput::V3_12),
+                digest_of(&plain, key, SehashInput::V3_11),
+                "{key}"
+            );
+        }
+
+        let mut lf = label_from_text(text);
+        lf.subs.push(sub("/old", "/b"));
+        lf.dist_subs.push(sub("/dist", "/a"));
+        // The tree's bytes are `hash_spec_tree`'s, checked on their own
+        // by `hash_spec_tree_bytes`; this checks what frames them.
+        let mut h = Sha1::new();
+        h.update(b"selabel-substitution-inputs-v1\0");
+        hash_spec_tree(&mut h, &lf.root);
+        h.update(b"/old\0/b\0");
+        h.update(b"distribution substitutions\0");
+        h.update(b"/dist\0/a\0");
+        let want = h.finalize().to_vec();
+        assert_eq!(digest_of(&lf, "/old", SehashInput::V3_12), want);
+        assert_eq!(digest_of(&lf, "/dist/y", SehashInput::V3_12), want);
+        assert_eq!(digest_of(&lf, "/", SehashInput::V3_12), want);
+        // An unaffected key keeps the 3.11 value, and 3.11 ignores subs.
+        assert_eq!(
+            digest_of(&lf, "/b", SehashInput::V3_12),
+            digest_of(&lf, "/b", SehashInput::V3_11)
+        );
+        assert_ne!(digest_of(&lf, "/old", SehashInput::V3_11), want);
+    }
+
+    /// The spec bytes `hash_spec_tree` feeds, on a tree of one literal
+    /// and one regex spec in the root node.
+    #[test]
+    fn hash_spec_tree_bytes() {
+        use sha1::{Digest as _, Sha1};
+        let lf = label_from_text("/r.*\tu:r:r_t:s0\n/l\t-d\tu:r:l_t:s0\n");
+        let root = &lf.root;
+        let shape = (
+            root.literal_specs.len(),
+            root.regex_specs.len(),
+            root.children.len(),
+        );
+        assert_eq!(shape, (1, 1, 0));
+        let mut got = Sha1::new();
+        hash_spec_tree(&mut got, root);
+        let mut want = Sha1::new();
+        // The literal first: regex, kind, input, context.
+        want.update(b"/l\0");
+        want.update([u8::from(FileKind::Directory), 0]);
+        want.update(b"u:r:l_t:s0\0");
+        // Then the regex, with its line number first.
+        want.update(1u32.to_ne_bytes());
+        want.update(b"/r.*\0");
+        want.update([u8::from(FileKind::All), 0]);
+        want.update(b"u:r:r_t:s0\0");
+        assert_eq!(got.finalize(), want.finalize());
     }
 
     #[test]

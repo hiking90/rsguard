@@ -145,7 +145,7 @@ pub enum SehashAlgorithm {
 /// happen to coincide. Each variant is named after the first release
 /// that hashes its input.
 ///
-/// [`Default`] is [`V3_11`](Self::V3_11) on Linux. On Android it is
+/// [`Default`] is [`V3_12`](Self::V3_12) on Linux. On Android it is
 /// the input of the device's init, which writes the values under
 /// `/data` at boot: AOSP's libselinux is 3.7 from Android 11 on, and
 /// Android 10 carries the same code with the file kind always hashed as
@@ -185,6 +185,15 @@ pub enum SehashInput {
     /// the child nodes whose stem starts with the directory's last
     /// component, and with `<<none>>` specs left out.
     V3_11,
+    /// libselinux 3.12: as [`V3_11`](Self::V3_11), except for a
+    /// directory a `file_contexts.subs` or `.subs_dist` entry could
+    /// rewrite, one below it, or an ancestor of it, and any path with
+    /// `//`, once an entry is loaded (6e29e27f). So `/` is one of them
+    /// whenever an entry is loaded. Those all get one value:
+    /// the hash of every spec of the tree and every substitution, so it
+    /// changes when the policy or a substitution changes. Without subs
+    /// entries it equals [`V3_11`](Self::V3_11).
+    V3_12,
 }
 
 #[allow(clippy::derivable_impls)] // on Android it reads system properties
@@ -197,7 +206,7 @@ impl Default for SehashInput {
         }
         #[cfg(not(target_os = "android"))]
         {
-            SehashInput::V3_11
+            SehashInput::V3_12
         }
     }
 }
@@ -228,13 +237,14 @@ fn android_init_sehash_input() -> SehashInput {
 
 impl SehashInput {
     /// The input libselinux `major.minor` hashes, for the releases
-    /// whose input has been checked: 3.0 to 3.11.
+    /// whose input has been checked: 3.0 to 3.12.
     pub fn for_release(major: u32, minor: u32) -> Option<Self> {
         match (major, minor) {
             (3, 0..=7) => Some(SehashInput::V3_0),
             (3, 8) => Some(SehashInput::V3_8),
             (3, 9..=10) => Some(SehashInput::V3_9),
             (3, 11) => Some(SehashInput::V3_11),
+            (3, 12) => Some(SehashInput::V3_12),
             _ => None,
         }
     }

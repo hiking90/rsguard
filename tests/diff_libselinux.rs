@@ -2228,6 +2228,176 @@ fn partial_match_digests_match_libselinux() {
         let ours = rsguard::LabelFile::from_bytes(fc).expect("rsguard load");
         compare(name, &theirs, &ours, KEYS);
     }
+
+    // 3.12 gives every key a substitution could rewrite, or below one,
+    // the substitution digest (6e29e27f). The wildcard entry loads only
+    // from 3.12 on.
+    if input == rsguard::restorecon::SehashInput::V3_12 {
+        let fc = include_bytes!("corpus/representative.fc");
+        let siblings: [(&str, &[u8]); 2] = [
+            ("subs", b"/srv/*/www /var/www\n/home2 /home\n"),
+            ("subs_dist", b"/web /srv\n"),
+        ];
+        let theirs = file_labeler_with("sehash_subs", fc, &siblings);
+        let ours = rsguard_with("sehash_subs", fc, &siblings);
+        let mut keys = KEYS.to_vec();
+        keys.extend([
+            "/srv",
+            "/srv/a",
+            "/srv/a/www",
+            "/home2",
+            "/home2/u",
+            "/web",
+            "/etc//selinux",
+            "/sr",
+        ]);
+        let compared = compare("sehash_subs", &theirs, &ours, &keys);
+        assert!(compared >= 10, "only {compared} keys had a digest");
+    }
+}
+
+/// libselinux's `selabel_open` on several `SELABEL_OPT_PATH`, without
+/// `BASEONLY`, as 3.12 takes them (1550c8aa), with `SELABEL_OPT_VALIDATE`
+/// when `validate`; `None` when it fails.
+fn multi_path_labeler(
+    paths: &[&Path],
+    validate: bool,
+) -> Option<selinux::label::Labeler<selinux::label::back_end::File>> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    static ON: u8 = 1;
+    let cpaths: Vec<CString> = paths
+        .iter()
+        .map(|p| CString::new(p.as_os_str().as_bytes()).expect("path without NUL"))
+        .collect();
+    let mut opts: Vec<(i32, *const c_void)> = cpaths
+        .iter()
+        .map(|p| (SELABEL_OPT_PATH, p.as_ptr().cast()))
+        .collect();
+    if validate {
+        opts.push((SELABEL_OPT_VALIDATE, std::ptr::from_ref(&ON).cast()));
+    }
+    selinux::label::Labeler::<selinux::label::back_end::File>::new(&opts, true).ok()
+}
+
+/// From 3.12: a `*` in a subs source is one path component (3340da21),
+/// several paths load with the first one's subs only and a duplicate
+/// check within each file (1550c8aa). rsguard on Linux does the same.
+#[test]
+fn subs_wildcards_and_several_paths_match_libselinux_3_12() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    if loaded_libselinux_release().is_none_or(|r| r < (3, 12)) {
+        eprintln!("SKIP subs_wildcards_and_several_paths_match_libselinux_3_12: before 3.12");
+        return;
+    }
+    let lookup_both = |name: &str,
+                       theirs: &selinux::label::Labeler<selinux::label::back_end::File>,
+                       ours: &rsguard::LabelFile,
+                       keys: &[&[u8]]| {
+        for key in keys {
+            let path = Path::new(OsStr::from_bytes(key));
+            let our = ours.lookup(path, 0).ok().map(|r| r.raw().to_owned());
+            let their = theirs
+                .look_up_by_path(path, None)
+                .ok()
+                .map(|c| String::from_utf8_lossy(c.as_bytes()).into_owned());
+            assert_eq!(our, their, "{name}: {}", String::from_utf8_lossy(key));
+        }
+    };
+
+    let fc = b"/.*\tsystem_u:object_r:default_t:s0\n\
+               /var/www(/.*)?\tsystem_u:object_r:etc_t:s0\n\
+               /var/log(/.*)?\tsystem_u:object_r:var_log_t:s0\n";
+    let siblings: [(&str, &[u8]); 2] = [
+        ("subs", b"/srv/*/www /var/www\n/ext/* /var/log\n/*/root /\n"),
+        ("subs_dist", b"/web /srv\n"),
+    ];
+    let theirs = file_labeler_with("wild", fc, &siblings);
+    let ours = rsguard_with("wild", fc, &siblings);
+    lookup_both(
+        "wild",
+        &theirs,
+        &ours,
+        &[
+            b"/srv/a/www",
+            b"/srv/a/www/x",
+            b"/srv/a/b/www",
+            b"/srv//www",
+            b"/srv/a/wwwx",
+            b"/ext/a",
+            b"/ext/a/b",
+            b"/ext/",
+            b"/x/root/var/log/m",
+            b"/web/a/www",
+        ],
+    );
+
+    // A `*` inside a component fails the load on both sides.
+    let dir =
+        Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("partial-wild-{}", std::process::id()));
+    let path = write_with_siblings(&dir, fc, &[("subs", b"/srv* /var/www\n")]);
+    assert!(multi_path_labeler(&[&path], false).is_none());
+    assert!(rsguard::LabelFile::builder().path(&path).build().is_err());
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Two paths stating the same spec, the second with its own subs.
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("several-paths-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let a = dir.join("a");
+    let b = dir.join("b");
+    // Only `<<none>>` in the validating loads: the other contexts would
+    // need a kernel to check them.
+    std::fs::write(&a, b"/x\t<<none>>\n").unwrap();
+    std::fs::write(&b, b"/x\t<<none>>\n").unwrap();
+    assert!(
+        multi_path_labeler(&[&a, &b], true).is_some(),
+        "3.12 loads a spec restated by a later file"
+    );
+    assert!(
+        rsguard::LabelFile::builder()
+            .paths([&a, &b])
+            .validate(true)
+            .build()
+            .is_ok(),
+        "rsguard loads a spec restated by a later file"
+    );
+
+    std::fs::write(
+        &a,
+        b"/x\t<<none>>\n/var/log(/.*)?\tsystem_u:object_r:var_log_t:s0\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &b,
+        b"/x\tsystem_u:object_r:etc_t:s0\n/y\tsystem_u:object_r:etc_t:s0\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("a.subs"), b"/alias /var/log\n").unwrap();
+    std::fs::write(dir.join("b.subs"), b"/balias /var/log\n").unwrap();
+    let theirs = multi_path_labeler(&[&a, &b], false).expect("libselinux loads both");
+    let ours = rsguard::LabelFile::builder()
+        .paths([&a, &b])
+        .build()
+        .expect("rsguard loads both");
+    lookup_both(
+        "paths",
+        &theirs,
+        &ours,
+        &[b"/x", b"/y", b"/alias/m", b"/balias/m", b"/var/log/m"],
+    );
+
+    // Within one file the duplicate fails both.
+    std::fs::write(&a, b"/x\t<<none>>\n").unwrap();
+    std::fs::write(&b, b"/y\t<<none>>\n/y\t<<none>>\n").unwrap();
+    assert!(multi_path_labeler(&[&a, &b], true).is_none());
+    assert!(rsguard::LabelFile::builder()
+        .paths([&a, &b])
+        .validate(true)
+        .build()
+        .is_err());
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// `set_enforcing` flips the kernel's mode, which libselinux's
