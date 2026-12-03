@@ -192,7 +192,9 @@ pub enum SehashInput {
     /// whenever an entry is loaded. Those all get one value:
     /// the hash of every spec of the tree and every substitution, so it
     /// changes when the policy or a substitution changes. Without subs
-    /// entries it equals [`V3_11`](Self::V3_11).
+    /// entries it equals [`V3_11`](Self::V3_11), except that a lookup
+    /// reaching a regex spec that cannot be matched gives no digest,
+    /// where 3.11 hashes the child nodes' specs (4ea9d8e1).
     V3_12,
 }
 

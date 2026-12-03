@@ -239,8 +239,10 @@ macro_rules! dispatch {
 }
 
 impl CompiledDfa {
-    fn try_search_fwd(&self, input: &Input<'_>) -> bool {
-        dispatch!(self, d => d.try_search_fwd(input).ok().flatten().is_some())
+    /// Whether the search matches; `Err` when the DFA gives up (a quit
+    /// byte, which only a DFA built elsewhere can carry).
+    fn try_search_fwd(&self, input: &Input<'_>) -> std::result::Result<bool, MatchError> {
+        dispatch!(self, d => d.try_search_fwd(input).map(|m| m.is_some()).map_err(|_| MatchError::Quit))
     }
 
     fn start_state(&self, config: &StartConfig) -> std::result::Result<StateID, ()> {
@@ -395,43 +397,63 @@ impl RegexSpec {
             .as_ref()
     }
 
-    /// Run an anchored fullmatch against `key`. Returns true if the path
-    /// matches this regex.
-    fn matches(&self, key: &[u8]) -> bool {
-        let dfa = match self.regex() {
-            Ok(d) => d,
-            Err(_) => return false,
-        };
+    /// Run an anchored fullmatch against `key`: whether the path matches
+    /// this regex, or [`MatchError`] when the DFA cannot be built or
+    /// gives up.
+    fn matches(&self, key: &[u8]) -> std::result::Result<bool, MatchError> {
+        let dfa = self.regex().map_err(|_| MatchError::Build)?;
         let input = Input::new(key).anchored(Anchored::Yes);
         dfa.try_search_fwd(&input)
     }
 
-    /// Test whether some path with `prefix` as its first bytes could match
-    /// this regex. Used for `partial_match`. Conservative: if anything is
-    /// uncertain we return `true` so callers err on the safe side
-    /// (over-match → restorecon walks the directory; under-match would
-    /// silently skip a directory that needs relabeling).
-    fn could_match_prefix(&self, prefix: &[u8]) -> bool {
-        let dfa = match self.regex() {
-            Ok(d) => d,
-            Err(_) => return true,
-        };
+    /// Whether some path with `prefix` as its first bytes could match
+    /// this regex, for `partial_match` and the partial-match digest, or
+    /// [`MatchError`] when the DFA cannot be built or gives up.
+    fn could_match_prefix(&self, prefix: &[u8]) -> std::result::Result<bool, MatchError> {
+        let dfa = self.regex().map_err(|_| MatchError::Build)?;
         // Walk the DFA byte-by-byte over `prefix`. If at any point we reach
         // a dead state, we can prove no continuation can match. Otherwise
         // the prefix is a viable lead.
-        let bytes = prefix;
         let config = StartConfig::new().anchored(Anchored::Yes);
-        let mut state = match dfa.start_state(&config) {
-            Ok(s) => s,
-            Err(_) => return true,
-        };
-        for &b in bytes {
+        // A DFA without an anchored start state cannot be used at all,
+        // as one that failed to build.
+        let mut state = dfa.start_state(&config).map_err(|()| MatchError::Build)?;
+        for &b in prefix {
             state = dfa.next_state(state, b);
-            if dfa.is_dead_state(state) || dfa.is_quit_state(state) {
-                return false;
+            if dfa.is_quit_state(state) {
+                return Err(MatchError::Quit);
+            }
+            if dfa.is_dead_state(state) {
+                return Ok(false);
             }
         }
-        true
+        Ok(true)
+    }
+}
+
+/// A regex spec that could not be matched. libselinux fails a lookup
+/// that meets such a spec, takes a partial match as possible, and (3.12)
+/// gives no partial-match digest. rsguard's DFA has no backtracking, so
+/// PCRE2's match limit, which 3.12 reports as a match error (4ea9d8e1),
+/// never applies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MatchError {
+    /// The DFA failed to build: libselinux's `compile_regex` failing,
+    /// which leaves `EINVAL`.
+    Build,
+    /// The search gave up (a quit byte, which only a DFA built elsewhere
+    /// can carry): libselinux's `REGEX_ERROR` from `regex_match`, which
+    /// 3.12 reports as `EIO`.
+    Quit,
+}
+
+impl MatchError {
+    /// The `errno` a lookup that meets this spec fails with.
+    fn errno(self) -> rustix::io::Errno {
+        match self {
+            MatchError::Build => rustix::io::Errno::INVAL,
+            MatchError::Quit => rustix::io::Errno::IO,
+        }
     }
 }
 
@@ -2390,17 +2412,27 @@ impl LabelFile {
     }
 
     /// `true` when [`Self::collect_partial_match_specs`] finds a spec,
-    /// as libselinux's `partial_match` tests its partial `lookup_all`.
+    /// as libselinux's `partial_match` tests its partial `lookup_all`,
+    /// or meets a spec it cannot match: libselinux 3.12 returns true on
+    /// any failure but "no match", since a failed attempt cannot rule
+    /// out matching descendants.
     fn partial_match_internal(&self, prefix: &[u8]) -> bool {
-        self.collect_partial_match_specs(prefix, SehashInput::V3_11)
-            .is_some_and(|specs| !specs.is_empty())
+        // V3_12's collection, which reports the error that V3_11's
+        // collection passes over.
+        match self.collect_partial_match_specs(prefix, SehashInput::V3_12) {
+            Ok(specs) => specs.is_some_and(|specs| !specs.is_empty()),
+            Err(_) => true,
+        }
     }
 
+    /// Gather `node`'s specs that match `key` into `best`. A regex spec
+    /// that cannot be matched ([`MatchError`]) sets `failed`.
     fn collect_candidates<'a>(
         node: &'a SpecNode,
         key: &[u8],
         wanted: FileKind,
         best: &mut Option<Candidate<'a>>,
+        failed: &mut bool,
     ) {
         for lit in &node.literal_specs {
             if !lit.file_kind.covers(wanted) {
@@ -2424,8 +2456,13 @@ impl LabelFile {
             if !spec.file_kind.covers(wanted) {
                 continue;
             }
-            if !spec.matches(key) {
-                continue;
+            match spec.matches(key) {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(_) => {
+                    *failed = true;
+                    continue;
+                }
             }
             let cand = Candidate {
                 ctx_raw: &spec.lookup_rec.ctx_raw,
@@ -2465,29 +2502,48 @@ impl LabelFile {
     }
 
     fn lookup_bytes(&self, key: &[u8], mode: u32) -> Result<LookupRecord> {
-        if key.is_empty() {
-            return Err(Error::invalid_data("lookup: empty key"));
-        }
-        let path_key = self.prepare_key(key);
-        let path_key: &[u8] = path_key.as_ref();
-        let wanted = FileKind::from_mode(mode);
-
-        let mut best: Option<Candidate<'_>> = None;
-        self.descend_tree(path_key, |node| {
-            Self::collect_candidates(node, path_key, wanted, &mut best);
-        });
-
-        let not_found = || {
+        let not_found = |path_key: &[u8]| {
             Error::from_io_path(
                 "lookup",
                 Path::new(OsStr::from_bytes(path_key)),
                 std::io::Error::from(std::io::ErrorKind::NotFound),
             )
         };
+        if key.is_empty() {
+            // As libselinux's `lookup_all`: no spec at all is checked first
+            // (`ENOENT`), then an empty key gives `EINVAL`, at which
+            // `lookup_best_match` stops.
+            if self.num_specs == 0 {
+                return Err(not_found(key));
+            }
+            return Err(Error::from_errno("lookup", rustix::io::Errno::INVAL));
+        }
+        let path_key = self.prepare_key(key);
+        let path_key: &[u8] = path_key.as_ref();
+        let wanted = FileKind::from_mode(mode);
+
+        let mut best: Option<Candidate<'_>> = None;
+        let mut failed = false;
+        self.descend_tree(path_key, |node| {
+            Self::collect_candidates(node, path_key, wanted, &mut best, &mut failed);
+        });
+
+        // A spec that cannot be matched fails the lookup only if
+        // libselinux reaches it; a literal answers before any regex.
+        if failed && !best.as_ref().is_some_and(|c| c.is_literal) {
+            if let Some(e) = self.unmatchable_reached(path_key, wanted) {
+                return Err(Error::from_io_path(
+                    "lookup",
+                    Path::new(OsStr::from_bytes(path_key)),
+                    std::io::Error::from_raw_os_error(e.errno().raw_os_error()),
+                ));
+            }
+        }
+
         match best {
             Some(cand) => {
                 if cand.ctx_raw == "<<none>>" {
-                    return Err(not_found());
+                    return Err(not_found(path_key));
                 }
                 let ctx = match cand.ctx_trans {
                     Some(t) => crate::SecurityContext::from_raw_with_trans(cand.ctx_raw, t),
@@ -2498,7 +2554,7 @@ impl LabelFile {
                 rec.is_literal = cand.is_literal;
                 Ok(rec)
             }
-            None => Err(not_found()),
+            None => Err(not_found(path_key)),
         }
     }
 
@@ -2526,7 +2582,10 @@ impl LabelFile {
     pub fn partial_match(&self, key: impl AsRef<OsStr>) -> Result<bool> {
         let key = key.as_ref().as_bytes();
         if key.is_empty() {
-            return Ok(false);
+            // 3.12's partial lookup of an empty key fails with `EINVAL`
+            // once any spec is loaded, which counts as a possible match;
+            // AOSP's 3.7 takes a failed lookup as none.
+            return Ok(cfg!(not(target_os = "android")) && self.num_specs > 0);
         }
         if self.substitution_affected(key) {
             return Ok(true);
@@ -2601,33 +2660,13 @@ impl LabelFile {
         }
     }
 
-    /// The specs the tree lookup of libselinux 3.8 and later,
-    /// `lookup_all(key, partial, find_all)`, returns, in its order. The
-    /// partial-match digest hashes them in this order, so it must be
-    /// followed exactly. `None` where `input` gives no digest.
-    ///
-    /// 1. Descend through the components of `key` that are followed by
-    ///    `/` and have a child node with that stem. `rest` is the part
-    ///    of `key` after the last node reached.
-    /// 2. 3.11 only (33930961, "correctly find partial matches"): for
-    ///    each child of that node whose stem starts with `rest`, in
-    ///    descending stem order, every spec of its subtree
-    ///    ([`Self::subtree_specs`]).
-    /// 3. The node's literal specs that start with `key`, in
-    ///    [`sorted_literals`] order.
-    /// 4. The regex specs of the node and then of each ancestor that
-    ///    match `key` or could match a continuation of it, last added
-    ///    first.
-    ///
-    /// No file kind is filtered. 3.11 leaves `<<none>>` specs out; 3.8
-    /// to 3.10 fail the whole lookup when step 3 or 4 meets one.
-    fn collect_partial_match_specs(
-        &self,
-        key: &[u8],
-        input: SehashInput,
-    ) -> Option<Vec<DigestSpec<'_>>> {
+    /// libselinux 3.8 and later's `lookup_find_deepest_node`: the nodes
+    /// from the root to the deepest one whose stems are the components
+    /// of `key` followed by `/` (empty components skipped), and the part
+    /// of `key` after the last node reached, when a component without a
+    /// node, or the last one, stopped the descent.
+    fn deepest_path<'k>(&self, key: &'k [u8]) -> (Vec<&SpecNode>, Option<&'k [u8]>) {
         let mut path: Vec<&SpecNode> = vec![&self.root];
-        let mut rest: Option<&[u8]> = None;
         let mut p = 0;
         while key.get(p) == Some(&b'/') {
             let Some(q) = key[p + 1..]
@@ -2635,8 +2674,7 @@ impl LabelFile {
                 .position(|&b| b == b'/')
                 .map(|i| p + 1 + i)
             else {
-                rest = Some(&key[p + 1..]);
-                break;
+                return (path, Some(&key[p + 1..]));
             };
             if q == p + 1 {
                 p = q;
@@ -2652,13 +2690,88 @@ impl LabelFile {
                     path.push(child);
                     p = q;
                 }
-                None => {
-                    rest = Some(&key[p + 1..]);
+                None => return (path, Some(&key[p + 1..])),
+            }
+        }
+        (path, None)
+    }
+
+    /// The error a lookup of `key` meets, if libselinux 3.12's
+    /// `lookup_check_node` reaches a regex spec it cannot match before
+    /// its answer is settled. It tries the deepest node's literals
+    /// first (a literal answer is the caller's to check), then the
+    /// regex specs of that node and each ancestor, last added first: in
+    /// the deepest node until one matches, in an ancestor only those
+    /// that outrank the match so far; a `<<none>>` match ends the walk.
+    /// A match in a shallower node does not hide a spec in a deeper one,
+    /// and a node below the deepest is not tried.
+    ///
+    /// Only whether the lookup fails follows 3.8 and later here; which
+    /// spec wins is still chosen by rank over every node visited
+    /// (`collect_candidates`), libselinux 3.7's result, which differs
+    /// from 3.8's in a few cases (a deeper `<<none>>` under a later
+    /// match in an ancestor, a node below the deepest one, literals tied
+    /// within one input). Moving the lookup to 3.8's order is the next
+    /// step (phase 43). On Android, whose libselinux is 3.7 based, the
+    /// failure should then follow 3.7's flat array as well.
+    fn unmatchable_reached(&self, key: &[u8], wanted: FileKind) -> Option<MatchError> {
+        let (path, _) = self.deepest_path(key);
+        let mut matched: Option<(usize, usize)> = None;
+        for node in path.iter().rev() {
+            for spec in regexes_in_input_order(node).into_iter().rev() {
+                let rank = (spec.inputno, spec.lineno);
+                if matched.is_some_and(|m| rank < m) {
                     break;
+                }
+                if !spec.file_kind.covers(wanted) {
+                    continue;
+                }
+                match spec.matches(key) {
+                    // A `<<none>>` match ends libselinux's lookup there,
+                    // with `ENOENT`.
+                    Ok(true) if spec.lookup_rec.ctx_raw == NONE_CONTEXT => return None,
+                    Ok(true) => {
+                        matched = Some(rank);
+                        break;
+                    }
+                    Ok(false) => {}
+                    Err(e) => return Some(e),
                 }
             }
         }
+        None
+    }
 
+    /// The specs the tree lookup of libselinux 3.8 and later,
+    /// `lookup_all(key, partial, find_all)`, returns, in its order. The
+    /// partial-match digest hashes them in this order, so it must be
+    /// followed exactly. `None` where `input` gives no digest.
+    ///
+    /// 1. Descend through the components of `key` that are followed by
+    ///    `/` and have a child node with that stem. `rest` is the part
+    ///    of `key` after the last node reached.
+    /// 2. 3.11 and later (33930961, "correctly find partial matches"): for
+    ///    each child of that node whose stem starts with `rest`, in
+    ///    descending stem order, every spec of its subtree
+    ///    ([`Self::subtree_specs`]).
+    /// 3. The node's literal specs that start with `key`, in
+    ///    [`sorted_literals`] order.
+    /// 4. The regex specs of the node and then of each ancestor that
+    ///    match `key` or could match a continuation of it, last added
+    ///    first.
+    ///
+    /// No file kind is filtered. 3.11 leaves `<<none>>` specs out; 3.8
+    /// to 3.10 fail the whole lookup when step 3 or 4 meets one. A regex
+    /// spec that cannot be matched in step 4 ([`MatchError`]) fails the
+    /// node's lookup, since a partial lookup tries every spec: 3.11 then
+    /// still adds step 2's specs (it has no `goto finish` there), the
+    /// others give no specs.
+    fn collect_partial_match_specs(
+        &self,
+        key: &[u8],
+        input: SehashInput,
+    ) -> std::result::Result<Option<Vec<DigestSpec<'_>>>, MatchError> {
+        let (path, rest) = self.deepest_path(key);
         let node = path[path.len() - 1];
         let mut out = Vec::new();
         let since_3_11 = matches!(input, SehashInput::V3_11 | SehashInput::V3_12);
@@ -2681,16 +2794,19 @@ impl LabelFile {
         }
         for n in path.iter().rev() {
             for spec in regexes_in_input_order(n).into_iter().rev() {
-                if spec.could_match_prefix(key) {
-                    matched.push(spec.digest_spec());
+                match spec.could_match_prefix(key) {
+                    Ok(true) => matched.push(spec.digest_spec()),
+                    Ok(false) => {}
+                    Err(_) if input == SehashInput::V3_11 => return Ok(Some(out)),
+                    Err(e) => return Err(e),
                 }
             }
         }
         if !since_3_11 && matched.iter().any(|s| s.2 == NONE_CONTEXT) {
-            return None;
+            return Ok(None);
         }
         out.extend(matched.into_iter().filter(|s| s.2 != NONE_CONTEXT));
-        Some(out)
+        Ok(Some(out))
     }
 
     /// Every spec of `node` and its descendants, as libselinux's
@@ -2715,7 +2831,9 @@ impl LabelFile {
     /// The specs libselinux 3.0 to 3.7 hash for `key`: walking the flat
     /// spec array from the end, every spec whose regex matches `key` or
     /// could match a continuation of it, up to the first such spec
-    /// whose context is `<<none>>`.
+    /// whose context is `<<none>>`. A regex spec that cannot be matched
+    /// ([`MatchError`]) ends the scan too, keeping what it found before,
+    /// as 3.7's `lookup_all` leaves its loop when `compile_regex` fails.
     fn collect_flat_partial_match_specs(&self, key: &[u8]) -> Vec<DigestSpec<'_>> {
         let nodes = self.nodes_preorder();
         let mut out = Vec::new();
@@ -2729,7 +2847,10 @@ impl LabelFile {
                 )
             } else {
                 let rx = &node.regex_specs[r.index];
-                (rx.digest_spec(), rx.could_match_prefix(key))
+                match rx.could_match_prefix(key) {
+                    Ok(matched) => (rx.digest_spec(), matched),
+                    Err(_) => break,
+                }
             };
             if !matched {
                 continue;
@@ -2825,8 +2946,12 @@ impl LabelFile {
     /// for `format`: the input of a libselinux release, hashed with
     /// SHA-1 as upstream libselinux does or SHA-256 as Fedora's does.
     /// Empty when that release would give no digest: no spec could
-    /// match a continuation of `key`, or (3.8 to 3.10) a `<<none>>`
-    /// spec could.
+    /// match a continuation of `key`, (3.8 to 3.10) a `<<none>>` spec
+    /// could, or (3.8 to 3.10 and 3.12) a regex spec the lookup tries
+    /// could not be matched (its DFA failed to build). For such a spec
+    /// 3.0 to 3.7 hash what they found before it, and 3.11 only the
+    /// specs of the child nodes; see `collect_flat_partial_match_specs`
+    /// and `collect_partial_match_specs`.
     pub fn partial_match_digest(
         &self,
         key: impl AsRef<OsStr>,
@@ -2840,14 +2965,14 @@ impl LabelFile {
             return Ok(self.substitution_digest(format.algorithm).to_vec());
         }
         let key = self.prepare_key(key);
-        let specs = match format.input {
+        let collected = match format.input {
             SehashInput::V3_0 | SehashInput::V3_0Mode16 => {
-                self.collect_flat_partial_match_specs(&key)
+                Ok(Some(self.collect_flat_partial_match_specs(&key)))
             }
-            input => match self.collect_partial_match_specs(&key, input) {
-                Some(specs) => specs,
-                None => return Ok(Vec::new()),
-            },
+            input => self.collect_partial_match_specs(&key, input),
+        };
+        let Ok(Some(specs)) = collected else {
+            return Ok(Vec::new());
         };
         if specs.is_empty() {
             return Ok(Vec::new());
@@ -3030,14 +3155,30 @@ impl LabelFile {
         let mut best: Option<LookupRecord> = None;
         let mut first_err: Option<Error> = None;
 
-        for k in std::iter::once(key).chain(aliases.iter().map(AsRef::as_ref)) {
+        let keys = std::iter::once(key).chain(aliases.iter().map(AsRef::as_ref));
+        for (i, k) in keys.enumerate() {
             match self.lookup(k, mode) {
                 // Exact match — no regex on any alias can beat it.
                 Ok(rec) if rec.is_literal => return Ok(rec),
-                Ok(rec) => match &best {
-                    Some(prev) if prev.prefix_len >= rec.prefix_len => {}
-                    _ => best = Some(rec),
-                },
+                // The key's own result is taken as it is; an alias's only
+                // with a longer fixed prefix than the best so far (0 when
+                // the key found nothing), as libselinux does.
+                Ok(rec) => {
+                    let floor = best.as_ref().map_or(0, |b| b.prefix_len);
+                    if i == 0 || rec.prefix_len > floor {
+                        best = Some(rec);
+                    }
+                }
+                // A lookup that failed for another reason than "no
+                // match" (an empty key, a regex spec it could not match)
+                // fails the whole call, as libselinux 3.12 does
+                // (4ea9d8e1). AOSP's 3.7 passes over it, as Android does.
+                Err(e)
+                    if cfg!(not(target_os = "android"))
+                        && e.errno().is_some_and(|n| n != rustix::io::Errno::NOENT) =>
+                {
+                    return Err(e);
+                }
                 Err(e) => {
                     first_err.get_or_insert(e);
                 }
@@ -4644,14 +4785,14 @@ mod tests {
     /// A regex matches the whole key, as `^(?:re)$` (libselinux 3.12):
     /// a top-level `|` does not leave a branch unanchored, an escaped
     /// `\$` still gets the end anchor, and a pattern that only parses
-    /// once wrapped is rejected.
+    /// once wrapped is rejected: PCRE2 parses it before wrapping it, and
+    /// its compile fails, which fails a lookup that tries it.
     #[test]
     fn regex_matches_the_whole_key() {
         let lf = label_from_text(
             "/.*\tsystem_u:object_r:default_t:s0\n\
              /a|/b\tsystem_u:object_r:alt_t:s0\n\
-             /foo.*\\$\tsystem_u:object_r:dollar_t:s0\n\
-             /p)|(/q\tsystem_u:object_r:bad_t:s0\n",
+             /foo.*\\$\tsystem_u:object_r:dollar_t:s0\n",
         );
         let raw = |key: &str| lf.lookup(key, 0).unwrap().raw().to_owned();
         assert_eq!(raw("/a"), "system_u:object_r:alt_t:s0");
@@ -4660,8 +4801,15 @@ mod tests {
         assert_eq!(raw("/x/b"), "system_u:object_r:default_t:s0");
         assert_eq!(raw("/fooX$"), "system_u:object_r:dollar_t:s0");
         assert_eq!(raw("/fooX$Y"), "system_u:object_r:default_t:s0");
-        assert_eq!(raw("/p"), "system_u:object_r:default_t:s0");
-        assert_eq!(raw("/q"), "system_u:object_r:default_t:s0");
+
+        let lf = label_from_text(
+            "/.*\tsystem_u:object_r:default_t:s0\n\
+             /p)|(/q\tsystem_u:object_r:bad_t:s0\n",
+        );
+        for key in ["/p", "/q", "/p)|(/q"] {
+            let err = lf.lookup(key, 0).err().expect("the lookup fails");
+            assert_eq!(err.errno(), Some(rustix::io::Errno::INVAL), "{key}");
+        }
     }
 
     /// `subs` then `subs_dist` on its result, and a `/` destination that
@@ -4964,6 +5112,112 @@ mod tests {
         }
     }
 
+    /// `text` loaded, with the DFA of the regex spec `broken` replaced
+    /// by a build failure.
+    fn label_with_broken_regex(text: &str, broken: &str) -> LabelFile {
+        fn find<'a>(node: &'a mut SpecNode, regex: &str) -> Option<&'a mut RegexSpec> {
+            if let Some(i) = node.regex_specs.iter().position(|s| s.regex_str == regex) {
+                return Some(&mut node.regex_specs[i]);
+            }
+            node.children.iter_mut().find_map(|c| find(c, regex))
+        }
+        let mut lf = label_from_text(text);
+        let spec = find(&mut lf.root, broken).expect("the spec");
+        let failed = build_byte_dfa("(").map(CompiledDfa::DenseOwned);
+        assert!(failed.is_err());
+        assert!(spec.regex.set(failed).is_ok());
+        lf
+    }
+
+    /// A regex spec whose DFA fails to build, as libselinux treats one
+    /// that does not compile: a lookup that reaches it fails with
+    /// `EINVAL`, one answered before it does not, a partial match is
+    /// assumed, and the digest is what each release gives.
+    #[test]
+    fn a_regex_that_cannot_be_matched_fails_the_lookups_that_reach_it() {
+        let lf = label_with_broken_regex(
+            "/.*\tu:r:default_t:s0\n\
+             /a/b.*\tu:r:b_t:s0\n\
+             /a/c\tu:r:c_t:s0\n\
+             /a/z.*\tu:r:z_t:s0\n",
+            "/a/b.*",
+        );
+        let raw = |key: &str| lf.lookup(key, 0).map(|r| r.raw().to_owned());
+        // Reached before any match: EINVAL, as `compile_regex` leaves.
+        for key in ["/a/b1", "/a/other"] {
+            let err = raw(key).unwrap_err();
+            assert_eq!(err.errno(), Some(rustix::io::Errno::INVAL), "{key}: {err}");
+        }
+        // A literal, or a later regex, wins first; a key whose walk never
+        // reaches the spec's node does not meet it.
+        assert_eq!(raw("/a/c").unwrap(), "u:r:c_t:s0");
+        assert_eq!(raw("/a/z1").unwrap(), "u:r:z_t:s0");
+        assert_eq!(raw("/x").unwrap(), "u:r:default_t:s0");
+        // On Linux `lookup_best_match` fails as soon as one key fails so
+        // (3.12); on Android it passes over it (AOSP's 3.7).
+        let best = lf.lookup_best_match("/a/other", &["/a/c"], 0);
+        let best = best.map(|r| r.raw().to_owned());
+        if cfg!(target_os = "android") {
+            assert_eq!(best.unwrap(), "u:r:c_t:s0");
+        } else {
+            let err = best.unwrap_err();
+            assert_eq!(err.errno(), Some(rustix::io::Errno::INVAL), "{err}");
+        }
+        // An empty key: ENOENT without specs, EINVAL with them.
+        let empty = LabelFile::from_bytes(b"").unwrap();
+        assert_eq!(empty.lookup("", 0).err().unwrap().errno(), None);
+        assert!(!empty.partial_match("").unwrap());
+        let err = lf.lookup("", 0).err().unwrap();
+        assert_eq!(err.errno(), Some(rustix::io::Errno::INVAL), "{err}");
+        assert_eq!(
+            lf.partial_match("").unwrap(),
+            cfg!(not(target_os = "android"))
+        );
+
+        // A partial match that tries the spec is assumed. `/a/q` descends
+        // into the node of `/a/b.*` and tries its regex; `/a` reaches that
+        // node only as a child subtree (3.11 on), whose specs are taken
+        // without a match.
+        assert!(lf.partial_match("/a/q").unwrap());
+        assert!(!digest_of(&lf, "/a", SehashInput::V3_12).is_empty());
+        // 3.8 to 3.10 and 3.12 give no digest; 3.0 to 3.7 hash what they
+        // found before the spec (here `/a/z.*`, tried first); 3.11 only
+        // the child nodes' specs, of which `/a/z` has none.
+        for input in [SehashInput::V3_9, SehashInput::V3_11, SehashInput::V3_12] {
+            assert!(digest_of(&lf, "/a/z", input).is_empty(), "{input:?}");
+        }
+        let flat = digest_of(&lf, "/a/z", SehashInput::V3_0);
+        let want = hash_specs::<sha1::Sha1>(
+            &[("/a/z.*", FileKind::All, "u:r:z_t:s0")],
+            SehashInput::V3_0,
+        );
+        assert_eq!(flat, want);
+    }
+
+    /// A lookup fails only if libselinux reaches the spec: walking from
+    /// the deepest node up, a match in a shallower node does not hide a
+    /// spec in a deeper one, and a node below the deepest is not tried.
+    #[test]
+    fn a_spec_that_cannot_be_matched_is_met_in_libselinux_order() {
+        // `/.*` (root, line 2) outranks the broken spec (node `d`, line
+        // 1), but libselinux tries node `d` first.
+        let lf = label_with_broken_regex("/d/p.*\tu:r:p_t:s0\n/.*\tu:r:default_t:s0\n", "/d/p.*");
+        let err = lf.lookup("/d/x", 0).err().expect("the lookup fails");
+        assert_eq!(err.errno(), Some(rustix::io::Errno::INVAL), "{err}");
+
+        // The deepest node of `/d/b` is `d`; node `d/b` is not tried.
+        let lf =
+            label_with_broken_regex("/.*\tu:r:default_t:s0\n/d/b/p.*\tu:r:p_t:s0\n", "/d/b/p.*");
+        assert_eq!(lf.lookup("/d/b", 0).unwrap().raw(), "u:r:default_t:s0");
+        assert!(lf.lookup("/d/b/x", 0).is_err());
+
+        // A `<<none>>` match ends the walk before the ancestor's broken
+        // spec: no match (ENOENT, which a lookup reports by kind).
+        let lf = label_with_broken_regex("/d/x.*\t<<none>>\n/.*\tu:r:default_t:s0\n", "/.*");
+        let err = lf.lookup("/d/xy", 0).err().expect("the lookup fails");
+        assert_eq!(err.errno(), None, "{err}");
+    }
+
     /// The keys libselinux 3.12's `substitution_affected` names: equal
     /// to, an ancestor of, or below an entry's literal start, and any key
     /// with `//` once an entry is loaded.
@@ -5007,7 +5261,8 @@ mod tests {
 
     /// `V3_12` gives an affected key the substitution digest, built as
     /// `gen_substitution_digest` builds it, and every other key the 3.11
-    /// value. Without subs entries it is 3.11 throughout.
+    /// value. Without subs entries, and with every regex matchable, it is
+    /// 3.11 throughout.
     #[test]
     fn v3_12_hashes_the_tree_and_the_substitutions_for_affected_keys() {
         use sha1::{Digest as _, Sha1};
