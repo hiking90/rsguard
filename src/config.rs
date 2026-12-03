@@ -36,6 +36,41 @@ pub(crate) fn passes_to_next_root(e: &io::Error) -> bool {
     has_errno(e, rustix::io::Errno::NOENT) || has_errno(e, rustix::io::Errno::ACCESS)
 }
 
+/// What libselinux 3.12's `faccessat(path, R_OK, AT_EACCESS)` says of
+/// `path`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReadAccess {
+    Readable,
+    /// `EACCES`.
+    Refused,
+    /// Any other error: no such file, or a path that cannot name one.
+    Absent,
+}
+
+/// [`ReadAccess`] of `path`.
+///
+/// rustix runs `AT_EACCESS` as `faccessat2` (Linux 5.8), and on an older
+/// kernel gives `ENOSYS` unless the real and effective ids match; a
+/// seccomp filter that does not know `faccessat2` can give `EPERM`. Then
+/// a file that exists counts as readable, as 3.11 assumed every file to
+/// be. Android uses no flag: bionic's `faccessat` rejects `AT_EACCESS`
+/// with `EINVAL`, since Android runs no code whose effective ids differ
+/// from its real ones.
+pub(crate) fn read_access(path: &Path) -> ReadAccess {
+    use rustix::fs::{Access, AtFlags, CWD};
+    use rustix::io::Errno;
+    #[cfg(not(target_os = "android"))]
+    let flags = AtFlags::EACCESS;
+    #[cfg(target_os = "android")]
+    let flags = AtFlags::empty();
+    match rustix::fs::accessat(CWD, path, Access::READ_OK, flags) {
+        Ok(()) => ReadAccess::Readable,
+        Err(Errno::ACCESS) => ReadAccess::Refused,
+        Err(Errno::NOSYS | Errno::INVAL | Errno::PERM) if path.exists() => ReadAccess::Readable,
+        Err(_) => ReadAccess::Absent,
+    }
+}
+
 /// The error a search through the roots ends with when no root had the
 /// file: `EACCES` when some root refused it, else `ENOENT`.
 pub(crate) fn not_found_in_roots(refused: bool) -> io::Error {
@@ -308,6 +343,35 @@ impl PolicyRoot {
         file.read_to_end(&mut data)
             .map_err(|e| Error::from_io_path("read", &opened, e))?;
         Ok(Some(data))
+    }
+
+    /// The copy of `path` the file_contexts loader reads, chosen as
+    /// libselinux 3.12's `selinux_policy_resolve` chooses it: `path`,
+    /// then `path` below each fallback root, the first where `path`, or
+    /// `path` with one of `siblings` appended, is readable
+    /// ([`read_access`]).
+    ///
+    /// When no root has a readable one, the first copy that was refused
+    /// (`EACCES`) is returned, so opening it reports the denial instead
+    /// of a missing file; with none refused, `path` itself.
+    #[cfg(not(target_os = "android"))]
+    pub(crate) fn resolve(&self, path: &Path, siblings: &[&str]) -> PathBuf {
+        let mut refused: Option<PathBuf> = None;
+        for candidate in std::iter::once(path.to_path_buf()).chain(self.fallback_paths(path)) {
+            let forms = std::iter::once(candidate.clone()).chain(siblings.iter().map(|s| {
+                let mut p = candidate.clone().into_os_string();
+                p.push(s);
+                PathBuf::from(p)
+            }));
+            for form in forms {
+                match read_access(&form) {
+                    ReadAccess::Readable => return candidate,
+                    ReadAccess::Refused if refused.is_none() => refused = Some(candidate.clone()),
+                    _ => {}
+                }
+            }
+        }
+        refused.unwrap_or_else(|| path.to_path_buf())
     }
 
     /// [`dir`](Self::dir), then each fallback root, in search order:

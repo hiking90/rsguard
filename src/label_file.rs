@@ -989,7 +989,10 @@ impl LabelFileBuilder {
     /// on Linux (typically `/etc/selinux/<policy>/contexts/files/file_contexts`)
     /// and the partition files of
     /// [`ContextKind::File`](crate::android_contexts::ContextKind::File)
-    /// on Android.
+    /// on Android. On Linux the default base, overlays and subs files
+    /// are each taken from the first configuration root that has a
+    /// readable one, as libselinux 3.12 does (see
+    /// [`PolicyRoot`](crate::PolicyRoot)); given paths are not searched.
     pub fn paths<P: AsRef<Path>, I: IntoIterator<Item = P>>(mut self, paths: I) -> Self {
         self.paths = paths.into_iter().map(|p| p.as_ref().to_owned()).collect();
         self
@@ -1249,8 +1252,12 @@ impl LabelFile {
         }
         let prefix = subset;
         let mut digest = Digest::default();
-        let (paths, dist_subs, subs) =
-            resolve_default_paths_and_subs(paths, policy_root, &mut digest)?;
+        let Inputs {
+            paths,
+            overlays,
+            dist_subs,
+            subs,
+        } = resolve_default_paths_and_subs(paths, policy_root, &mut digest)?;
 
         // `paths` moves onto `thiz` at the end; nothing reads
         // `thiz.paths` while loading.
@@ -1270,16 +1277,17 @@ impl LabelFile {
         }
 
         // file_contexts.homedirs (inputno n) and file_contexts.local
-        // (inputno n+1), next to the first base file. Both are optional;
-        // their absence is not an error. Later inputs outrank earlier
-        // ones, so local overrides homedirs which overrides the base.
+        // (inputno n+1): next to the first given path, or found on their
+        // own for the default input. Both are optional; their absence is
+        // not an error. Later inputs outrank earlier ones, so local
+        // overrides homedirs which overrides the base.
         if !baseonly {
-            let first = paths[0].as_path();
             let n = paths.len() as u8;
             // A missing overlay is fine; a present but broken one fails
             // the load, as libselinux's `status && errno != ENOENT`.
-            thiz.process_optional_file(first, "homedirs", &mut digest, n, prefix.as_deref())?;
-            thiz.process_optional_file(first, "local", &mut digest, n + 1, prefix.as_deref())?;
+            for (inputno, overlay) in (n..).zip(&overlays) {
+                thiz.process_optional_file(overlay, &mut digest, inputno, prefix.as_deref())?;
+            }
         }
 
         digest.finalize();
@@ -1290,28 +1298,24 @@ impl LabelFile {
         Ok(thiz)
     }
 
-    /// Load the `<path>.<suffix>` overlay (`homedirs`, `local`). It is
-    /// skipped only when none of its forms exists — the [`open_file`]
-    /// candidates or rsguard's `.bin.ra` — as libselinux skips it only on
-    /// `ENOENT` from `open_file`. Errors from a present but broken
-    /// overlay are propagated.
+    /// Load the overlay `path` (`.homedirs`, `.local`). As libselinux's
+    /// `status && errno != ENOENT`, the overlay is skipped when its load
+    /// fails with `ENOENT`, which [`open_file`] gives when no candidate
+    /// is there and none was refused (`stat` failing with `ENOENT`,
+    /// `ENOTDIR` or `ELOOP`). A candidate this process may not read
+    /// gives `EACCES` instead, which fails the load, as in libselinux
+    /// 3.12. Errors from a present but broken overlay are propagated.
     fn process_optional_file(
         &mut self,
         path: &Path,
-        suffix: &str,
         digest: &mut Digest,
         inputno: u8,
         prefix: Option<&str>,
     ) -> Result<()> {
-        let candidate = with_suffix(path, suffix);
-        let present = file_candidates(&candidate)
-            .into_iter()
-            .chain([crate::fcontext_bin_ra::candidate_path(&candidate)])
-            .any(|p| p.exists());
-        if !present {
-            return Ok(());
+        match self.process_file(path, prefix, digest, inputno) {
+            Err(e) if e.errno() == Some(rustix::io::Errno::NOENT) => Ok(()),
+            other => other,
         }
-        self.process_file(candidate.as_path(), prefix, digest, inputno)
     }
 
     fn process_file(
@@ -3027,36 +3031,91 @@ impl LabelFile {
 /// [`LabelFile::dist_subs`] and [`LabelFile::subs`].
 type SubsTable = Vec<(PathBuf, PathBuf)>;
 
+/// The inputs of a load, as [`resolve_default_paths_and_subs`] settles
+/// them.
+struct Inputs {
+    /// The base files, at least one.
+    paths: Vec<PathBuf>,
+    /// The `.homedirs` and `.local` overlays, which may not exist.
+    overlays: [PathBuf; 2],
+    dist_subs: SubsTable,
+    subs: SubsTable,
+}
+
+impl Inputs {
+    /// Given base files: the overlays are the first one's siblings.
+    fn of_paths(paths: Vec<PathBuf>, dist_subs: SubsTable, subs: SubsTable) -> Inputs {
+        let overlays = [
+            with_suffix(&paths[0], "homedirs"),
+            with_suffix(&paths[0], "local"),
+        ];
+        Inputs {
+            paths,
+            overlays,
+            dist_subs,
+            subs,
+        }
+    }
+}
+
 /// Resolve the default `file_contexts` paths when none were supplied
-/// and load the `*.subs_dist` / `*.subs` tables. The result always
-/// holds at least one path.
+/// and load the `*.subs_dist` / `*.subs` tables.
 ///
 /// On Linux the default is the `file_contexts` of `policy_root` (the
-/// system's when `None`) with its policy-wide subs tables; given paths
-/// each bring their own sibling subs tables, as AOSP's libselinux reads
-/// them on non-Android builds. Neither needs SELinux to be enabled, as
-/// in libselinux.
+/// system's when `None`) with its policy-wide subs tables. As in
+/// libselinux 3.12 (27280a14, a4509834), the base, `.subs_dist`,
+/// `.subs`, `.homedirs` and `.local` are each found on their own
+/// through the configuration roots ([`PolicyRoot::resolve`]): the
+/// `.homedirs` file is generated locally and `.subs_dist` ships with
+/// the policy, so on a system that keeps its policy under
+/// `/usr/lib/selinux` they need not share the base's directory. A base
+/// or overlay root is chosen when the file or one of its compiled forms
+/// (`.bin`, and rsguard's `.rctx` and `.bin.ra`) is readable; which form
+/// is loaded is then decided within that directory, so a compiled file
+/// in a later root never stands in for the text in an earlier one.
+///
+/// Given paths each bring their own sibling subs tables, as AOSP's
+/// libselinux reads them on non-Android builds, and are not searched.
+/// Neither needs SELinux to be enabled, as in libselinux.
+///
+/// [`PolicyRoot::resolve`]: crate::PolicyRoot::resolve
 #[cfg(not(target_os = "android"))]
 fn resolve_default_paths_and_subs(
     paths: Vec<PathBuf>,
     policy_root: Option<&crate::PolicyRoot>,
     digest: &mut Digest,
-) -> Result<(Vec<PathBuf>, SubsTable, SubsTable)> {
+) -> Result<Inputs> {
+    /// The compiled forms that make a root hold a `file_contexts` input.
+    const COMPILED: &[&str] = &[".bin", ".rctx", ".bin.ra"];
     let mut dist_subs = SubsTable::new();
     let mut subs = SubsTable::new();
     if paths.is_empty() {
-        let config = policy_root
-            .unwrap_or_else(|| crate::PolicyRoot::system())
-            .paths();
-        subs_init(config.file_context_subs_dist(), digest, &mut dist_subs)?;
-        subs_init(config.file_context_subs(), digest, &mut subs)?;
-        return Ok((vec![config.file_context().to_owned()], dist_subs, subs));
+        let root = policy_root.unwrap_or_else(|| crate::PolicyRoot::system());
+        let config = root.paths();
+        let base = config.file_context();
+        subs_init(
+            &root.resolve(config.file_context_subs_dist(), &[]),
+            digest,
+            &mut dist_subs,
+        )?;
+        subs_init(
+            &root.resolve(config.file_context_subs(), &[]),
+            digest,
+            &mut subs,
+        )?;
+        let overlays = ["homedirs", "local"].map(|s| root.resolve(&with_suffix(base, s), COMPILED));
+        return Ok(Inputs {
+            paths: vec![root.resolve(base, COMPILED)],
+            overlays,
+            dist_subs,
+            subs,
+        });
     }
     for path in &paths {
         subs_init(&with_suffix(path, "subs_dist"), digest, &mut dist_subs)?;
         subs_init(&with_suffix(path, "subs"), digest, &mut subs)?;
     }
-    Ok((paths, dist_subs, subs))
+    Ok(Inputs::of_paths(paths, dist_subs, subs))
 }
 
 /// On Android the default is one file per partition
@@ -3067,7 +3126,7 @@ fn resolve_default_paths_and_subs(
     paths: Vec<PathBuf>,
     _policy_root: Option<&crate::PolicyRoot>,
     _digest: &mut Digest,
-) -> Result<(Vec<PathBuf>, SubsTable, SubsTable)> {
+) -> Result<Inputs> {
     let paths = if paths.is_empty() {
         crate::android_contexts::ContextKind::File.existing_files(Path::new("/"))
     } else {
@@ -3080,7 +3139,7 @@ fn resolve_default_paths_and_subs(
             std::io::ErrorKind::NotFound.into(),
         ));
     }
-    Ok((paths, SubsTable::new(), SubsTable::new()))
+    Ok(Inputs::of_paths(paths, SubsTable::new(), SubsTable::new()))
 }
 
 #[cfg(not(target_os = "android"))]
@@ -3200,14 +3259,30 @@ fn file_candidates(path: &Path) -> [PathBuf; 3] {
 /// newest pick is the last candidate (`.rctx`, else `.bin`) and the
 /// oldest pick is the text file. Without a `.rctx` the choice is
 /// libselinux's.
+///
+/// As in libselinux 3.12 (a4509834), only candidates this process can
+/// read take part, so a newer `.bin` it may not read does not hide the
+/// text next to it. With none left, the error is `EACCES` if a
+/// candidate was refused (by `stat` or by the read check), else
+/// `ENOENT`.
 fn open_file(path: &Path, open_oldest: bool) -> Result<(File, PathBuf)> {
+    use crate::config::{read_access, ReadAccess};
     use std::os::unix::fs::MetadataExt;
 
     let mut found: Option<(PathBuf, Metadata)> = None;
+    let mut refused = false;
     for candidate in file_candidates(path) {
-        let Ok(meta) = metadata(&candidate) else {
-            continue;
+        let meta = match metadata(&candidate) {
+            Ok(meta) => meta,
+            Err(e) => {
+                refused |= e.raw_os_error() == Some(rustix::io::Errno::ACCESS.raw_os_error());
+                continue;
+            }
         };
+        if read_access(&candidate) == ReadAccess::Refused {
+            refused = true;
+            continue;
+        }
         let replace = match &found {
             None => true,
             Some((_, kept)) => open_oldest ^ (meta.mtime() >= kept.mtime()),
@@ -3221,7 +3296,7 @@ fn open_file(path: &Path, open_oldest: bool) -> Result<(File, PathBuf)> {
         return Err(Error::from_io_path(
             "open_file",
             path,
-            std::io::Error::from(std::io::ErrorKind::NotFound),
+            crate::config::not_found_in_roots(refused),
         ));
     };
     let file =
