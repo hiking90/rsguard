@@ -249,7 +249,8 @@ items separated by commas).
     there;
   - a lookup that reaches a regex spec whose pattern does not compile
     fails with `EINVAL`, as `compile_regex` leaves it (3.12 fails with
-    `EIO` on a match error), and `lookup_best_match` with it; a
+    `EIO` on a match error, where Android, as 3.7, finds no match), and
+    on Linux `lookup_best_match` with it; a
     partial match is assumed, and the `security.sehash` digest is what
     each release gives. Earlier rsguard took the spec as matching
     nothing;
@@ -318,18 +319,26 @@ items separated by commas).
   a `SELABEL_OPT_PATH` below the policy root; these take no
   `PolicyRoot`, and searching the system's would read a file the caller
   did not name. `open_in` and `open_default` search.
-- A `file_contexts` lookup picks, among the specs that match in the
-  nodes it visits, the one of the latest input and line, literals
-  first: libselinux 3.7's result, which AOSP's libselinux gives. 3.8
-  and later walk from the deepest node up and stop earlier, so on Linux
-  a few results differ from theirs: a `<<none>>` spec in a deeper node
-  under a later match in an ancestor (3.8 gives no label), a spec in
-  the node one level below the path's deepest one (3.8 does not try
-  it), and two literals of one pattern and input (3.8 takes the first
-  one after its `qsort`, which with glibc is the one loaded first).
-  Whether a lookup fails on a regex that does not compile already
-  follows 3.8's walk on every target, and so does `lookup_best_match`
-  stopping at such a failure on Linux.
+- A `file_contexts` lookup answers as one libselinux does: on Linux
+  3.12, which tries a literal equal to the key and then the regex specs
+  from the key's deepest node up; on Android AOSP's 3.7, which tries
+  the specs without a metacharacter and then the others, each from the
+  last one loaded, among those whose stem (first component) is none or
+  the key's. The two differ in a few cases, such as a `<<none>>` spec
+  in a deeper node under a later spec in an ancestor (no label in 3.12,
+  the ancestor's in 3.7), so a Linux answer can differ from that of a
+  system with libselinux 3.7 or earlier. libselinux 3.8 alone also
+  ranks literals of one key by file kind instead of input.
+- On Android a lookup tries the specs of the key's stem only in the
+  nodes on the key's path; libselinux 3.7 tries every one. A spec
+  elsewhere begins with a fixed prefix the key does not have, so it
+  answers only through a regex that leaves that prefix (an alternation
+  such as `/a/b/x|/a/c`), or fails the lookup in 3.7 if it does not
+  compile and comes later.
+- A `.bin.ra` archive keeps no line number for literal specs. An
+  Android lookup in one therefore puts a literal below a regex of the
+  same input that 3.7 counts as having no metacharacter (`/a/x\d`),
+  where 3.7 orders the two by line.
 - A `file_contexts` regex that uses a feature only PCRE2 has
   (lookaround, a backreference, a possessive quantifier, a conditional
   group) is dropped at load with a warning and counted in
@@ -340,9 +349,10 @@ items separated by commas).
 - libselinux 3.12 fails a lookup with `EIO` when PCRE2 hits its match
   limit on a pathological pattern and path. rsguard's DFAs do not
   backtrack and give the answer PCRE2 would give with no limit.
-- The substitution digest of `SehashInput::V3_12` hashes two literal
-  specs of the same pattern and input in the order they were loaded;
-  libselinux sorts them with `qsort`, which need not keep that order.
+- Of two literal specs of the same pattern and input, a Linux lookup
+  takes the first loaded whose file kind fits, and the substitution
+  digest of `SehashInput::V3_12` hashes them in load order; libselinux
+  sorts them with `qsort`, which need not keep that order.
 - An `XContexts` or `DbContexts` line whose context is not UTF-8 is
   skipped; libselinux returns its bytes. Patterns are matched by the C
   library's `fnmatch`, as libselinux does, so they match as they do for
