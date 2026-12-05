@@ -519,6 +519,11 @@ pub(crate) struct SpecNode {
     /// archive, owned for text-built nodes.
     stem: std::borrow::Cow<'static, str>,
     literal_specs: Vec<LiteralSpec>,
+    /// In the order they were added, which libselinux keeps (it sorts a
+    /// node's literals and children, not its regex specs) and walks, as
+    /// lookups and digests here do, in this order or its reverse. The
+    /// inputs are added in order and a text input line by line, so this
+    /// is input, then line order; a compiled `.bin` keeps its own order.
     regex_specs: Vec<RegexSpec>,
     children: Vec<SpecNode>,
 }
@@ -2718,7 +2723,7 @@ impl LabelFile {
         let (path, _) = self.deepest_path(key);
         let mut matched: Option<(usize, usize)> = None;
         for node in path.iter().rev() {
-            for spec in regexes_in_input_order(node).into_iter().rev() {
+            for spec in node.regex_specs.iter().rev() {
                 let rank = (spec.inputno, spec.lineno);
                 if matched.is_some_and(|m| rank < m) {
                     break;
@@ -2793,7 +2798,7 @@ impl LabelFile {
             }
         }
         for n in path.iter().rev() {
-            for spec in regexes_in_input_order(n).into_iter().rev() {
+            for spec in n.regex_specs.iter().rev() {
                 match spec.could_match_prefix(key) {
                     Ok(true) => matched.push(spec.digest_spec()),
                     Ok(false) => {}
@@ -2817,9 +2822,7 @@ impl LabelFile {
         let literals = sorted_literals(node, SehashInput::V3_11)
             .into_iter()
             .map(LiteralSpec::digest_spec);
-        let regexes = regexes_in_input_order(node)
-            .into_iter()
-            .map(RegexSpec::digest_spec);
+        let regexes = node.regex_specs.iter().map(RegexSpec::digest_spec);
         out.extend(literals.chain(regexes).filter(|s| s.2 != NONE_CONTEXT));
         let mut children: Vec<&SpecNode> = node.children.iter().collect();
         children.sort_by(|a, b| a.stem.cmp(&b.stem));
@@ -3048,13 +3051,6 @@ fn sorted_literals(node: &SpecNode, input: SehashInput) -> Vec<&LiteralSpec> {
     v
 }
 
-/// `node`'s regex specs in the order libselinux added them: by input,
-/// then by line.
-fn regexes_in_input_order(node: &SpecNode) -> Vec<&RegexSpec> {
-    let mut v: Vec<&RegexSpec> = node.regex_specs.iter().collect();
-    v.sort_by_key(|s| (s.inputno, s.lineno));
-    v
-}
 
 /// Hash specs as libselinux's `hash_all_partial_matches` does:
 /// `regex_str` and its NUL, the file kind, `ctx_raw` and its NUL. The
@@ -3097,7 +3093,7 @@ fn hash_spec_tree<D: sha2::Digest>(hasher: &mut D, node: &SpecNode) {
         hasher.update(lit.lookup_rec.ctx_raw.as_bytes());
         hasher.update([0u8]);
     }
-    for rx in regexes_in_input_order(node) {
+    for rx in &node.regex_specs {
         hasher.update((rx.lineno as u32).to_ne_bytes());
         hasher.update(rx.regex_str.as_bytes());
         hasher.update([0u8]);
