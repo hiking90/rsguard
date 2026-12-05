@@ -500,39 +500,22 @@ impl<'a> Hit<'a> {
             Hit::Regex(s) => s.prefix_len,
         }
     }
-}
 
-/// A spec that matched a given key, captured during `lookup` for winner
-/// selection; see [`Candidate::better_than`].
-#[cfg(target_os = "android")]
-#[derive(Clone)]
-struct Candidate<'a> {
-    hit: Hit<'a>,
-    inputno: usize,
-    is_literal: bool,
-    rule_lineno: usize,
-}
-
-#[cfg(target_os = "android")]
-impl<'a> Candidate<'a> {
-    /// libselinux's winner rules (`lookup_check_node`):
-    ///   1. a literal spec beats any regex;
-    ///   2. otherwise the spec that comes last wins: later inputno
-    ///      (local > homedirs > base), then higher lineno.
-    ///
-    /// The fixed prefix length plays no part: libselinux keeps scanning
-    /// a parent node's regexes after a child node matched, and a later
-    /// parent spec replaces the child match. `prefix_len` only ranks
-    /// aliases in [`LabelFile::lookup_best_match`].
-    ///
-    /// On a full tie (v6 literals all have lineno 0) the spec found
-    /// first stays, which is the order the compiled file lists them in.
-    fn better_than(&self, other: &Candidate<'a>) -> bool {
-        if self.is_literal != other.is_literal {
-            return self.is_literal;
+    fn regex_str(self) -> &'a str {
+        match self {
+            Hit::Literal(s) => &s.regex_str,
+            Hit::Regex(s) => &s.regex_str,
         }
-        (self.inputno, self.rule_lineno) > (other.inputno, other.rule_lineno)
     }
+}
+
+/// Which libselinux lookup [`LabelFile::lookup_as`] follows.
+#[derive(Clone, Copy)]
+enum LookupOrder {
+    /// 3.8 and later: [`LabelFile::lookup_tree`].
+    Tree,
+    /// 3.7 and earlier, and AOSP: [`LabelFile::lookup_array`].
+    Array,
 }
 
 #[derive(Default)]
@@ -597,6 +580,8 @@ pub struct LabelFile {
     digest: Digest,
     /// See [`Self::flat_spec_order`].
     flat_spec_order: OnceLock<Vec<FlatSpecRef>>,
+    /// See [`Self::stemless_nodes_v3_7`].
+    stemless_nodes_v3_7: OnceLock<Vec<Vec<usize>>>,
     /// See [`Self::substitution_digest`]; one per [`SehashAlgorithm`],
     /// SHA-1 first.
     substitution_digests: [OnceLock<Vec<u8>>; 2],
@@ -1267,6 +1252,7 @@ impl LabelFile {
             validated_contexts: HashMap::new(),
             digest: Digest::default(),
             flat_spec_order: OnceLock::new(),
+            stemless_nodes_v3_7: OnceLock::new(),
             substitution_digests: Default::default(),
             grafted_archives: 0,
             mmap_regions: Vec::new(),
@@ -2385,14 +2371,16 @@ impl LabelFile {
         }
     }
 
-    /// Walk the SpecNode stem tree from root and visit every node on the
-    /// path that could possibly contain a matching spec. The tree is
-    /// organized by literal path segment, so we descend by comparing
-    /// successive `/segment` slices of `key` against `node.children[i].stem`.
-    ///
-    /// `visit` is called for the root and every reachable node — the root
-    /// holds catch-all regex specs and must always be considered.
-    #[cfg(target_os = "android")]
+    /// Visit, root first, the nodes on `key`'s path that can hold specs
+    /// libselinux 3.7 tries for it: the root, which holds most specs
+    /// without a stem ([`stem_v3_7`]), and the nodes of the key's
+    /// components followed by `/`, and the child of the last one named
+    /// by the key's last component, which hold specs whose stem is the
+    /// key's ([`key_stem_v3_7`]). A key with one component has no stem,
+    /// so no node below the root is visited. A spec of the key's stem
+    /// elsewhere begins with a fixed prefix the key does not have, so it
+    /// matches only through a regex that leaves its prefix (an
+    /// alternation). The caller still checks each spec's stem.
     fn descend_tree<'a, F: FnMut(&'a SpecNode)>(&'a self, key: &[u8], mut visit: F) {
         visit(&self.root);
         let mut node: &SpecNode = &self.root;
@@ -2425,11 +2413,16 @@ impl LabelFile {
                 None => return,
             }
         }
-        // After the loop, the input may still have a trailing segment
-        // (the leaf filename, or a prefix without trailing '/'). Try to
-        // descend one more step on that segment so a node like
-        // `/var/log` is visited even when the input is exactly that.
-        if p < bytes.len() && bytes[p] == b'/' && p + 1 < bytes.len() {
+        // The key's last component names a child whose specs share the
+        // key's stem (`/var/log/x|/var/log` sits in node `var/log` and
+        // matches the key `/var/log`). Without a descent the
+        // key has one component and no stem, and 3.7 tries no spec below
+        // the root.
+        if !std::ptr::eq(node, &self.root)
+            && p < bytes.len()
+            && bytes[p] == b'/'
+            && p + 1 < bytes.len()
+        {
             let segment = &key[p + 1..];
             for child in &node.children {
                 if child.stem.as_bytes() == segment {
@@ -2452,61 +2445,6 @@ impl LabelFile {
             Ok(specs) => specs.is_some_and(|specs| !specs.is_empty()),
             Err(_) => true,
         }
-    }
-
-    /// Gather `node`'s specs that match `key` into `best`. A regex spec
-    /// that cannot be matched ([`MatchError`]) sets `failed`.
-    #[cfg(target_os = "android")]
-    fn collect_candidates<'a>(
-        node: &'a SpecNode,
-        key: &[u8],
-        wanted: FileKind,
-        best: &mut Option<Candidate<'a>>,
-        failed: &mut bool,
-    ) {
-        for lit in &node.literal_specs {
-            if !lit.file_kind.covers(wanted) {
-                continue;
-            }
-            if !lit.matches(key) {
-                continue;
-            }
-            let cand = Candidate {
-                hit: Hit::Literal(lit),
-                inputno: lit.inputno,
-                is_literal: true,
-                rule_lineno: lit.lineno,
-            };
-            replace_if_better(best, cand);
-        }
-        for spec in &node.regex_specs {
-            if !spec.file_kind.covers(wanted) {
-                continue;
-            }
-            match spec.matches(key) {
-                Ok(true) => {}
-                Ok(false) => continue,
-                Err(_) => {
-                    *failed = true;
-                    continue;
-                }
-            }
-            let cand = Candidate {
-                hit: Hit::Regex(spec),
-                inputno: spec.inputno,
-                is_literal: false,
-                rule_lineno: spec.lineno,
-            };
-            replace_if_better(best, cand);
-        }
-    }
-}
-
-#[cfg(target_os = "android")]
-fn replace_if_better<'a>(slot: &mut Option<Candidate<'a>>, cand: Candidate<'a>) {
-    match slot {
-        Some(prev) if !cand.better_than(prev) => {}
-        _ => *slot = Some(cand),
     }
 }
 
@@ -2532,7 +2470,24 @@ impl LabelFile {
         self.lookup_bytes(key.as_ref().as_bytes(), mode)
     }
 
+    /// [`Self::lookup`] as libselinux 3.7 and earlier, and AOSP, answer
+    /// it: the order Android's lookups follow, for comparing with such a
+    /// libselinux on Linux. Not part of the public API.
+    #[doc(hidden)]
+    pub fn lookup_v3_7(&self, key: impl AsRef<OsStr>, mode: u32) -> Result<LookupRecord> {
+        self.lookup_as(key.as_ref().as_bytes(), mode, LookupOrder::Array)
+    }
+
     fn lookup_bytes(&self, key: &[u8], mode: u32) -> Result<LookupRecord> {
+        let order = if cfg!(target_os = "android") {
+            LookupOrder::Array
+        } else {
+            LookupOrder::Tree
+        };
+        self.lookup_as(key, mode, order)
+    }
+
+    fn lookup_as(&self, key: &[u8], mode: u32, order: LookupOrder) -> Result<LookupRecord> {
         let not_found = |path_key: &[u8]| {
             Error::from_io_path(
                 "lookup",
@@ -2553,11 +2508,10 @@ impl LabelFile {
         let path_key: &[u8] = path_key.as_ref();
         let wanted = FileKind::from_mode(mode);
 
-        #[cfg(not(target_os = "android"))]
-        let found = self.lookup_tree(path_key, wanted);
-        #[cfg(target_os = "android")]
-        let found = self.lookup_candidates(path_key, wanted);
-
+        let found = match order {
+            LookupOrder::Tree => self.lookup_tree(path_key, wanted),
+            LookupOrder::Array => self.lookup_array(path_key, wanted),
+        };
         let hit = match found {
             Ok(Some(hit)) => hit,
             Ok(None) => return Err(not_found(path_key)),
@@ -2575,8 +2529,21 @@ impl LabelFile {
             None => crate::SecurityContext::from_raw(&*found.ctx_raw),
         };
         let mut rec = LookupRecord::new(ctx, true, found.lineno as u32);
-        rec.prefix_len = hit.prefix_len() as u32;
-        rec.is_literal = matches!(hit, Hit::Literal(_));
+        // `lookup_best_match` ranks by these. 3.7 takes both from
+        // `spec_hasMetaChars`: a spec without a metacharacter is exact,
+        // and the fixed prefix is the raw pattern up to the first one.
+        let (prefix_len, is_literal) = match order {
+            LookupOrder::Tree => (hit.prefix_len(), matches!(hit, Hit::Literal(_))),
+            LookupOrder::Array => {
+                let regex = hit.regex_str();
+                match flat_meta_prefix(regex) {
+                    Some(len) => (len, false),
+                    None => (regex.len(), true),
+                }
+            }
+        };
+        rec.prefix_len = prefix_len as u32;
+        rec.is_literal = is_literal;
         Ok(rec)
     }
 
@@ -2602,7 +2569,6 @@ impl LabelFile {
     /// The path is walked by recursion ([`Self::tree_step`]) rather than
     /// collected, so a lookup, which restorecon makes for every file,
     /// allocates nothing.
-    #[cfg_attr(target_os = "android", allow(dead_code))]
     fn lookup_tree(
         &self,
         key: &[u8],
@@ -2621,7 +2587,6 @@ impl LabelFile {
     /// `lookup_find_deepest_node` descends ([`Self::deepest_path`]), or,
     /// with no such child, this node's literals; then this node's regex
     /// specs. `Break` ends the lookup with its answer.
-    #[cfg_attr(target_os = "android", allow(dead_code))]
     fn tree_step<'a>(
         node: &'a SpecNode,
         key: &[u8],
@@ -2692,29 +2657,101 @@ impl LabelFile {
         Ok(ControlFlow::Continue(()))
     }
 
-    /// The lookup Android had before it followed libselinux 3.7: the
-    /// best of every spec matched in the nodes `descend_tree` visits,
-    /// failing as 3.8 does on a spec it cannot match.
-    #[cfg(target_os = "android")]
-    fn lookup_candidates(
-        &self,
+    /// libselinux 3.7's lookup (`lookup_all`), which AOSP's libselinux
+    /// keeps: the specs as one array, those with a metacharacter
+    /// ([`flat_meta_prefix`]) first and then the others, each part in
+    /// load order, tried from the end; the first that matches answers.
+    /// `None` when none does or the answer is `<<none>>`.
+    ///
+    /// 3.7 tries a spec only if its stem ([`stem_v3_7`]) is none or the
+    /// key's ([`key_stem_v3_7`]); this checks that of every spec in the
+    /// nodes it visits: those [`Self::descend_tree`] visits, and those
+    /// that hold a spec without a stem ([`Self::stemless_nodes_v3_7`]).
+    /// rsguard places specs by the fixed prefix 3.12 reads, which can put
+    /// a spec 3.7 never tries for the key on the key's path (a stem such
+    /// as `/a\d` or `/a\-b`), or a spec without a stem off it (`/a\.b/`).
+    ///
+    /// Rather than walking the specs in array order, one pass keeps the
+    /// matched spec and the failed spec that come last in the array, by
+    /// metacharacter part, input, line, and then the order visited,
+    /// which follows the array's order between specs that tie. The
+    /// lookup fails if the failed spec comes later, as 3.7 meets it
+    /// first:
+    ///
+    /// - A regex whose DFA does not build fails it with `EINVAL`, as
+    ///   `compile_regex` does.
+    /// - A match error is `ENOENT` in 3.7, so the lookup finds nothing.
+    fn lookup_array<'a>(
+        &'a self,
         key: &[u8],
         wanted: FileKind,
-    ) -> std::result::Result<Option<Hit<'_>>, MatchError> {
-        let mut best: Option<Candidate<'_>> = None;
-        let mut failed = false;
+    ) -> std::result::Result<Option<Hit<'a>>, MatchError> {
+        /// Where a spec sits in 3.7's array: later is tried first.
+        type Rank = (bool, usize, usize, usize);
+        let rank = |regex: &str, inputno: usize, lineno: usize, visited: usize| -> Rank {
+            (flat_meta_prefix(regex).is_none(), inputno, lineno, visited)
+        };
+        let key_stem = key_stem_v3_7(key);
+        let tried = |regex: &str| stem_v3_7(regex).is_none_or(|s| key_stem == Some(s));
+        let stemless = self.stemless_nodes_v3_7();
+        let mut on_path: Vec<*const SpecNode> = Vec::new();
+        let mut visited = 0usize;
+        let mut best: Option<(Rank, Hit<'a>)> = None;
+        let mut failed: Option<(Rank, MatchError)> = None;
+        let mut visit = |node: &'a SpecNode| {
+            for spec in &node.literal_specs {
+                visited += 1;
+                if spec.file_kind.covers(wanted) && spec.matches(key) && tried(&spec.regex_str) {
+                    let r = rank(&spec.regex_str, spec.inputno, spec.lineno, visited);
+                    if best.as_ref().is_none_or(|(b, _)| r > *b) {
+                        best = Some((r, Hit::Literal(spec)));
+                    }
+                }
+            }
+            for spec in &node.regex_specs {
+                visited += 1;
+                if !spec.file_kind.covers(wanted) || !tried(&spec.regex_str) {
+                    continue;
+                }
+                // 3.7 answers before a spec that comes earlier than the
+                // best match so far, so it need not be matched.
+                let r = rank(&spec.regex_str, spec.inputno, spec.lineno, visited);
+                if best.as_ref().is_some_and(|(b, _)| r < *b) {
+                    continue;
+                }
+                match spec.matches(key) {
+                    Ok(false) => {}
+                    Ok(true) => best = Some((r, Hit::Regex(spec))),
+                    Err(e) => {
+                        if failed.as_ref().is_none_or(|(f, _)| r > *f) {
+                            failed = Some((r, e));
+                        }
+                    }
+                }
+            }
+        };
         self.descend_tree(key, |node| {
-            Self::collect_candidates(node, key, wanted, &mut best, &mut failed);
+            if !stemless.is_empty() {
+                on_path.push(node);
+            }
+            visit(node);
         });
-        // A spec that cannot be matched fails the lookup only if
-        // libselinux reaches it; a literal answers before any regex.
-        if failed && !best.as_ref().is_some_and(|c| c.is_literal) {
-            if let Some(e) = self.unmatchable_reached(key, wanted) {
-                return Err(e);
+        for path in stemless {
+            let node = path.iter().fold(&self.root, |n, &i| &n.children[i]);
+            if !on_path.contains(&std::ptr::from_ref(node)) {
+                visit(node);
+            }
+        }
+        if let Some((f, e)) = failed {
+            if best.as_ref().is_none_or(|(b, _)| f > *b) {
+                return match e {
+                    MatchError::Build => Err(e),
+                    MatchError::Quit => Ok(None),
+                };
             }
         }
         Ok(best
-            .map(|c| c.hit)
+            .map(|(_, hit)| hit)
             .filter(|hit| hit.lookup_rec().ctx_raw != NONE_CONTEXT))
     }
 
@@ -2856,49 +2893,6 @@ impl LabelFile {
         (path, None)
     }
 
-    /// The error a lookup of `key` meets, if libselinux 3.12's
-    /// `lookup_check_node` reaches a regex spec it cannot match before
-    /// its answer is settled. It tries the deepest node's literals
-    /// first (a literal answer is the caller's to check), then the
-    /// regex specs of that node and each ancestor, last added first: in
-    /// the deepest node until one matches, in an ancestor only those
-    /// that outrank the match so far; a `<<none>>` match ends the walk.
-    /// A match in a shallower node does not hide a spec in a deeper one,
-    /// and a node below the deepest is not tried.
-    ///
-    /// Android's lookup still uses this to decide whether it fails,
-    /// while it picks the winner by rank over every node visited
-    /// (`collect_candidates`). Its libselinux is 3.7 based, so the
-    /// failure should follow 3.7's flat array instead.
-    #[cfg(target_os = "android")]
-    fn unmatchable_reached(&self, key: &[u8], wanted: FileKind) -> Option<MatchError> {
-        let (path, _) = self.deepest_path(key);
-        let mut matched: Option<(usize, usize)> = None;
-        for node in path.iter().rev() {
-            for spec in node.regex_specs.iter().rev() {
-                let rank = (spec.inputno, spec.lineno);
-                if matched.is_some_and(|m| rank < m) {
-                    break;
-                }
-                if !spec.file_kind.covers(wanted) {
-                    continue;
-                }
-                match spec.matches(key) {
-                    // A `<<none>>` match ends libselinux's lookup there,
-                    // with `ENOENT`.
-                    Ok(true) if spec.lookup_rec.ctx_raw == NONE_CONTEXT => return None,
-                    Ok(true) => {
-                        matched = Some(rank);
-                        break;
-                    }
-                    Ok(false) => {}
-                    Err(e) => return Some(e),
-                }
-            }
-        }
-        None
-    }
-
     /// The specs the tree lookup of libselinux 3.8 and later,
     /// `lookup_all(key, partial, find_all)`, returns, in its order. The
     /// partial-match digest hashes them in this order, so it must be
@@ -3028,6 +3022,30 @@ impl LabelFile {
             stack.extend(node.children.iter().rev());
         }
         out
+    }
+
+    /// The nodes below the root that hold a spec without a 3.7 stem
+    /// ([`stem_v3_7`]), as child indices from the root. 3.7 tries such a
+    /// spec for every key, wherever rsguard placed it. Usually empty;
+    /// computed once.
+    fn stemless_nodes_v3_7(&self) -> &[Vec<usize>] {
+        fn walk(node: &SpecNode, path: &mut Vec<usize>, out: &mut Vec<Vec<usize>>) {
+            for (i, child) in node.children.iter().enumerate() {
+                path.push(i);
+                let literals = child.literal_specs.iter().map(|s| &*s.regex_str);
+                let regexes = child.regex_specs.iter().map(|s| &*s.regex_str);
+                if literals.chain(regexes).any(|r| stem_v3_7(r).is_none()) {
+                    out.push(path.clone());
+                }
+                walk(child, path, out);
+                path.pop();
+            }
+        }
+        self.stemless_nodes_v3_7.get_or_init(|| {
+            let mut out = Vec::new();
+            walk(&self.root, &mut Vec::new(), &mut out);
+            out
+        })
     }
 
     /// Every spec in the order of libselinux 3.7's spec array after
@@ -3168,22 +3186,47 @@ impl RegexSpec {
     }
 }
 
-/// libselinux 3.7's `spec_hasMetaChars`: whether `regex` has one of
-/// `. ^ $ ? * + | [ ( {` outside a `\` escape. Unlike
-/// [`regex_has_meta_chars`], a closing bracket is not a metacharacter
-/// and any escaped character is skipped.
-fn flat_has_meta_chars(regex: &str) -> bool {
-    let mut bytes = regex.bytes();
-    while let Some(b) = bytes.next() {
+/// libselinux 3.7's `spec_hasMetaChars`: the byte offset of the first
+/// of `. ^ $ ? * + | [ ( {` in `regex` outside a `\` escape, which 3.7
+/// keeps as the spec's fixed prefix length; `None` when there is none.
+/// Unlike [`regex_has_meta_chars`], a closing bracket is not a
+/// metacharacter, any escaped character is skipped, and the escapes
+/// count in the length.
+fn flat_meta_prefix(regex: &str) -> Option<usize> {
+    let mut bytes = regex.bytes().enumerate();
+    while let Some((i, b)) = bytes.next() {
         match b {
-            b'.' | b'^' | b'$' | b'?' | b'*' | b'+' | b'|' | b'[' | b'(' | b'{' => return true,
+            b'.' | b'^' | b'$' | b'?' | b'*' | b'+' | b'|' | b'[' | b'(' | b'{' => return Some(i),
             b'\\' => {
                 bytes.next();
             }
             _ => {}
         }
     }
-    false
+    None
+}
+
+/// Whether [`flat_meta_prefix`] finds a metacharacter.
+fn flat_has_meta_chars(regex: &str) -> bool {
+    flat_meta_prefix(regex).is_some()
+}
+
+/// libselinux 3.7's stem of a spec (`get_stem_from_spec`): `regex` up to
+/// the first `/` after its first byte, if no byte before it is one of
+/// `. ^ $ ? * + | [ ( {`. Escapes are not read: `/a\.b/` has no stem
+/// and `/a\-b/` has the stem `/a\-b`.
+fn stem_v3_7(regex: &str) -> Option<&[u8]> {
+    let bytes = regex.as_bytes();
+    let end = 1 + bytes.get(1..)?.iter().position(|&b| b == b'/')?;
+    let stem = &bytes[..end];
+    (!stem.iter().any(|b| b".^$?*+|[({".contains(b))).then_some(stem)
+}
+
+/// libselinux 3.7's stem of a key (`get_stem_from_file_name`): `key` up
+/// to the first `/` after its first byte; none without one.
+fn key_stem_v3_7(key: &[u8]) -> Option<&[u8]> {
+    let end = 1 + key.get(1..)?.iter().position(|&b| b == b'/')?;
+    Some(&key[..end])
 }
 
 /// `node`'s literal specs in the array order of `input`'s release
@@ -3326,15 +3369,26 @@ impl LabelFile {
                 {
                     return Err(e);
                 }
+                // Only a "no match" is kept: when nothing answers,
+                // libselinux ends with `ENOENT` whatever made the lookups
+                // it passed over fail.
                 Err(e) => {
-                    first_err.get_or_insert(e);
+                    if e.errno().is_none_or(|n| n == rustix::io::Errno::NOENT) {
+                        first_err.get_or_insert(e);
+                    }
                 }
             }
         }
 
         match best {
             Some(rec) => Ok(rec),
-            None => Err(first_err.unwrap_or_else(|| Error::operation_failed("lookup_best_match"))),
+            None => Err(first_err.unwrap_or_else(|| {
+                Error::from_io_path(
+                    "lookup_best_match",
+                    Path::new(key),
+                    std::io::Error::from(std::io::ErrorKind::NotFound),
+                )
+            })),
         }
     }
 }
@@ -5235,6 +5289,8 @@ mod tests {
         assert!(!flat_has_meta_chars("/a/b\\.c"));
         assert!(!flat_has_meta_chars("/a]b)c}"));
         assert!(!flat_has_meta_chars("/a\\"));
+        assert_eq!(flat_meta_prefix("/a\\.b.*"), Some(5));
+        assert_eq!(flat_meta_prefix("(/a)?"), Some(0));
     }
 
     #[test]
@@ -5310,6 +5366,16 @@ mod tests {
             let err = best.unwrap_err();
             assert_eq!(err.errno(), Some(rustix::io::Errno::INVAL), "{err}");
         }
+        // When every lookup fails, Android (3.7) ends with ENOENT.
+        let err = lf
+            .lookup_best_match("/a/other", &["/a/b2"], 0)
+            .err()
+            .unwrap();
+        if cfg!(target_os = "android") {
+            assert_eq!(err.errno(), None, "{err}");
+        } else {
+            assert_eq!(err.errno(), Some(rustix::io::Errno::INVAL), "{err}");
+        }
         // An empty key: ENOENT without specs, EINVAL with them.
         let empty = LabelFile::from_bytes(b"").unwrap();
         assert_eq!(empty.lookup("", 0).err().unwrap().errno(), None);
@@ -5346,23 +5412,114 @@ mod tests {
     /// spec in a deeper one, and a node below the deepest is not tried.
     #[test]
     fn a_spec_that_cannot_be_matched_is_met_in_libselinux_order() {
-        // `/.*` (root, line 2) outranks the broken spec (node `d`, line
-        // 1), but libselinux tries node `d` first.
-        let lf = label_with_broken_regex("/d/p.*\tu:r:p_t:s0\n/.*\tu:r:default_t:s0\n", "/d/p.*");
-        let err = lf.lookup("/d/x", 0).err().expect("the lookup fails");
-        assert_eq!(err.errno(), Some(rustix::io::Errno::INVAL), "{err}");
+        const INVAL: Option<rustix::io::Errno> = Some(rustix::io::Errno::INVAL);
+        let tree = |lf: &LabelFile, key: &str| lf.lookup_as(key.as_bytes(), 0, LookupOrder::Tree);
+        let array = |lf: &LabelFile, key: &str| lf.lookup_as(key.as_bytes(), 0, LookupOrder::Array);
+        let errno = |r: Result<LookupRecord>| r.err().expect("the lookup fails").errno();
 
-        // The deepest node of `/d/b` is `d`; node `d/b` is not tried.
+        // `/.*` (root, line 2) outranks the broken spec (node `d`, line
+        // 1): 3.12 tries node `d` first, 3.7 the later line.
+        let lf = label_with_broken_regex("/d/p.*\tu:r:p_t:s0\n/.*\tu:r:default_t:s0\n", "/d/p.*");
+        assert_eq!(errno(tree(&lf, "/d/x")), INVAL);
+        assert_eq!(array(&lf, "/d/x").unwrap().raw(), "u:r:default_t:s0");
+
+        // The deepest node of `/d/b` is `d`, so 3.12 does not try node
+        // `d/b`; 3.7 tries every spec of the stem `/d`.
         let lf =
             label_with_broken_regex("/.*\tu:r:default_t:s0\n/d/b/p.*\tu:r:p_t:s0\n", "/d/b/p.*");
-        assert_eq!(lf.lookup("/d/b", 0).unwrap().raw(), "u:r:default_t:s0");
-        assert!(lf.lookup("/d/b/x", 0).is_err());
+        assert_eq!(tree(&lf, "/d/b").unwrap().raw(), "u:r:default_t:s0");
+        assert_eq!(errno(array(&lf, "/d/b")), INVAL);
+        assert_eq!(errno(tree(&lf, "/d/b/x")), INVAL);
+        assert_eq!(errno(array(&lf, "/d/b/x")), INVAL);
 
-        // A `<<none>>` match ends the walk before the ancestor's broken
-        // spec: no match (ENOENT, which a lookup reports by kind).
+        // A `<<none>>` match ends the 3.12 walk before the ancestor's
+        // broken spec: no match (ENOENT, which a lookup reports by kind).
+        // 3.7 tries the later line first.
         let lf = label_with_broken_regex("/d/x.*\t<<none>>\n/.*\tu:r:default_t:s0\n", "/.*");
-        let err = lf.lookup("/d/xy", 0).err().expect("the lookup fails");
-        assert_eq!(err.errno(), None, "{err}");
+        assert_eq!(errno(tree(&lf, "/d/xy")), None);
+        assert_eq!(errno(array(&lf, "/d/xy")), INVAL);
+    }
+
+    /// The answers of libselinux 3.7's `lookup_all`, which AOSP keeps,
+    /// where 3.12's tree walk differs, and the prefix and exactness 3.7
+    /// gives `lookup_best_match`.
+    #[test]
+    fn the_array_lookup_answers_in_libselinux_3_7_order() {
+        let label = |text: &str| label_from_text(text);
+        let array = |lf: &LabelFile, key: &str| {
+            let rec = lf.lookup_as(key.as_bytes(), 0, LookupOrder::Array);
+            rec.ok().map(|r| r.raw().to_owned())
+        };
+        let tree = |lf: &LabelFile, key: &str| {
+            let rec = lf.lookup_as(key.as_bytes(), 0, LookupOrder::Tree);
+            rec.ok().map(|r| r.raw().to_owned())
+        };
+
+        // A later line wins over a deeper `<<none>>`, and a spec in a node
+        // below the key's deepest one is tried, if it shares the key's
+        // stem: a key of one component has none.
+        let lf = label(
+            "/.*\tu:r:default_t:s0\n\
+             /a/n/.*\t<<none>>\n\
+             /a/.*\tu:r:a_t:s0\n\
+             /a/b/c|/a/b\tu:r:ab_t:s0\n\
+             /b/x|/b\tu:r:bx_t:s0\n",
+        );
+        assert_eq!(array(&lf, "/a/n/x").as_deref(), Some("u:r:a_t:s0"));
+        assert_eq!(tree(&lf, "/a/n/x"), None);
+        assert_eq!(array(&lf, "/a/b").as_deref(), Some("u:r:ab_t:s0"));
+        assert_eq!(tree(&lf, "/a/b").as_deref(), Some("u:r:a_t:s0"));
+        assert_eq!(array(&lf, "/b").as_deref(), Some("u:r:default_t:s0"));
+
+        // `\d` keeps the spec out of the literals, but 3.7 has no
+        // metacharacter in it: it is tried with the exact specs, before
+        // the later regex, and is exact to `lookup_best_match`, its fixed
+        // prefix the whole raw pattern.
+        let lf = label("/a/x\\d\tu:r:x_t:s0\n/a/.*\tu:r:a_t:s0\n");
+        assert_eq!(array(&lf, "/a/x1").as_deref(), Some("u:r:x_t:s0"));
+        assert_eq!(tree(&lf, "/a/x1").as_deref(), Some("u:r:a_t:s0"));
+        let rec = lf.lookup_v3_7("/a/x1", 0).unwrap();
+        assert!(rec.is_literal);
+        assert_eq!(rec.prefix_len, 6);
+        // A regex's fixed prefix ends at its first metacharacter, escapes
+        // counted.
+        let rec = lf.lookup_v3_7("/a/y", 0).unwrap();
+        assert!(!rec.is_literal);
+        assert_eq!(rec.prefix_len, 3);
+        let lf = label("/a\\.b.*\tu:r:ab_t:s0\n");
+        assert_eq!(lf.lookup_v3_7("/a.bc", 0).unwrap().prefix_len, 5);
+        assert_eq!(
+            lf.lookup_as(b"/a.bc", 0, LookupOrder::Tree)
+                .unwrap()
+                .prefix_len,
+            4
+        );
+
+        // 3.7 reads a spec's stem from the raw pattern: `/a\d` and `/a\-b`
+        // are stems no key has, so those specs are never tried, wherever
+        // rsguard placed them; a spec without a leading `/` neither.
+        let lf = label(
+            "/.*\tu:r:default_t:s0\n\
+             /a\\d/b\tu:r:ab_t:s0\n\
+             /a\\-b/c\tu:r:dash_t:s0\n\
+             a/p\tu:r:rel_t:s0\n",
+        );
+        assert_eq!(array(&lf, "/a1/b").as_deref(), Some("u:r:default_t:s0"));
+        assert_eq!(array(&lf, "/a-b/c").as_deref(), Some("u:r:default_t:s0"));
+        assert_eq!(tree(&lf, "/a-b/c").as_deref(), Some("u:r:dash_t:s0"));
+        // `/a\.b/` has no 3.7 stem, so its spec is tried for every key,
+        // though rsguard placed it in node `a.b`.
+        let lf = label_with_broken_regex(
+            "/.*\tu:r:default_t:s0\n/a\\.b/p.*\tu:r:p_t:s0\n",
+            "/a\\.b/p.*",
+        );
+        assert_eq!(lf.stemless_nodes_v3_7(), [vec![0]]);
+        let err = lf
+            .lookup_as(b"/etc/x", 0, LookupOrder::Array)
+            .err()
+            .unwrap();
+        assert_eq!(err.errno(), Some(rustix::io::Errno::INVAL), "{err}");
+        assert_eq!(tree(&lf, "/etc/x").as_deref(), Some("u:r:default_t:s0"));
     }
 
     /// `text` loaded, and a function that answers a key and mode with
