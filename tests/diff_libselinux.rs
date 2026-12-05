@@ -2314,6 +2314,53 @@ fn lookup_errors_and_best_match_match_libselinux() {
     }
 }
 
+/// The answers of libselinux 3.8 and later's tree lookup where the best
+/// spec over every node visited (3.7's answer) differs: a deeper
+/// `<<none>>` under a later spec in an ancestor, a spec in a node below
+/// the key's deepest one, and two literals of one key and input.
+#[test]
+fn lookups_follow_the_tree_of_libselinux() {
+    if loaded_libselinux_release().is_some_and(|r| r < (3, 8)) {
+        eprintln!("SKIP lookups_follow_the_tree_of_libselinux: before 3.8");
+        return;
+    }
+    let cases: [(&str, &[u8], &[&str]); 3] = [
+        (
+            "tree-ancestor",
+            b"/a/b/.*\tsystem_u:object_r:etc_t:s0\n\
+              /a/n/.*\t<<none>>\n\
+              /a/.*\tsystem_u:object_r:var_log_t:s0\n\
+              /a/c/.*\tsystem_u:object_r:bin_t:s0\n",
+            &["/a/b/x", "/a/c/x", "/a/n/x", "/a/x"],
+        ),
+        (
+            "tree-below",
+            b"/.*\tsystem_u:object_r:default_t:s0\n\
+              /a/b/c|/a/b\tsystem_u:object_r:etc_t:s0\n",
+            &["/a/b", "/a/b/c", "/a"],
+        ),
+        (
+            "tree-literal-tie",
+            b"/l\t--\tsystem_u:object_r:etc_t:s0\n\
+              /l\tsystem_u:object_r:bin_t:s0\n\
+              /.*\tsystem_u:object_r:default_t:s0\n\
+              /n\t<<none>>\n",
+            &["/l", "/n", "/x"],
+        ),
+    ];
+    for (name, fc, keys) in cases {
+        let theirs = file_labeler(name, fc);
+        let ours = rsguard_with(name, fc, &[]);
+        for key in keys {
+            assert_eq!(
+                rsguard_lookup(&ours, key, &[]),
+                libselinux_lookup(&theirs, key, &[]),
+                "{name}: {key}"
+            );
+        }
+    }
+}
+
 /// rsguard's partial-match digest, computed with the loaded
 /// libselinux's input ([`libselinux_sehash_input`]) and hash length,
 /// equals libselinux's `selabel_get_digests_all_partial_matches` for

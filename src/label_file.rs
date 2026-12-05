@@ -17,6 +17,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::fs::{metadata, File, Metadata};
+use std::ops::ControlFlow;
 use std::sync::Arc;
 // `Read` is only used by `subs_init`, which is itself
 // `#[cfg(not(target_os = "android"))]`.
@@ -478,19 +479,41 @@ impl LiteralSpec {
     }
 }
 
+/// The spec a lookup settles on.
+#[derive(Clone, Copy)]
+enum Hit<'a> {
+    Literal(&'a LiteralSpec),
+    Regex(&'a RegexSpec),
+}
+
+impl<'a> Hit<'a> {
+    fn lookup_rec(self) -> &'a SelabelLookupRec {
+        match self {
+            Hit::Literal(s) => &s.lookup_rec,
+            Hit::Regex(s) => &s.lookup_rec,
+        }
+    }
+
+    fn prefix_len(self) -> usize {
+        match self {
+            Hit::Literal(s) => s.prefix_len,
+            Hit::Regex(s) => s.prefix_len,
+        }
+    }
+}
+
 /// A spec that matched a given key, captured during `lookup` for winner
 /// selection; see [`Candidate::better_than`].
+#[cfg(target_os = "android")]
 #[derive(Clone)]
 struct Candidate<'a> {
-    ctx_raw: &'a str,
-    ctx_trans: Option<&'a str>,
-    lineno: usize,
-    prefix_len: usize,
+    hit: Hit<'a>,
     inputno: usize,
     is_literal: bool,
     rule_lineno: usize,
 }
 
+#[cfg(target_os = "android")]
 impl<'a> Candidate<'a> {
     /// libselinux's winner rules (`lookup_check_node`):
     ///   1. a literal spec beats any regex;
@@ -2369,6 +2392,7 @@ impl LabelFile {
     ///
     /// `visit` is called for the root and every reachable node — the root
     /// holds catch-all regex specs and must always be considered.
+    #[cfg(target_os = "android")]
     fn descend_tree<'a, F: FnMut(&'a SpecNode)>(&'a self, key: &[u8], mut visit: F) {
         visit(&self.root);
         let mut node: &SpecNode = &self.root;
@@ -2432,6 +2456,7 @@ impl LabelFile {
 
     /// Gather `node`'s specs that match `key` into `best`. A regex spec
     /// that cannot be matched ([`MatchError`]) sets `failed`.
+    #[cfg(target_os = "android")]
     fn collect_candidates<'a>(
         node: &'a SpecNode,
         key: &[u8],
@@ -2447,10 +2472,7 @@ impl LabelFile {
                 continue;
             }
             let cand = Candidate {
-                ctx_raw: &lit.lookup_rec.ctx_raw,
-                ctx_trans: lit.lookup_rec.ctx_trans.as_deref(),
-                lineno: lit.lookup_rec.lineno,
-                prefix_len: lit.prefix_len,
+                hit: Hit::Literal(lit),
                 inputno: lit.inputno,
                 is_literal: true,
                 rule_lineno: lit.lineno,
@@ -2470,10 +2492,7 @@ impl LabelFile {
                 }
             }
             let cand = Candidate {
-                ctx_raw: &spec.lookup_rec.ctx_raw,
-                ctx_trans: spec.lookup_rec.ctx_trans.as_deref(),
-                lineno: spec.lookup_rec.lineno,
-                prefix_len: spec.prefix_len,
+                hit: Hit::Regex(spec),
                 inputno: spec.inputno,
                 is_literal: false,
                 rule_lineno: spec.lineno,
@@ -2483,6 +2502,7 @@ impl LabelFile {
     }
 }
 
+#[cfg(target_os = "android")]
 fn replace_if_better<'a>(slot: &mut Option<Candidate<'a>>, cand: Candidate<'a>) {
     match slot {
         Some(prev) if !cand.better_than(prev) => {}
@@ -2495,9 +2515,15 @@ fn replace_if_better<'a>(slot: &mut Option<Candidate<'a>>, cand: Candidate<'a>) 
 /// backend in scope.
 impl LabelFile {
     /// Look up the policy-prescribed context for `key`. `mode` is a
-    /// POSIX file mode (`stat::st_mode` or 0 for "any kind"). Returns
-    /// the highest-priority matching spec — local overrides homedirs
-    /// overrides base.
+    /// POSIX file mode (`stat::st_mode` or 0 for "any kind").
+    ///
+    /// The spec that answers is the one libselinux picks: on Linux 3.12's
+    /// tree walk, where a literal equal to the key answers first and the
+    /// regex specs are tried from the key's deepest node up; on Android
+    /// AOSP's 3.7, where the specs are tried as one array from the last
+    /// one loaded. Either way a later input (local, then homedirs, then
+    /// base) and a later line rank higher, and a `<<none>>` answer is
+    /// [`ErrorKind::NotFound`](std::io::ErrorKind::NotFound).
     ///
     /// `key` is matched as bytes, like libselinux: a path that is not
     /// valid UTF-8 is looked up as-is. Callers holding a raw byte
@@ -2527,40 +2553,169 @@ impl LabelFile {
         let path_key: &[u8] = path_key.as_ref();
         let wanted = FileKind::from_mode(mode);
 
-        let mut best: Option<Candidate<'_>> = None;
-        let mut failed = false;
-        self.descend_tree(path_key, |node| {
-            Self::collect_candidates(node, path_key, wanted, &mut best, &mut failed);
-        });
+        #[cfg(not(target_os = "android"))]
+        let found = self.lookup_tree(path_key, wanted);
+        #[cfg(target_os = "android")]
+        let found = self.lookup_candidates(path_key, wanted);
 
-        // A spec that cannot be matched fails the lookup only if
-        // libselinux reaches it; a literal answers before any regex.
-        if failed && !best.as_ref().is_some_and(|c| c.is_literal) {
-            if let Some(e) = self.unmatchable_reached(path_key, wanted) {
+        let hit = match found {
+            Ok(Some(hit)) => hit,
+            Ok(None) => return Err(not_found(path_key)),
+            Err(e) => {
                 return Err(Error::from_io_path(
                     "lookup",
                     Path::new(OsStr::from_bytes(path_key)),
                     std::io::Error::from_raw_os_error(e.errno().raw_os_error()),
-                ));
+                ))
+            }
+        };
+        let found = hit.lookup_rec();
+        let ctx = match found.ctx_trans.as_deref() {
+            Some(t) => crate::SecurityContext::from_raw_with_trans(&*found.ctx_raw, t),
+            None => crate::SecurityContext::from_raw(&*found.ctx_raw),
+        };
+        let mut rec = LookupRecord::new(ctx, true, found.lineno as u32);
+        rec.prefix_len = hit.prefix_len() as u32;
+        rec.is_literal = matches!(hit, Hit::Literal(_));
+        Ok(rec)
+    }
+
+    /// libselinux 3.8 and later's lookup (`lookup_check_node` as 3.12
+    /// has it): the spec that answers `key`, `None` when none does or
+    /// the answer is `<<none>>`.
+    ///
+    /// 1. Only the deepest node ([`Self::deepest_path`]) can hold a
+    ///    literal equal to `key`. Of those whose file kind fits, the one
+    ///    of the latest input answers; within one input, the first
+    ///    loaded, which is where glibc's `qsort` leaves it in
+    ///    `compare_literal_spec` order.
+    /// 2. Otherwise the regex specs of the deepest node and then of each
+    ///    ancestor, last added first: in each node until one matches,
+    ///    and no further than the match so far outranks, by input and
+    ///    then line. A later match in an ancestor replaces a deeper one;
+    ///    a `<<none>>` match ends the lookup. A spec that cannot be
+    ///    matched fails it ([`MatchError`]).
+    ///
+    /// A node below the deepest one is not tried, and an earlier match
+    /// deeper down is not revisited.
+    ///
+    /// The path is walked by recursion ([`Self::tree_step`]) rather than
+    /// collected, so a lookup, which restorecon makes for every file,
+    /// allocates nothing.
+    #[cfg_attr(target_os = "android", allow(dead_code))]
+    fn lookup_tree(
+        &self,
+        key: &[u8],
+        wanted: FileKind,
+    ) -> std::result::Result<Option<Hit<'_>>, MatchError> {
+        let mut matched = None;
+        match Self::tree_step(&self.root, key, 0, wanted, &mut matched)? {
+            ControlFlow::Break(answer) => Ok(answer),
+            ControlFlow::Continue(()) => Ok(matched.map(Hit::Regex)),
+        }
+    }
+
+    /// One node of [`Self::lookup_tree`], `key[p..]` being the part of
+    /// the key below it. First the child named by the next component
+    /// that a `/` follows (empty components skipped), as
+    /// `lookup_find_deepest_node` descends ([`Self::deepest_path`]), or,
+    /// with no such child, this node's literals; then this node's regex
+    /// specs. `Break` ends the lookup with its answer.
+    #[cfg_attr(target_os = "android", allow(dead_code))]
+    fn tree_step<'a>(
+        node: &'a SpecNode,
+        key: &[u8],
+        mut p: usize,
+        wanted: FileKind,
+        matched: &mut Option<&'a RegexSpec>,
+    ) -> std::result::Result<ControlFlow<Option<Hit<'a>>>, MatchError> {
+        let child = loop {
+            if key.get(p) != Some(&b'/') {
+                break None;
+            }
+            let Some(q) = key[p + 1..]
+                .iter()
+                .position(|&b| b == b'/')
+                .map(|i| p + 1 + i)
+            else {
+                break None;
+            };
+            if q == p + 1 {
+                p = q;
+                continue;
+            }
+            let segment = &key[p + 1..q];
+            break node
+                .children
+                .iter()
+                .find(|c| c.stem.as_bytes() == segment)
+                .map(|c| (c, q));
+        };
+        match child {
+            Some((child, q)) => {
+                if let ControlFlow::Break(answer) = Self::tree_step(child, key, q, wanted, matched)?
+                {
+                    return Ok(ControlFlow::Break(answer));
+                }
+            }
+            None => {
+                let mut literal: Option<&LiteralSpec> = None;
+                for spec in &node.literal_specs {
+                    if spec.matches(key)
+                        && spec.file_kind.covers(wanted)
+                        && literal.is_none_or(|l| spec.inputno > l.inputno)
+                    {
+                        literal = Some(spec);
+                    }
+                }
+                if let Some(spec) = literal {
+                    let answer =
+                        (spec.lookup_rec.ctx_raw != NONE_CONTEXT).then_some(Hit::Literal(spec));
+                    return Ok(ControlFlow::Break(answer));
+                }
             }
         }
 
-        match best {
-            Some(cand) => {
-                if cand.ctx_raw == "<<none>>" {
-                    return Err(not_found(path_key));
-                }
-                let ctx = match cand.ctx_trans {
-                    Some(t) => crate::SecurityContext::from_raw_with_trans(cand.ctx_raw, t),
-                    None => crate::SecurityContext::from_raw(cand.ctx_raw),
-                };
-                let mut rec = LookupRecord::new(ctx, true, cand.lineno as u32);
-                rec.prefix_len = cand.prefix_len as u32;
-                rec.is_literal = cand.is_literal;
-                Ok(rec)
+        for spec in node.regex_specs.iter().rev() {
+            if matched.is_some_and(|m| (spec.inputno, spec.lineno) < (m.inputno, m.lineno)) {
+                break;
             }
-            None => Err(not_found(path_key)),
+            if !spec.file_kind.covers(wanted) || !spec.matches(key)? {
+                continue;
+            }
+            if spec.lookup_rec.ctx_raw == NONE_CONTEXT {
+                return Ok(ControlFlow::Break(None));
+            }
+            *matched = Some(spec);
+            break;
         }
+        Ok(ControlFlow::Continue(()))
+    }
+
+    /// The lookup Android had before it followed libselinux 3.7: the
+    /// best of every spec matched in the nodes `descend_tree` visits,
+    /// failing as 3.8 does on a spec it cannot match.
+    #[cfg(target_os = "android")]
+    fn lookup_candidates(
+        &self,
+        key: &[u8],
+        wanted: FileKind,
+    ) -> std::result::Result<Option<Hit<'_>>, MatchError> {
+        let mut best: Option<Candidate<'_>> = None;
+        let mut failed = false;
+        self.descend_tree(key, |node| {
+            Self::collect_candidates(node, key, wanted, &mut best, &mut failed);
+        });
+        // A spec that cannot be matched fails the lookup only if
+        // libselinux reaches it; a literal answers before any regex.
+        if failed && !best.as_ref().is_some_and(|c| c.is_literal) {
+            if let Some(e) = self.unmatchable_reached(key, wanted) {
+                return Err(e);
+            }
+        }
+        Ok(best
+            .map(|c| c.hit)
+            .filter(|hit| hit.lookup_rec().ctx_raw != NONE_CONTEXT))
     }
 
     /// Return a snapshot of the loaded label store. The returned
@@ -2711,14 +2866,11 @@ impl LabelFile {
     /// A match in a shallower node does not hide a spec in a deeper one,
     /// and a node below the deepest is not tried.
     ///
-    /// Only whether the lookup fails follows 3.8 and later here; which
-    /// spec wins is still chosen by rank over every node visited
-    /// (`collect_candidates`), libselinux 3.7's result, which differs
-    /// from 3.8's in a few cases (a deeper `<<none>>` under a later
-    /// match in an ancestor, a node below the deepest one, literals tied
-    /// within one input). Moving the lookup to 3.8's order is the next
-    /// step (phase 43). On Android, whose libselinux is 3.7 based, the
-    /// failure should then follow 3.7's flat array as well.
+    /// Android's lookup still uses this to decide whether it fails,
+    /// while it picks the winner by rank over every node visited
+    /// (`collect_candidates`). Its libselinux is 3.7 based, so the
+    /// failure should follow 3.7's flat array instead.
+    #[cfg(target_os = "android")]
     fn unmatchable_reached(&self, key: &[u8], wanted: FileKind) -> Option<MatchError> {
         let (path, _) = self.deepest_path(key);
         let mut matched: Option<(usize, usize)> = None;
@@ -3050,7 +3202,6 @@ fn sorted_literals(node: &SpecNode, input: SehashInput) -> Vec<&LiteralSpec> {
     });
     v
 }
-
 
 /// Hash specs as libselinux's `hash_all_partial_matches` does:
 /// `regex_str` and its NUL, the file kind, `ctx_raw` and its NUL. The
@@ -5212,6 +5363,66 @@ mod tests {
         let lf = label_with_broken_regex("/d/x.*\t<<none>>\n/.*\tu:r:default_t:s0\n", "/.*");
         let err = lf.lookup("/d/xy", 0).err().expect("the lookup fails");
         assert_eq!(err.errno(), None, "{err}");
+    }
+
+    /// `text` loaded, and a function that answers a key and mode with
+    /// `lookup_tree`'s context: `None` for no answer.
+    fn tree_lookup(text: &str) -> impl Fn(&str, u32) -> Option<String> {
+        let lf = label_from_text(text);
+        move |key, mode| {
+            let hit = lf.lookup_tree(key.as_bytes(), FileKind::from_mode(mode));
+            hit.unwrap().map(|h| h.lookup_rec().ctx_raw.to_string())
+        }
+    }
+
+    /// The answers of libselinux 3.12's `lookup_check_node` where the
+    /// best spec over every node visited would differ.
+    #[test]
+    fn the_tree_lookup_answers_in_libselinux_3_12_order() {
+        // A later match in an ancestor replaces a deeper one, an earlier
+        // one does not; a deeper `<<none>>` ends the lookup before the
+        // ancestor's later spec (line 3) is tried.
+        let lookup = tree_lookup(
+            "/a/b/.*\tu:r:b_t:s0\n\
+             /a/n/.*\t<<none>>\n\
+             /a/.*\tu:r:a_t:s0\n\
+             /a/c/.*\tu:r:c_t:s0\n",
+        );
+        assert_eq!(lookup("/a/b/x", 0).as_deref(), Some("u:r:a_t:s0"));
+        assert_eq!(lookup("/a/c/x", 0).as_deref(), Some("u:r:c_t:s0"));
+        assert_eq!(lookup("/a/n/x", 0), None);
+
+        // `/a/b/c|/a/b` sits in node `a/b`, below the deepest node of
+        // `/a/b`, so it does not answer that key.
+        let lookup = tree_lookup("/.*\tu:r:default_t:s0\n/a/b/c|/a/b\tu:r:ab_t:s0\n");
+        assert_eq!(lookup("/a/b", 0).as_deref(), Some("u:r:default_t:s0"));
+        assert_eq!(lookup("/a/b/c", 0).as_deref(), Some("u:r:ab_t:s0"));
+
+        // Two literals of one key and input: the first loaded whose kind
+        // fits. A literal answers before any regex, and a `<<none>>`
+        // literal ends the lookup.
+        let lookup = tree_lookup(
+            "/l\t--\tu:r:reg_t:s0\n\
+             /l\tu:r:any_t:s0\n\
+             /.*\tu:r:default_t:s0\n\
+             /n\t<<none>>\n",
+        );
+        assert_eq!(lookup("/l", 0).as_deref(), Some("u:r:reg_t:s0"));
+        assert_eq!(lookup("/l", 0o100644).as_deref(), Some("u:r:reg_t:s0"));
+        assert_eq!(lookup("/l", 0o040755).as_deref(), Some("u:r:any_t:s0"));
+        assert_eq!(lookup("/n", 0), None);
+
+        // A node's regex specs are tried from the last one added, whatever
+        // their line numbers, as libselinux does with a compiled `.bin`
+        // whose specs are not in line order.
+        let mut lf = label_from_text("/.*\tu:r:default_t:s0\n/a.*\tu:r:a_t:s0\n");
+        let tree = |lf: &LabelFile, key: &str| {
+            let hit = lf.lookup_tree(key.as_bytes(), FileKind::All).unwrap();
+            hit.map(|h| h.lookup_rec().ctx_raw.to_string())
+        };
+        assert_eq!(tree(&lf, "/ab").as_deref(), Some("u:r:a_t:s0"));
+        lf.root.regex_specs.reverse();
+        assert_eq!(tree(&lf, "/ab").as_deref(), Some("u:r:default_t:s0"));
     }
 
     /// The keys libselinux 3.12's `substitution_affected` names: equal
