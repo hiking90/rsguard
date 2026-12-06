@@ -208,7 +208,7 @@ pub mod __bench {
         ) -> Option<bool> {
             self.table
                 .lookup(ssid, tsid, tclass, requested)
-                .map(|(_, allowed, _, _)| allowed)
+                .map(|outcome| outcome.allowed)
         }
 
         /// `SecurityContext::check_access` after `Selinux::as_self` and
