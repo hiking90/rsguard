@@ -274,7 +274,12 @@ struct RegexSpec {
     /// Original regex source string. `Cow::Borrowed` for archive-
     /// grafted specs (zero-copy into mmap), `Cow::Owned` for text.
     regex_str: std::borrow::Cow<'static, str>,
-    regex: OnceLock<std::result::Result<CompiledDfa, DfaBuildError>>,
+    /// The DFA, built on first use ([`Self::regex`]). Boxed: regex-automata's
+    /// DFA is 720 to 800 bytes inline and the build error 136, so the cell
+    /// would make every spec about 960 bytes, DFA built or not, where most
+    /// specs never build one. Boxed, a spec is about 150 bytes; Fedora's
+    /// targeted policy loads some 3600 regex specs.
+    regex: OnceLock<std::result::Result<Box<CompiledDfa>, Box<DfaBuildError>>>,
     /// Pre-serialized DFA from a `.bin.ra` archive, used as the lazy
     /// init source when present. None means the DFA must be built from
     /// `regex_str` via `regex_compat` + `build_byte_dfa`.
@@ -305,94 +310,97 @@ struct RegexSpec {
 }
 
 impl RegexSpec {
-    #[allow(clippy::result_large_err)] // OnceLock closure mirrors build_byte_dfa's signature
+    /// The spec's DFA, built by [`Self::build`] on first use and kept.
     fn regex(&self) -> std::result::Result<&CompiledDfa, &DfaBuildError> {
         self.regex
-            .get_or_init(|| {
-                // Archive-backed path: deserialize the precompiled DFA
-                // directly into a borrowed view over the mmap region —
-                // no `to_owned()`, no transition-table copy. The borrow
-                // is laundered to `'static`; safety rests on
-                // `LabelFile::mmap_regions` outliving every reachable
-                // `RegexSpec`, enforced by field-drop order
-                // (`root` declared above `mmap_regions`).
-                //
-                // The checked `from_bytes` validates the transition
-                // table. The archive's `src_sha256` stamp only ties it
-                // to the text it was built from (and is not checked at
-                // all when that text is missing); nothing vouches for
-                // the archive's own bytes, and regex-automata documents
-                // an invalid table as undefined behavior under
-                // `from_bytes_unchecked`. The check runs once per DFA,
-                // on its first use. Alignment: the writer puts each blob
-                // on an 8-byte multiple from the archive base and the
-                // mmap base is page-aligned, which covers the 4-byte
-                // `StateID` a dense DFA needs; a misaligned blob is an
-                // error here, not UB.
-                if let Some(bytes) = self.dfa_bytes.as_ref() {
-                    // Lifetime laundering: the `Cow::Borrowed` variant
-                    // already pretends `'static`; relaunder through the
-                    // central helper so the `unsafe` lives in exactly
-                    // one place. Owned `Cow` (text-side test specs)
-                    // falls through the same borrow form but is harmless
-                    // — the resulting `DenseBorrowed` is bounded by the
-                    // Cow's drop, which is tied to the `RegexSpec`
-                    // anyway (the OnceLock holding the laundered borrow
-                    // is declared above `dfa_bytes`, so it drops first).
-                    //
-                    // SAFETY: see [`crate::mmap::launder_static`].
-                    let static_bytes: &'static [u8] =
-                        unsafe { crate::mmap::launder_static(bytes.as_ref()) };
-                    match self.dfa_kind {
-                        BinRaEncoding::Dense => {
-                            let view = DFA::from_bytes(static_bytes);
-                            match view {
-                                Ok((dfa, _)) => return Ok(CompiledDfa::DenseBorrowed(dfa)),
-                                Err(e) => {
-                                    log::warn!(
-                                        "fcontext_bin_ra: lazy dense dfa decode failed for {:?}: {}; \
+            .get_or_init(|| self.build().map(Box::new).map_err(Box::new))
+            .as_ref()
+            .map(|dfa| &**dfa)
+            .map_err(|e| &**e)
+    }
+
+    /// Build the spec's DFA: from the archive's bytes when it has them,
+    /// otherwise from `regex_str`.
+    #[allow(clippy::result_large_err)] // build_byte_dfa's signature
+    fn build(&self) -> std::result::Result<CompiledDfa, DfaBuildError> {
+        // Archive-backed path: deserialize the precompiled DFA
+        // directly into a borrowed view over the mmap region —
+        // no `to_owned()`, no transition-table copy. The borrow
+        // is laundered to `'static`; safety rests on
+        // `LabelFile::mmap_regions` outliving every reachable
+        // `RegexSpec`, enforced by field-drop order
+        // (`root` declared above `mmap_regions`).
+        //
+        // The checked `from_bytes` validates the transition
+        // table. The archive's `src_sha256` stamp only ties it
+        // to the text it was built from (and is not checked at
+        // all when that text is missing); nothing vouches for
+        // the archive's own bytes, and regex-automata documents
+        // an invalid table as undefined behavior under
+        // `from_bytes_unchecked`. The check runs once per DFA,
+        // on its first use. Alignment: the writer puts each blob
+        // on an 8-byte multiple from the archive base and the
+        // mmap base is page-aligned, which covers the 4-byte
+        // `StateID` a dense DFA needs; a misaligned blob is an
+        // error here, not UB.
+        if let Some(bytes) = self.dfa_bytes.as_ref() {
+            // Lifetime laundering: the `Cow::Borrowed` variant
+            // already pretends `'static`; relaunder through the
+            // central helper so the `unsafe` lives in exactly
+            // one place. Owned `Cow` (text-side test specs)
+            // falls through the same borrow form but is harmless
+            // — the resulting `DenseBorrowed` is bounded by the
+            // Cow's drop, which is tied to the `RegexSpec`
+            // anyway (the OnceLock holding the laundered borrow
+            // is declared above `dfa_bytes`, so it drops first).
+            //
+            // SAFETY: see [`crate::mmap::launder_static`].
+            let static_bytes: &'static [u8] =
+                unsafe { crate::mmap::launder_static(bytes.as_ref()) };
+            match self.dfa_kind {
+                BinRaEncoding::Dense => {
+                    let view = DFA::from_bytes(static_bytes);
+                    match view {
+                        Ok((dfa, _)) => return Ok(CompiledDfa::DenseBorrowed(dfa)),
+                        Err(e) => {
+                            log::warn!(
+                                "fcontext_bin_ra: lazy dense dfa decode failed for {:?}: {}; \
                                          falling back to text compile",
-                                        self.regex_str,
-                                        e
-                                    );
-                                }
-                            }
-                        }
-                        BinRaEncoding::Sparse => {
-                            // Sparse DFAs have alignment 1.
-                            let view = SparseDFA::from_bytes(static_bytes);
-                            match view {
-                                Ok((dfa, _)) => return Ok(CompiledDfa::SparseBorrowed(dfa)),
-                                Err(e) => {
-                                    log::warn!(
-                                        "fcontext_bin_ra: lazy sparse dfa decode failed for {:?}: {}; \
-                                         falling back to text compile",
-                                        self.regex_str,
-                                        e
-                                    );
-                                }
-                            }
+                                self.regex_str,
+                                e
+                            );
                         }
                     }
                 }
-                let translated = match regex_compat::compat_translate(
-                    &self.regex_str,
-                    Path::new("<file_contexts>"),
-                    self.lineno,
-                ) {
-                    Ok(t) => t,
-                    Err(e) => {
-                        log::error!(
-                            "regex_compat rejected {:?}: {}",
-                            self.regex_str,
-                            e
-                        );
-                        return build_byte_dfa("^$").map(CompiledDfa::DenseOwned);
+                BinRaEncoding::Sparse => {
+                    // Sparse DFAs have alignment 1.
+                    let view = SparseDFA::from_bytes(static_bytes);
+                    match view {
+                        Ok((dfa, _)) => return Ok(CompiledDfa::SparseBorrowed(dfa)),
+                        Err(e) => {
+                            log::warn!(
+                                "fcontext_bin_ra: lazy sparse dfa decode failed for {:?}: {}; \
+                                         falling back to text compile",
+                                self.regex_str,
+                                e
+                            );
+                        }
                     }
-                };
-                build_byte_dfa(&translated).map(CompiledDfa::DenseOwned)
-            })
-            .as_ref()
+                }
+            }
+        }
+        let translated = match regex_compat::compat_translate(
+            &self.regex_str,
+            Path::new("<file_contexts>"),
+            self.lineno,
+        ) {
+            Ok(t) => t,
+            Err(e) => {
+                log::error!("regex_compat rejected {:?}: {}", self.regex_str, e);
+                return build_byte_dfa("^$").map(CompiledDfa::DenseOwned);
+            }
+        };
+        build_byte_dfa(&translated).map(CompiledDfa::DenseOwned)
     }
 
     /// [`FlatMeta`] of `regex_str`, read on first use and kept, as 3.7
@@ -5520,7 +5528,10 @@ mod tests {
         let spec = find(&mut lf.root, broken).expect("the spec");
         let failed = build_byte_dfa("(").map(CompiledDfa::DenseOwned);
         assert!(failed.is_err());
-        assert!(spec.regex.set(failed).is_ok());
+        assert!(spec
+            .regex
+            .set(failed.map(Box::new).map_err(Box::new))
+            .is_ok());
         lf
     }
 
