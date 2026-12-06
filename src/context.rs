@@ -840,8 +840,8 @@ impl SecurityContext {
             Err(_) => return Ok(true),
         };
 
-        let scon = selinux.context_to_sid(self)?;
-        let tcon = selinux.context_to_sid(target)?;
+        let scon = selinux.context_to_sid(self);
+        let tcon = selinux.context_to_sid(target);
 
         // Drain any pending kernel notifications so subsequent AVC
         // operations see fresh enforce/seqno values.

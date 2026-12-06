@@ -17,7 +17,7 @@ fn mapped_decision_uses_the_callers_bits() {
         return;
     };
     let me = SecurityContext::current().expect("current context");
-    let sid = selinux.avc().context_to_sid(&me).expect("sid");
+    let sid = selinux.avc().context_to_sid(&me);
 
     // The kernel's own numbering first: `file` read and write are not
     // bits 0 and 1, so a decision left in kernel bits cannot pass for

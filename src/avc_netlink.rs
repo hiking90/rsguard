@@ -217,7 +217,7 @@ pub(crate) fn parse_message(buf: &[u8]) -> Result<Option<AvcEvent>> {
 /// let listener = rsguard::NetlinkListener::open()?;
 /// rsguard::Selinux::as_self()?.avc().add_callback(|event| {
 ///     println!("{event:?}");
-/// })?;
+/// });
 /// std::thread::spawn(move || listener.run());
 /// # Ok::<(), rsguard::Error>(())
 /// ```

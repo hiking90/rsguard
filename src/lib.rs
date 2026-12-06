@@ -170,7 +170,7 @@ pub mod __bench {
             crate::SecurityContext::from_raw(raw)
         }
 
-        pub fn sid(&self, context: &crate::SecurityContext) -> Result<crate::SecurityId> {
+        pub fn sid(&self, context: &crate::SecurityContext) -> crate::SecurityId {
             self.table.context_to_sid(context)
         }
 
@@ -219,8 +219,8 @@ pub mod __bench {
             class: &str,
             perm: &str,
         ) -> Result<Option<bool>> {
-            let ssid = self.table.context_to_sid(scon)?;
-            let tsid = self.table.context_to_sid(tcon)?;
+            let ssid = self.table.context_to_sid(scon);
+            let tsid = self.table.context_to_sid(tcon);
             let tclass = crate::SecurityClass::from_name(class)?;
             let av = tclass.perm_from_name(perm)?;
             Ok(self.lookup(&ssid, &tsid, tclass, av))

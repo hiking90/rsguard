@@ -375,10 +375,7 @@ impl Selinux {
         Ok(SecurityContext::from_raw(raw))
     }
 
-    pub(crate) fn context_to_sid(
-        &self,
-        context: &SecurityContext,
-    ) -> Result<crate::avc::SecurityId> {
+    pub(crate) fn context_to_sid(&self, context: &SecurityContext) -> crate::avc::SecurityId {
         self.avc.context_to_sid(context)
     }
 
