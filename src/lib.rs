@@ -136,7 +136,7 @@ pub mod __bench {
     }
 
     pub fn deserialize_dfa(bytes: &[u8]) -> Result<DFA<Vec<u32>>> {
-        crate::fcontext_bin_ra::deserialize_dfa(bytes)
+        crate::fcontext_bin_ra::deserialize_dense_dfa(bytes)
     }
 
     /// How many `.bin.ra` archives `label` grafted. An archive that was

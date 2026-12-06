@@ -80,7 +80,7 @@ use crate::errors::*;
 use crate::fcontext_bin_common::lookup_sid;
 /// Encoding of every regex spec's `dfa_bytes` in an archive: the writer
 /// picks one and stamps it in the header.
-pub(crate) use crate::label_file::BinRaEncoding as DfaKind;
+use crate::label_file::BinRaEncoding;
 use crate::label_file::FileKind;
 
 /// Magic at the head of every .bin.ra. "CBAR" in little-endian read order.
@@ -124,16 +124,16 @@ pub const FORMAT_VERS: u16 = 5;
 ///   regex-automata version tightens the requirement.
 pub const DFA_ALIGNMENT: usize = 8;
 
+/// The header's endianness byte; the writer emits only little-endian.
 const ENDIAN_LITTLE: u8 = 0;
-const ENDIAN_BIG: u8 = 1;
 
 /// The encoding a header `dfa_kind` byte names. The reader rejects a
 /// byte it doesn't know how to decode so the caller's text fallback
 /// chain takes over.
-fn dfa_kind_from_u8(v: u8) -> Result<DfaKind> {
+fn dfa_kind_from_u8(v: u8) -> Result<BinRaEncoding> {
     match v {
-        0 => Ok(DfaKind::Dense),
-        1 => Ok(DfaKind::Sparse),
+        0 => Ok(BinRaEncoding::Dense),
+        1 => Ok(BinRaEncoding::Sparse),
         _ => Err(Error::invalid_data("fcontext_bin_ra: unknown dfa_kind")),
     }
 }
@@ -149,16 +149,9 @@ pub(crate) struct RaArchive {
     /// SHA-256 of the original text `file_contexts` that produced this
     /// archive. Mismatch with the live text triggers a text reload.
     pub src_sha256: [u8; SHA256_LEN],
-    /// `regex-automata` release line ([`ra_version`]). Mismatch with the
-    /// loader's version triggers a text reload.
-    pub ra_version: String,
     /// Encoding shared by every regex spec's `dfa_bytes` in this
     /// archive. Stamped by the writer, validated by the reader.
-    pub dfa_kind: DfaKind,
-    /// Interned context strings; specs reference them by 1-based id.
-    /// `Cow::Borrowed` when read from mmap, `Cow::Owned` from `read()`
-    /// or the writer.
-    pub sidtab: Vec<Cow<'static, str>>,
+    pub dfa_kind: BinRaEncoding,
     /// Flat node list. `parent` points back into this Vec; `root`
     /// is the node with `parent == None`.
     pub nodes: Vec<RaNode>,
@@ -244,22 +237,32 @@ pub(crate) fn write(archive: &RaArchive) -> Result<Vec<u8>> {
     out.extend_from_slice(&FORMAT_VERS.to_le_bytes());
     out.push(ENDIAN_LITTLE);
     out.push(archive.dfa_kind as u8);
-    let ver_bytes = archive.ra_version.as_bytes();
+    let ver_bytes = ra_version().as_bytes();
     out.extend_from_slice(&(ver_bytes.len() as u32).to_le_bytes());
     out.extend_from_slice(ver_bytes);
     out.extend_from_slice(&archive.src_sha256);
 
-    // sidtab
-    let nel = archive.sidtab.len();
-    if nel > u32::MAX as usize {
+    // sidtab: every distinct context in the order specs first use it,
+    // node by node, literals before regexes. A spec stores its
+    // context's 1-based position.
+    let mut sidtab: Vec<&str> = Vec::new();
+    let mut ids: std::collections::HashMap<&str, u32> = std::collections::HashMap::new();
+    let contexts = archive.nodes.iter().flat_map(|node| {
+        let literals = node.literal_specs.iter().map(|s| s.ctx_raw.as_ref());
+        literals.chain(node.regex_specs.iter().map(|s| s.ctx_raw.as_ref()))
+    });
+    for ctx in contexts {
+        ids.entry(ctx).or_insert_with(|| {
+            sidtab.push(ctx);
+            sidtab.len() as u32
+        });
+    }
+    if sidtab.len() > u32::MAX as usize {
         return Err(Error::invalid_data("fcontext_bin_ra: sidtab too large"));
     }
-    out.extend_from_slice(&(nel as u32).to_le_bytes());
-    // Each context's 1-based id, its first position in the table.
-    let mut ids: std::collections::HashMap<&str, u32> = std::collections::HashMap::new();
-    for (i, ctx) in archive.sidtab.iter().enumerate() {
+    out.extend_from_slice(&(sidtab.len() as u32).to_le_bytes());
+    for ctx in &sidtab {
         write_short_string(&mut out, ctx)?;
-        ids.entry(ctx).or_insert(i as u32 + 1);
     }
 
     // Nodes
@@ -274,8 +277,7 @@ pub(crate) fn write(archive: &RaArchive) -> Result<Vec<u8>> {
         // literal specs
         out.extend_from_slice(&(node.literal_specs.len() as u32).to_le_bytes());
         for lit in &node.literal_specs {
-            let ctx_id = sid_lookup(&ids, &lit.ctx_raw)?;
-            out.extend_from_slice(&ctx_id.to_le_bytes());
+            out.extend_from_slice(&ids[lit.ctx_raw.as_ref()].to_le_bytes());
             out.extend_from_slice(&lit.lineno.to_le_bytes());
             write_short_string(&mut out, &lit.regex_str)?;
             write_short_string(&mut out, &lit.literal_match)?;
@@ -284,8 +286,7 @@ pub(crate) fn write(archive: &RaArchive) -> Result<Vec<u8>> {
         // regex specs
         out.extend_from_slice(&(node.regex_specs.len() as u32).to_le_bytes());
         for rx in &node.regex_specs {
-            let ctx_id = sid_lookup(&ids, &rx.ctx_raw)?;
-            out.extend_from_slice(&ctx_id.to_le_bytes());
+            out.extend_from_slice(&ids[rx.ctx_raw.as_ref()].to_le_bytes());
             out.extend_from_slice(&rx.lineno.to_le_bytes());
             write_short_string(&mut out, &rx.regex_str)?;
             out.extend_from_slice(&rx.prefix_len.to_le_bytes());
@@ -317,12 +318,6 @@ fn write_short_string(out: &mut Vec<u8>, s: &str) -> Result<()> {
     out.extend_from_slice(&(b.len() as u16).to_le_bytes());
     out.extend_from_slice(b);
     Ok(())
-}
-
-fn sid_lookup(ids: &std::collections::HashMap<&str, u32>, ctx: &str) -> Result<u32> {
-    ids.get(ctx)
-        .copied()
-        .ok_or_else(|| Error::invalid_data("fcontext_bin_ra: ctx not in sidtab"))
 }
 
 // ============================================================================
@@ -422,15 +417,13 @@ where
     if endian != ENDIAN_LITTLE {
         // The writer only emits little-endian, so a non-little byte
         // means a foreign or corrupt file; reject it.
-        let _ = ENDIAN_BIG;
         return Err(Error::invalid_data(
             "fcontext_bin_ra: unsupported endianness",
         ));
     }
     let dfa_kind = dfa_kind_from_u8(r.read_u8()?)?;
     let ver_len = r.read_u32_le()? as usize;
-    let ra_version = read_string(&mut r, ver_len)?;
-    if ra_version != ra_version_self() {
+    if r.read_bytes(ver_len)? != ra_version().as_bytes() {
         return Err(Error::invalid_data(
             "fcontext_bin_ra: regex-automata version mismatch",
         ));
@@ -530,20 +523,9 @@ where
 
     Ok(RaArchive {
         src_sha256,
-        ra_version,
         dfa_kind,
-        sidtab,
         nodes,
     })
-}
-
-fn ra_version_self() -> String {
-    ra_version().to_owned()
-}
-
-fn read_string(r: &mut Bytes<'_>, len: usize) -> Result<String> {
-    let bytes = r.read_bytes(len)?;
-    crate::text::utf8(bytes, "fcontext_bin_ra: read_string").map(str::to_owned)
 }
 
 /// Deserialize a regex-automata dense DFA from its byte slice (the
@@ -577,13 +559,6 @@ pub(crate) fn deserialize_sparse_dfa(
         Error::invalid_data("fcontext_bin_ra: sparse dfa deserialization failed")
     })?;
     Ok(dfa_view.to_owned())
-}
-
-/// Bench-only alias behind `__bench::deserialize_dfa`, which
-/// `benches/bin_ra_components.rs` and `fuzz/fuzz_targets/bin_ra.rs` call.
-#[doc(hidden)]
-pub(crate) fn deserialize_dfa(bytes: &[u8]) -> Result<DenseDFA<Vec<u32>>> {
-    deserialize_dense_dfa(bytes)
 }
 
 /// Filename suffix the loader will probe before falling back to `.bin`
@@ -626,20 +601,15 @@ mod tests {
             .to_bytes_little_endian()
     }
 
-    fn synth_archive_with(kind: DfaKind) -> RaArchive {
+    fn synth_archive_with(kind: BinRaEncoding) -> RaArchive {
         let src = b"# synthetic\n/etc/passwd\tsystem_u:object_r:passwd_file_t:s0\n";
         let dfa_bytes = match kind {
-            DfaKind::Dense => build_dfa("(?-u)^/bin/.*$"),
-            DfaKind::Sparse => build_sparse("(?-u)^/bin/.*$"),
+            BinRaEncoding::Dense => build_dfa("(?-u)^/bin/.*$"),
+            BinRaEncoding::Sparse => build_sparse("(?-u)^/bin/.*$"),
         };
         RaArchive {
             src_sha256: sha256_of(src),
-            ra_version: ra_version().to_owned(),
             dfa_kind: kind,
-            sidtab: vec![
-                Cow::Owned("system_u:object_r:passwd_file_t:s0".to_owned()),
-                Cow::Owned("system_u:object_r:bin_t:s0".to_owned()),
-            ],
             nodes: vec![RaNode {
                 parent: None,
                 stem: Cow::Owned(String::new()),
@@ -663,7 +633,7 @@ mod tests {
     }
 
     fn synth_archive() -> RaArchive {
-        synth_archive_with(DfaKind::Dense)
+        synth_archive_with(BinRaEncoding::Dense)
     }
 
     #[test]
@@ -673,16 +643,19 @@ mod tests {
         let parsed = read(&bytes, Some(&arch.src_sha256)).expect("read");
 
         assert_eq!(parsed.src_sha256, arch.src_sha256);
-        assert_eq!(parsed.ra_version, arch.ra_version);
-        assert_eq!(parsed.dfa_kind, DfaKind::Dense);
-        assert_eq!(parsed.sidtab.len(), 2);
+        assert_eq!(parsed.dfa_kind, BinRaEncoding::Dense);
         assert_eq!(parsed.nodes.len(), 1);
 
         let n = &parsed.nodes[0];
         assert_eq!(n.literal_specs.len(), 1);
         assert_eq!(n.literal_specs[0].literal_match, "/etc/passwd");
+        assert_eq!(
+            n.literal_specs[0].ctx_raw,
+            "system_u:object_r:passwd_file_t:s0"
+        );
         assert_eq!(n.regex_specs.len(), 1);
         assert_eq!(n.regex_specs[0].lineno, 42);
+        assert_eq!(n.regex_specs[0].ctx_raw, "system_u:object_r:bin_t:s0");
 
         // DFA round-trips and still matches.
         let dfa = deserialize_dense_dfa(&n.regex_specs[0].dfa_bytes).expect("dfa");
@@ -694,10 +667,10 @@ mod tests {
 
     #[test]
     fn round_trip_sparse_archive() {
-        let arch = synth_archive_with(DfaKind::Sparse);
+        let arch = synth_archive_with(BinRaEncoding::Sparse);
         let bytes = write(&arch).expect("write");
         let parsed = read(&bytes, Some(&arch.src_sha256)).expect("read");
-        assert_eq!(parsed.dfa_kind, DfaKind::Sparse);
+        assert_eq!(parsed.dfa_kind, BinRaEncoding::Sparse);
 
         let n = &parsed.nodes[0];
         let dfa = deserialize_sparse_dfa(&n.regex_specs[0].dfa_bytes).expect("sparse dfa");

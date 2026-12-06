@@ -787,7 +787,7 @@ impl LabelFile {
     /// dropped a spec at load ([`LabelStats::dropped_specs`]), or has a
     /// regex whose DFA cannot be built.
     pub fn to_bin_ra_with(&self, source_text: &[u8], encoding: BinRaEncoding) -> Result<Vec<u8>> {
-        use crate::fcontext_bin_ra::{ra_version, sha256_of, write, RaArchive};
+        use crate::fcontext_bin_ra::{sha256_of, write, RaArchive};
 
         if self.dropped_specs > 0 {
             log::error!(
@@ -798,24 +798,13 @@ impl LabelFile {
         }
 
         // Walk the spec tree pre-order so that every child node lands
-        // in the flat `nodes: Vec<_>` after its parent. A small
-        // recursive helper carries the running sidtab and node list.
+        // in the flat `nodes: Vec<_>` after its parent.
         let mut archive = RaArchive {
             src_sha256: sha256_of(source_text),
-            ra_version: ra_version().to_owned(),
             dfa_kind: encoding,
-            sidtab: Vec::new(),
             nodes: Vec::new(),
         };
-        let mut sidtab_lookup: std::collections::HashSet<&str> = std::collections::HashSet::new();
-        emit_node(
-            &self.root,
-            None,
-            &mut archive.sidtab,
-            &mut sidtab_lookup,
-            &mut archive.nodes,
-            encoding,
-        )?;
+        emit_node(&self.root, None, &mut archive.nodes, encoding)?;
         write(&archive)
     }
 }
@@ -843,11 +832,9 @@ pub enum BinRaEncoding {
     Sparse = 1,
 }
 
-fn emit_node<'a>(
-    node: &'a SpecNode,
+fn emit_node(
+    node: &SpecNode,
     parent: Option<u32>,
-    sidtab: &mut Vec<std::borrow::Cow<'static, str>>,
-    sidtab_lookup: &mut std::collections::HashSet<&'a str>,
     out_nodes: &mut Vec<crate::fcontext_bin_ra::RaNode>,
     encoding: BinRaEncoding,
 ) -> Result<()> {
@@ -868,7 +855,6 @@ fn emit_node<'a>(
 
     let mut lit_specs = Vec::with_capacity(node.literal_specs.len());
     for lit in &node.literal_specs {
-        intern_ctx(&lit.ctx_raw, sidtab, sidtab_lookup);
         lit_specs.push(RaLiteralSpec {
             ctx_raw: lit.ctx_raw.clone(),
             lineno: lit.lineno as u32,
@@ -880,7 +866,6 @@ fn emit_node<'a>(
 
     let mut rx_specs = Vec::with_capacity(node.regex_specs.len());
     for rx in &node.regex_specs {
-        intern_ctx(&rx.ctx_raw, sidtab, sidtab_lookup);
         // Force regex compilation so we can serialize the resulting
         // DFA. Compilation failures are propagated — a half-compiled
         // archive would be useless.
@@ -933,14 +918,7 @@ fn emit_node<'a>(
     });
 
     for child in &node.children {
-        emit_node(
-            child,
-            Some(my_idx),
-            sidtab,
-            sidtab_lookup,
-            out_nodes,
-            encoding,
-        )?;
+        emit_node(child, Some(my_idx), out_nodes, encoding)?;
     }
     Ok(())
 }
@@ -975,16 +953,6 @@ where
                 Error::invalid_data("to_bin_ra: dense → sparse conversion failed")
             })
             .map(|sparse| sparse.to_bytes_little_endian()),
-    }
-}
-
-fn intern_ctx<'a>(
-    ctx: &'a str,
-    sidtab: &mut Vec<std::borrow::Cow<'static, str>>,
-    sidtab_lookup: &mut std::collections::HashSet<&'a str>,
-) {
-    if sidtab_lookup.insert(ctx) {
-        sidtab.push(std::borrow::Cow::Owned(ctx.to_owned()));
     }
 }
 
