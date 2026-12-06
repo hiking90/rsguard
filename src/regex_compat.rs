@@ -24,7 +24,7 @@ use crate::errors::*;
 ///   between start and end assertions, as libselinux 3.12 does.
 /// - Returns an error if the pattern uses PCRE2-only features that the
 ///   RE2-style engines do not support (lookaround, backreferences,
-///   possessive quantifiers, conditional/named groups).
+///   possessive quantifiers, atomic and conditional groups).
 pub(crate) fn compat_translate(pattern: &str, path: &Path, lineno: usize) -> Result<String> {
     detect_unsupported(pattern, path, lineno)?;
 
@@ -53,6 +53,16 @@ fn detect_unsupported(pattern: &str, path: &Path, lineno: usize) -> Result<()> {
         if in_class {
             match b {
                 b'\\' if i + 1 < bytes.len() => i += 2,
+                // A POSIX class (`[:alpha:]`, and `[.x.]`, `[=x=]`) ends
+                // at its own `:]`, not at the bracket that closes the
+                // enclosing class.
+                b'[' if matches!(bytes.get(i + 1), Some(b':' | b'.' | b'=')) => {
+                    let delim = bytes[i + 1];
+                    let end = bytes[i + 2..]
+                        .windows(2)
+                        .position(|w| w[0] == delim && w[1] == b']');
+                    i += end.map_or(1, |e| e + 4);
+                }
                 b']' => {
                     in_class = false;
                     i += 1;
@@ -75,6 +85,14 @@ fn detect_unsupported(pattern: &str, path: &Path, lineno: usize) -> Result<()> {
                     return Err(Error::invalid_data("regex_compat: backreference"));
                 }
                 i += 2;
+                // An escape with a braced argument (`\x{41}`, `\o{101}`,
+                // `\p{L}`) ends at its `}`, which closes no repetition.
+                if nxt.is_ascii_alphabetic() && bytes.get(i) == Some(&b'{') {
+                    i += bytes[i..]
+                        .iter()
+                        .position(|&b| b == b'}')
+                        .map_or(1, |e| e + 1);
+                }
             }
             b'[' => {
                 in_class = true;
@@ -132,10 +150,56 @@ fn detect_unsupported(pattern: &str, path: &Path, lineno: usize) -> Result<()> {
                     _ => i += 3,
                 }
             }
+            // A `+` right after a quantifier makes it possessive in
+            // PCRE2. regex-syntax reads `x++` as `(x+)+` instead, which
+            // matches where PCRE2 does not (`/a/x++x` matches `/a/xx`).
+            b'*' | b'+' | b'?' if bytes.get(i + 1) == Some(&b'+') => {
+                return Err(possessive(path, lineno));
+            }
+            b'{' => match counted_repetition_end(&bytes[i..]) {
+                Some(len) if bytes.get(i + len) == Some(&b'+') => {
+                    return Err(possessive(path, lineno));
+                }
+                Some(len) => i += len,
+                None => i += 1,
+            },
             _ => i += 1,
         }
     }
     Ok(())
+}
+
+fn possessive(path: &Path, lineno: usize) -> Error {
+    log::error!(
+        "{}:{} unsupported PCRE possessive quantifier",
+        path.display(),
+        lineno,
+    );
+    Error::invalid_data("regex_compat: possessive quantifier")
+}
+
+/// The length of the counted repetition (`{n}`, `{n,}`, `{n,m}` or
+/// PCRE2 10.43's `{,m}`) at the start of `bytes`, or `None` when the `{`
+/// starts no such repetition and PCRE2 takes it as a literal.
+fn counted_repetition_end(bytes: &[u8]) -> Option<usize> {
+    let digits = |from: usize| {
+        bytes[from..]
+            .iter()
+            .take_while(|b| b.is_ascii_digit())
+            .count()
+    };
+    let min = digits(1);
+    let mut end = 1 + min;
+    if bytes.get(end) == Some(&b',') {
+        let max = digits(end + 1);
+        if min == 0 && max == 0 {
+            return None;
+        }
+        end += 1 + max;
+    } else if min == 0 {
+        return None;
+    }
+    (bytes.get(end) == Some(&b'}')).then_some(end + 1)
 }
 
 #[cfg(test)]
@@ -200,6 +264,40 @@ mod tests {
         // class terminator. The scanner must not exit the class until
         // the second `]`.
         assert!(compat_translate(r"[]abc]", Path::new("test"), 1).is_ok());
+    }
+
+    #[test]
+    fn rejects_possessive_quantifiers() {
+        for p in [
+            r"/a/x*+",
+            r"/a/x++x",
+            r"/a/x?+",
+            r"/a/x{2}+",
+            r"/a/x{2,}+",
+            r"/a/\d++",
+        ] {
+            assert!(compat_translate(p, Path::new("test"), 1).is_err(), "{p}");
+        }
+    }
+
+    #[test]
+    fn accepts_plus_that_is_not_possessive() {
+        // A lazy quantifier, an escaped `+`, a `+` in a class, a `+`
+        // after a `}` that ends no counted repetition (a literal `}`, a
+        // braced escape), and `++` inside a class after a POSIX class.
+        for p in [
+            r"/a/x+?",
+            r"/a/\++",
+            r"/a/[+]+",
+            r"/a/x}+",
+            r"/a/x{,}+",
+            r"/a/x{a}+",
+            r"/a/\x{41}+",
+            r"/a/\p{L}+",
+            r"/a/[[:alpha:]++]",
+        ] {
+            assert!(compat_translate(p, Path::new("test"), 1).is_ok(), "{p}");
+        }
     }
 
     #[test]
