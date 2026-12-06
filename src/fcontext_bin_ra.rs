@@ -5,16 +5,17 @@
 //!
 //! ## Motivation
 //!
-//! libselinux's `file_contexts.bin` (v6) embeds PCRE2-precompiled DFA
-//! blobs. Those blobs are unusable from anywhere but PCRE2, so rsguard
-//! today reads only the regex source string out of v6 binaries and
-//! recompiles each pattern at load time. That works but pays a
-//! per-process compile cost.
+//! libselinux's `file_contexts.bin` (v5 and v6) embeds each regex as a
+//! pattern compiled and serialized by PCRE2 (`pcre2_serialize_encode`):
+//! bytecode for PCRE2's backtracking matcher, which only the PCRE2 C
+//! library of the same version, pointer and `PCRE2_SIZE` width, and
+//! byte order can load. rsguard reads only the regex source string out
+//! of such a binary and builds each DFA from it on the first lookup
+//! that reaches the spec (a validating load builds them all at load).
 //!
 //! `.bin.ra` ("RA" = regex-automata) replaces the PCRE2 blob with a
-//! serialized regex-automata dense DFA per regex spec. Cold-load
-//! becomes a single mmap + a deserialize-each-DFA pass, and there are
-//! no PCRE2 / NFA-rebuild costs at all.
+//! serialized regex-automata DFA per regex spec, so that first lookup
+//! checks and maps the stored DFA instead of building one.
 //!
 //! ## On-disk layout
 //!

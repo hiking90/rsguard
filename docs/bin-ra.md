@@ -8,8 +8,16 @@ or v6) beyond holding the same specs.
 
 ## Why it exists
 
-libselinux's `file_contexts.bin` stores each regex as a PCRE2 blob,
-which only PCRE2 can use. A text or `.bin` load in rsguard keeps each
+A `file_contexts.bin` (v5 or v6) written by a libselinux built with
+PCRE2, its default, stores each regex as a pattern compiled and
+serialized by PCRE2 (`pcre2_serialize_encode`). Only the PCRE2 C
+library can load it, and only a build of the same version, pointer and
+`PCRE2_SIZE` width, and byte order; the file records the version and
+those three, and libselinux compiles the pattern text instead when
+they differ. No Rust regex crate reads that format (the `pcre2` crate
+binds the C library, which rsguard does not depend on), so rsguard
+skips each blob and reads the pattern text beside it. A text or `.bin`
+load in rsguard keeps each
 regex as its pattern and builds its DFA the first time a lookup reaches
 it (a validating load builds them all at load). An archive stores each
 regex's DFA already built, so the first lookup that reaches it checks
