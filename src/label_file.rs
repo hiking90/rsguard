@@ -2239,6 +2239,9 @@ impl LabelFile {
     fn process_binary(&mut self, buf: &[u8], path: &Path, inputno: u8) -> Result<()> {
         log::debug!("process_binary: loading {}", path.display());
         let mut root = crate::fcontext_bin::parse(buf)?;
+        // Drop PCRE2-only regexes first, so, as in a text load, a
+        // validating load fails on them before checking their contexts.
+        self.drop_unsupported_bin_regexes(&mut root, path)?;
         // Validate before grafting so a rejected file adds no specs to
         // the tree. libselinux checks each entry of the v6 context
         // array once (`load_mmap_ctxarray`); `validate_context`
@@ -2247,11 +2250,36 @@ impl LabelFile {
         if self.validating {
             self.validate_bin_node(&mut root, path)?;
         }
-        self.drop_unsupported_bin_regexes(&mut root, path)?;
         // The binary file gives us a fully-formed spec tree. Graft it
         // into the live tree; each regex is compiled from its pattern
-        // on first lookup, as for text-loaded specs.
+        // on first lookup, as for text-loaded specs, except that a
+        // validating load compiles them all now and fails on one that
+        // does not compile, as a validating text load does.
         self.graft_binary_root(&root, inputno)?;
+        if self.validating {
+            Self::compile_input_regexes(&self.root, inputno)?;
+        }
+        Ok(())
+    }
+
+    /// Build the DFA of every regex spec of input `inputno` under
+    /// `node`, failing on the first that cannot be built.
+    fn compile_input_regexes(node: &SpecNode, inputno: u8) -> Result<()> {
+        for spec in &node.regex_specs {
+            if spec.inputno == inputno as usize {
+                spec.regex().map_err(|e| {
+                    log::error!(
+                        "process_binary: regex compilation failed for {}: {}",
+                        spec.regex_str,
+                        e
+                    );
+                    Error::invalid_data("process_binary: regex compilation failed.")
+                })?;
+            }
+        }
+        for child in &node.children {
+            Self::compile_input_regexes(child, inputno)?;
+        }
         Ok(())
     }
 
@@ -5055,12 +5083,37 @@ mod tests {
         let err = lf.lookup("/bin/bash", 0).expect_err("no spec left");
         assert_eq!(err.errno(), Some(rustix::io::Errno::NOENT));
 
-        let mut root = crate::fcontext_bin::parse(&bin).expect("parse");
-        let mut lf = empty_label(false);
-        lf.validating = true;
-        assert!(lf
-            .drop_unsupported_bin_regexes(&mut root, Path::new("<bin>"))
-            .is_err());
+        // Validating with a check that rejects every context: the load
+        // fails on the PCRE2-only regex before any context is checked,
+        // as a text load does.
+        let reject_all = || {
+            let check: Arc<ValidateFn> = Arc::new(|_| Ok(ContextValidation::Invalid));
+            LabelFile::empty(
+                Vec::new(),
+                SubsTable::new(),
+                SubsTable::new(),
+                Some(Some(Validator(check))),
+            )
+        };
+        let err = reject_all()
+            .process_binary(&bin, Path::new("<bin>"), 0)
+            .expect_err("validating load fails");
+        assert!(matches!(err, Error::InvalidData { .. }), "{err:?}");
+
+        // A regex that passes regex_compat but does not compile fails a
+        // validating load, as in a text load, instead of failing lookups.
+        let bin = synth_v6_bin_with_regex(b"/bin/\\Qx\\E.*\0");
+        let accept_all: Arc<ValidateFn> = Arc::new(|_| Ok(ContextValidation::Valid));
+        let mut lf = LabelFile::empty(
+            Vec::new(),
+            SubsTable::new(),
+            SubsTable::new(),
+            Some(Some(Validator(accept_all))),
+        );
+        let err = lf
+            .process_binary(&bin, Path::new("<bin>"), 0)
+            .expect_err("validating load compiles every regex");
+        assert!(matches!(err, Error::InvalidData { .. }), "{err:?}");
     }
 
     #[test]
