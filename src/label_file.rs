@@ -694,6 +694,12 @@ impl LabelFile {
         ok
     }
 
+    /// The `.bin.ra` archive a load of the `file_contexts` at `path`
+    /// looks for: `<path>.bin.ra`, whether or not it exists.
+    pub fn bin_ra_path(path: &Path) -> PathBuf {
+        crate::fcontext_bin_ra::candidate_path(path)
+    }
+
     /// Serialize the loaded spec tree into rsguard's `.bin.ra` format
     /// using **dense** DFA encoding (the default, fastest-matching
     /// option). See [`Self::to_bin_ra_with`] for the sparse variant.
@@ -3860,7 +3866,7 @@ fn spec_fields(line: &[u8]) -> std::result::Result<Option<Vec<&str>>, std::str::
 /// `path` with `.<suffix>` appended, as libselinux's `rolling_append`
 /// and `"%s.subs"` build sibling names. Unlike `Path::with_extension`,
 /// an existing extension is kept: `x.fc` gives `x.fc.local`.
-fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+pub(crate) fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
     let mut s = path.as_os_str().to_os_string();
     s.push(".");
     s.push(suffix);
@@ -6194,9 +6200,7 @@ mod tests {
         let reference = load(false).unwrap();
 
         let bytes = reference.to_bin_ra(text.as_bytes()).unwrap();
-        let mut ra = fc.as_os_str().to_os_string();
-        ra.push(".bin.ra");
-        let ra = PathBuf::from(ra);
+        let ra = LabelFile::bin_ra_path(&fc);
 
         // Intact, the archive is grafted and is a digest source.
         std::fs::write(&ra, &bytes).unwrap();

@@ -85,11 +85,7 @@ fn text_and_bin_ra_produce_identical_lookups() {
     // Pass 2: serialize → write .bin.ra → reload from same base
     // (loader probes sibling .bin.ra first via try_load_bin_ra).
     let bytes = label_text.to_bin_ra(REPRESENTATIVE_FC).expect("serialize");
-    let bin_ra_path = {
-        let mut s = text_path.as_os_str().to_os_string();
-        s.push(".bin.ra");
-        PathBuf::from(s)
-    };
+    let bin_ra_path = LabelFile::bin_ra_path(&text_path);
     std::fs::File::create(&bin_ra_path)
         .expect("create .bin.ra")
         .write_all(&bytes)
@@ -185,11 +181,7 @@ fn sparse_archive_round_trip_matches_text() {
         dense_bytes.len()
     );
 
-    let bin_ra_path = {
-        let mut s = text_path.as_os_str().to_os_string();
-        s.push(".bin.ra");
-        PathBuf::from(s)
-    };
+    let bin_ra_path = LabelFile::bin_ra_path(&text_path);
     std::fs::File::create(&bin_ra_path)
         .expect("create .bin.ra")
         .write_all(&bytes)
@@ -236,11 +228,7 @@ fn stale_archive_falls_back_to_text() {
         .try_init();
 
     let text_path = write_text_fc();
-    let bin_ra_path = {
-        let mut s = text_path.as_os_str().to_os_string();
-        s.push(".bin.ra");
-        PathBuf::from(s)
-    };
+    let bin_ra_path = LabelFile::bin_ra_path(&text_path);
 
     // Build an archive from one source, but mutate the text on disk
     // afterwards so the sha256 stamps no longer agree.
@@ -315,11 +303,7 @@ fn concurrent_lookups_share_archive_safely() {
         .build()
         .expect("seed load");
     let bytes = label_seed.to_bin_ra(REPRESENTATIVE_FC).expect("serialize");
-    let bin_ra_path = {
-        let mut s = text_path.as_os_str().to_os_string();
-        s.push(".bin.ra");
-        PathBuf::from(s)
-    };
+    let bin_ra_path = LabelFile::bin_ra_path(&text_path);
     std::fs::File::create(&bin_ra_path)
         .expect("create .bin.ra")
         .write_all(&bytes)
@@ -407,11 +391,7 @@ fn drop_cycle_unmaps_cleanly_after_borrowed_lookups() {
         .to_bin_ra(REPRESENTATIVE_FC)
         .expect("serialize");
 
-    let bin_ra_path = {
-        let mut s = text_path.as_os_str().to_os_string();
-        s.push(".bin.ra");
-        PathBuf::from(s)
-    };
+    let bin_ra_path = LabelFile::bin_ra_path(&text_path);
     std::fs::File::create(&bin_ra_path)
         .expect("create .bin.ra")
         .write_all(&bytes)
@@ -753,8 +733,7 @@ fn archive_keeps_literal_line_numbers() {
             .expect("load")
     };
     let from_text = open();
-    let mut archive_path = path.clone().into_os_string();
-    archive_path.push(".bin.ra");
+    let archive_path = LabelFile::bin_ra_path(&path);
     let bytes = LabelFile::builder()
         .build_from_bytes(text)
         .expect("load text")
@@ -803,8 +782,7 @@ fn archive_load_applies_the_subset() {
             .build()
     };
     let from_text = open("/a").expect("text load");
-    let mut archive_path = path.clone().into_os_string();
-    archive_path.push(".bin.ra");
+    let archive_path = LabelFile::bin_ra_path(&path);
     let bytes = LabelFile::builder()
         .build_from_bytes(text)
         .expect("load text")

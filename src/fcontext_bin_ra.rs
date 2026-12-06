@@ -591,10 +591,7 @@ pub const FILE_EXT: &str = "bin.ra";
 /// when it doesn't exist — caller is expected to check existence
 /// itself (the fallback chain treats missing as "next backend").
 pub fn candidate_path(base: &Path) -> std::path::PathBuf {
-    let mut s = base.as_os_str().to_os_string();
-    s.push(".");
-    s.push(FILE_EXT);
-    std::path::PathBuf::from(s)
+    crate::label_file::with_suffix(base, FILE_EXT)
 }
 
 #[cfg(test)]

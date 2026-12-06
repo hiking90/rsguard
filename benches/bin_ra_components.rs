@@ -22,11 +22,7 @@ use criterion::{criterion_group, criterion_main, Criterion};
 fn corpus_path() -> Option<(PathBuf, PathBuf)> {
     let text =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/corpus/external/aosp_private.fc");
-    let archive = {
-        let mut s = text.as_os_str().to_os_string();
-        s.push(".bin.ra");
-        PathBuf::from(s)
-    };
+    let archive = rsguard::label_file::LabelFile::bin_ra_path(&text);
     if text.exists() && archive.exists() {
         Some((text, archive))
     } else {

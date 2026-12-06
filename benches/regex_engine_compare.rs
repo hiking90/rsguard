@@ -414,11 +414,7 @@ fn bench_load_plus_match(c: &mut Criterion) {
         Some(p) => p,
         None => return,
     };
-    let bin_ra = {
-        let mut s = fc.as_os_str().to_os_string();
-        s.push(".bin.ra");
-        PathBuf::from(s)
-    };
+    let bin_ra = rsguard::label_file::LabelFile::bin_ra_path(&fc);
     if !bin_ra.exists() {
         eprintln!(
             "load_plus_match: skip — run `cargo run --release --bin rsfcontext_compile -- {}`",
@@ -574,11 +570,7 @@ fn bench_deserialize_only(c: &mut Criterion) {
         Some(p) => p,
         None => return,
     };
-    let bin_ra = {
-        let mut s = fc.as_os_str().to_os_string();
-        s.push(".bin.ra");
-        PathBuf::from(s)
-    };
+    let bin_ra = rsguard::label_file::LabelFile::bin_ra_path(&fc);
     if !bin_ra.exists() {
         eprintln!(
             "deserialize bench: missing .bin.ra ({}); skip",
