@@ -241,10 +241,10 @@ pub(crate) fn read_opened_regular(mut file: std::fs::File, path: &Path) -> Resul
         .metadata()
         .map_err(|e| Error::from_io_path("stat", path, e))?;
     if !meta.is_file() {
-        return Err(Error::from_io_path(
+        return Err(Error::from_errno_path(
             "open",
             path,
-            std::io::Error::from_raw_os_error(rustix::io::Errno::INVAL.raw_os_error()),
+            rustix::io::Errno::INVAL,
         ));
     }
     let mut data = Vec::new();

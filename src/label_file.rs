@@ -2467,10 +2467,10 @@ impl LabelFile {
             Ok(Some(hit)) => hit,
             Ok(None) => return Err(not_found(path_key)),
             Err(e) => {
-                return Err(Error::from_io_path(
+                return Err(Error::from_errno_path(
                     "lookup",
                     Path::new(OsStr::from_bytes(path_key)),
-                    std::io::Error::from_raw_os_error(e.errno().raw_os_error()),
+                    e.errno(),
                 ))
             }
         };
@@ -3770,10 +3770,10 @@ fn parse_subs(buffer: &[u8], path: &Path, subs: &mut SubsTable) -> Result<()> {
                 String::from_utf8_lossy(src)
             );
             subs.truncate(first);
-            return Err(Error::from_io_path(
+            return Err(Error::from_errno_path(
                 "subs_init",
                 path,
-                std::io::Error::from_raw_os_error(rustix::io::Errno::INVAL.raw_os_error()),
+                rustix::io::Errno::INVAL,
             ));
         };
         subs.push(sub);

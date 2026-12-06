@@ -15,7 +15,8 @@ use std::path::PathBuf;
 use rustix::fs::{Dir, FileType, Mode};
 
 use super::{
-    mounts, pin, RootFs, SehashAlgorithm, SehashFormat, SehashInput, DIR_FLAGS, SEHASH_XATTR,
+    dev_of, mounts, pin, read_sehash, RootFs, SehashFormat, SehashInput, DIR_FLAGS, SEHASH_MAX_LEN,
+    SEHASH_XATTR,
 };
 use crate::errors::*;
 use crate::label_file::LabelFile;
@@ -97,18 +98,11 @@ impl WalkState {
     }
 }
 
-/// `st`'s device number.
-fn dev_of(st: &rustix::fs::Stat) -> u64 {
-    #[allow(clippy::unnecessary_cast)] // c_ulong on 32-bit targets
-    let dev = st.st_dev as u64;
-    dev
-}
-
 /// Builder returned by [`LabelFile::sehash_entries`].
 ///
 /// Only directories are examined. A `security.sehash` of 20 or 32
 /// bytes is reported and compared with the digest of that length (see
-/// [`SehashAlgorithm`]) of the chosen [`SehashInput`]; libselinux
+/// [`SehashAlgorithm`](super::SehashAlgorithm)) of the chosen [`SehashInput`]; libselinux
 /// reports only its own length, and
 /// ignores the other like any malformed value. The walk opens each
 /// directory relative to its parent without following symlinks, and
@@ -204,12 +198,12 @@ impl<'a> SehashScan<'a> {
             return Ok(out);
         }
         let fd = rustix::fs::openat(&pinned, ".", DIR_FLAGS, Mode::empty())
-            .map_err(|e| Error::from_io_path("open directory", &self.path, e.into()))?;
+            .map_err(|e| Error::from_errno_path("open directory", &self.path, e))?;
         self.examine(fd.as_fd(), dev, &mut walk, &self.path, &mut out);
         if !self.recursive {
             return Ok(out);
         }
-        let dir = Dir::new(fd).map_err(|e| Error::from_io_path("opendir", &self.path, e.into()))?;
+        let dir = Dir::new(fd).map_err(|e| Error::from_errno_path("opendir", &self.path, e))?;
 
         let mut stack = vec![(dir, self.path.clone())];
         while let Some((dir, logical)) = stack.last_mut() {
@@ -287,13 +281,8 @@ impl<'a> SehashScan<'a> {
         if walk.fs_kind(dev, dir) == RootFs::Memory {
             return;
         }
-        // libselinux reads into a buffer of its digest's size and
-        // ignores any other length; this reads both sizes.
-        let mut buf = [0u8; 32];
-        let Some((stored, algorithm)) = rustix::fs::fgetxattr(dir, SEHASH_XATTR, &mut buf)
-            .ok()
-            .and_then(|n| Some((&buf[..n], SehashAlgorithm::of_len(n)?)))
-        else {
+        let mut buf = [0u8; SEHASH_MAX_LEN];
+        let Some((stored, algorithm)) = read_sehash(dir, &mut buf) else {
             return;
         };
         let matches = self

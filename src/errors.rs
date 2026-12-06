@@ -354,6 +354,20 @@ impl Error {
     }
 
     #[track_caller]
+    pub(crate) fn from_errno_path(
+        operation: &'static str,
+        path: impl Into<PathBuf>,
+        source: rustix::io::Errno,
+    ) -> Self {
+        Error::Io {
+            source: IoSource::Errno(source),
+            operation,
+            context: IoContext::Path(path.into()),
+            location: Location::caller(),
+        }
+    }
+
+    #[track_caller]
     pub(crate) fn from_io_path(
         operation: &'static str,
         path: impl Into<PathBuf>,

@@ -861,7 +861,7 @@ where
     P: AsRef<Path>,
 {
     rustix::fs::access(PROC_SELF_FD, rustix::fs::Access::EXISTS)
-        .map_err(|e| Error::from_io_path("restorecon: procfs", PROC_SELF_FD, e.into()))?;
+        .map_err(|e| Error::from_errno_path("restorecon: procfs", PROC_SELF_FD, e))?;
 
     let threads = match opts.threads {
         0 => std::thread::available_parallelism().map_or(1, |n| n.get()),
@@ -1062,8 +1062,11 @@ fn actual_path<'a>(logical: &'a Path, opts: &RestoreconOptions) -> std::borrow::
     }
 }
 
-fn errno_at(operation: &'static str, path: &Path, e: rustix::io::Errno) -> Error {
-    Error::from_io_path(operation, path, e.into())
+/// `st`'s device number.
+fn dev_of(st: &Stat) -> u64 {
+    #[allow(clippy::unnecessary_cast)] // c_ulong on 32-bit targets
+    let dev = st.st_dev as u64;
+    dev
 }
 
 /// Open `name` under `parent` with [`PIN_FLAGS`] and `fstat` it.
@@ -1073,8 +1076,9 @@ fn pin<P: rustix::path::Arg>(
     logical: &Path,
 ) -> Result<(OwnedFd, Stat)> {
     let pinned = rustix::fs::openat(parent, name, PIN_FLAGS, Mode::empty())
-        .map_err(|e| errno_at("openat", logical, e))?;
-    let stat = rustix::fs::fstat(&pinned).map_err(|e| errno_at("fstat", logical, e))?;
+        .map_err(|e| Error::from_errno_path("openat", logical, e))?;
+    let stat =
+        rustix::fs::fstat(&pinned).map_err(|e| Error::from_errno_path("fstat", logical, e))?;
     Ok((pinned, stat))
 }
 
@@ -1092,7 +1096,13 @@ fn open_start<'a>(actual: &'a Path, logical: &Path) -> Result<(OwnedFd, &'a [u8]
         .union(OFlags::CLOEXEC);
     let bytes = actual.as_os_str().as_bytes();
     let (from, rest): (&[u8], &[u8]) = match bytes {
-        [] => return Err(errno_at("open", logical, rustix::io::Errno::NOENT)),
+        [] => {
+            return Err(Error::from_errno_path(
+                "open",
+                logical,
+                rustix::io::Errno::NOENT,
+            ))
+        }
         [b'/', rest @ ..] => (b"/", rest),
         _ => (b".", bytes),
     };
@@ -1102,7 +1112,7 @@ fn open_start<'a>(actual: &'a Path, logical: &Path) -> Result<(OwnedFd, &'a [u8]
         WALK,
         Mode::empty(),
     )
-    .map_err(|e| errno_at("open", logical, e))?;
+    .map_err(|e| Error::from_errno_path("open", logical, e))?;
     let components: Vec<&[u8]> = rest
         .split(|&b| b == b'/')
         .filter(|c| !c.is_empty())
@@ -1122,9 +1132,13 @@ fn open_start<'a>(actual: &'a Path, logical: &Path) -> Result<(OwnedFd, &'a [u8]
                     "{}: an intermediate path component is a symbolic link (not followed)",
                     actual.display()
                 );
-                return Err(errno_at("open", logical, rustix::io::Errno::LOOP));
+                return Err(Error::from_errno_path(
+                    "open",
+                    logical,
+                    rustix::io::Errno::LOOP,
+                ));
             }
-            Err(e) => return Err(errno_at("open", logical, e)),
+            Err(e) => return Err(Error::from_errno_path("open", logical, e)),
         };
     }
     Ok((dir, *last))
@@ -1160,7 +1174,11 @@ fn resolve_realpath(logical: &Path, opts: &RestoreconOptions) -> Result<PathBuf>
                 resolved.display(),
                 root.display()
             );
-            Err(errno_at("realpath", logical, rustix::io::Errno::INVAL))
+            Err(Error::from_errno_path(
+                "realpath",
+                logical,
+                rustix::io::Errno::INVAL,
+            ))
         }
     }
 }
@@ -1502,7 +1520,7 @@ impl<'s> Shared<'_> {
                 Some(Err(e)) => {
                     drop(dir);
                     st.stack.pop();
-                    let err = errno_at("readdir", &top.logical, e);
+                    let err = Error::from_errno_path("readdir", &top.logical, e);
                     self.entry_failed(stats, &top.logical, err, Some(&top));
                     continue;
                 }
@@ -1637,8 +1655,7 @@ impl<'s> Shared<'_> {
             let mut st = lock(state);
             return self.admit(&mut st, Some(&parent), pinned, stat, logical, stats);
         }
-        #[allow(clippy::unnecessary_cast)] // c_ulong on 32-bit targets
-        let dev = stat.st_dev as u64;
+        let dev = dev_of(&stat);
         self.passes_filters(dev, root_dev, &logical, stats)?;
         Some(Item {
             logical,
@@ -1682,8 +1699,7 @@ impl<'s> Shared<'_> {
     ) -> Option<Item<'s>> {
         let opts = self.opts;
         // xdev: pin to the device of the first walked entry.
-        #[allow(clippy::unnecessary_cast)] // c_ulong on 32-bit targets
-        let dev = stat.st_dev as u64;
+        let dev = dev_of(&stat);
         let root_dev = *st.root_dev.get_or_insert(dev);
         let class = self.passes_filters(dev, Some(root_dev), &logical, stats)?;
 
@@ -1711,7 +1727,7 @@ impl<'s> Shared<'_> {
             match rustix::fs::openat(&pinned, ".", DIR_FLAGS, Mode::empty()) {
                 Err(e) => {
                     // The directory itself is still relabeled.
-                    let err = errno_at("open directory", &logical, e);
+                    let err = Error::from_errno_path("open directory", &logical, e);
                     self.entry_failed(stats, &logical, err, parent.map(|p| &**p));
                 }
                 Ok(fd) => {
@@ -1740,7 +1756,7 @@ impl<'s> Shared<'_> {
                     };
                     match Dir::new(fd) {
                         Err(e) => {
-                            let err = errno_at("opendir", &logical, e);
+                            let err = Error::from_errno_path("opendir", &logical, e);
                             self.entry_failed(stats, &logical, err, parent.map(|p| &**p));
                         }
                         Ok(dir) => {
@@ -1800,15 +1816,17 @@ impl<'s> Shared<'_> {
         };
         // A value of the other length is compared with that digest, so
         // a tree marked by the other libselinux build is skipped too.
-        let current = |stored: Vec<u8>| match SehashAlgorithm::of_len(stored.len()) {
-            Some(a) if a == format.algorithm => stored == expected,
-            Some(a) => self
-                .label
-                .partial_match_digest(logical, format.with_algorithm(a))
-                .is_ok_and(|d| d == stored),
-            None => false,
+        let current = |(stored, a): (&[u8], SehashAlgorithm)| {
+            if a == format.algorithm {
+                stored == expected
+            } else {
+                self.label
+                    .partial_match_digest(logical, format.with_algorithm(a))
+                    .is_ok_and(|d| d == stored)
+            }
         };
-        if opts.use_digest && read_sehash(dir).is_some_and(current) {
+        let mut buf = [0u8; SEHASH_MAX_LEN];
+        if opts.use_digest && read_sehash(dir, &mut buf).is_some_and(current) {
             stats.digest_skipped_trees += 1;
             if opts.verbose {
                 log::info!(
@@ -1830,34 +1848,25 @@ enum SehashCheck {
     Walk(Option<Vec<u8>>),
 }
 
-/// Read the cached partial-match digest from a directory's
-/// `security.sehash` xattr. None means the xattr isn't present or the
-/// filesystem doesn't support trusted xattrs (tmpfs at boot, etc.).
-/// All non-success paths are merged into None — sehash is purely a
-/// hint, never an error.
-fn read_sehash(dir: BorrowedFd<'_>) -> Option<Vec<u8>> {
-    let mut buf = vec![0u8; 64];
-    loop {
-        match rustix::fs::fgetxattr(dir, SEHASH_XATTR, &mut buf[..]) {
-            Ok(n) => {
-                buf.truncate(n);
-                return Some(buf);
-            }
-            Err(rustix::io::Errno::RANGE) => {
-                // Grow and retry, mirroring xattr.rs::fetch.
-                buf.resize(buf.len() * 2, 0);
-                if buf.len() > 4096 {
-                    return None;
-                }
-            }
-            Err(_) => return None,
-        }
-    }
+/// The longer digest a `security.sehash` value can hold (SHA-256).
+const SEHASH_MAX_LEN: usize = 32;
+
+/// Read a directory's `security.sehash` into `buf`: the stored digest
+/// and the algorithm its length names. None when the xattr is missing,
+/// unreadable or of neither digest's length (a longer value fails with
+/// `ERANGE`); libselinux reads into a buffer of its digest's size and
+/// treats any other length as a mismatch, and sehash is only a hint.
+fn read_sehash<'b>(
+    dir: BorrowedFd<'_>,
+    buf: &'b mut [u8; SEHASH_MAX_LEN],
+) -> Option<(&'b [u8], SehashAlgorithm)> {
+    let n = rustix::fs::fgetxattr(dir, SEHASH_XATTR, &mut buf[..]).ok()?;
+    Some((&buf[..n], SehashAlgorithm::of_len(n)?))
 }
 
-/// Write `digest` to a directory's `security.sehash`. Caller is
-/// expected to have a clean-walk gate around this — see
-/// `Walker::finish`.
+/// Write `digest` to a directory's `security.sehash`. Only a
+/// directory whose subtree was walked cleanly gets one; see
+/// `DirNode`'s `Drop`.
 fn write_sehash(dir: BorrowedFd<'_>, digest: &[u8]) -> Result<()> {
     rustix::fs::fsetxattr(dir, SEHASH_XATTR, digest, rustix::fs::XattrFlags::empty())
         .map_err(|e| Error::from_errno("fsetxattr(security.sehash)", e))
@@ -2200,7 +2209,7 @@ mod tests {
         // The assert is one-sided: the absence of the xattr must
         // come back as None. We don't assert about the populated case
         // because we can't guarantee it cross-environment.
-        let _ = read_sehash(dir.as_fd()); // must not panic
+        let _ = read_sehash(dir.as_fd(), &mut [0; SEHASH_MAX_LEN]); // must not panic
     }
 
     #[test]
@@ -2221,8 +2230,9 @@ mod tests {
     #[test]
     fn ignorable_no_entry_requires_flag_and_kind() {
         let mut opts = RestoreconOptions::default();
-        let notfound = errno_at("openat", Path::new("/nope"), rustix::io::Errno::NOENT);
-        let perm = errno_at("openat", Path::new("/nope"), rustix::io::Errno::ACCESS);
+        let notfound =
+            Error::from_errno_path("openat", Path::new("/nope"), rustix::io::Errno::NOENT);
+        let perm = Error::from_errno_path("openat", Path::new("/nope"), rustix::io::Errno::ACCESS);
 
         assert!(!is_ignorable_no_entry(&notfound, &opts), "flag off");
         opts.ignore_no_entry = true;
