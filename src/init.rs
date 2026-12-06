@@ -416,8 +416,7 @@ impl Selinux {
 
         let request = format!("{scon} {tcon} {} {unmapped_perm:x}", kclass.value());
 
-        let buf =
-            self.selinuxfs_write_read("access", request.as_bytes(), /* read_back = */ true)?;
+        let buf = self.selinuxfs_write_read("access", request.as_bytes())?;
         let buf_string = String::from_utf8_lossy(&buf);
 
         let parts: Vec<&str> = buf_string.split_whitespace().collect();
@@ -468,7 +467,7 @@ impl Selinux {
     /// rsguard surfaces that as [`Error::InvalidData`]. Other I/O errors
     /// pass through as [`Error::Io`].
     pub fn check_context_raw(&self, ctx: &str) -> Result<()> {
-        let (mut file, context_path) = self.open_context()?;
+        let (mut file, context_path) = self.open_rw("context")?;
         write_context(
             &mut file,
             &context_path,
@@ -489,7 +488,7 @@ impl Selinux {
     pub fn canonicalize_context_raw(&self, ctx: &str) -> Result<String> {
         use std::io::Read;
 
-        let (mut file, context_path) = self.open_context()?;
+        let (mut file, context_path) = self.open_rw("context")?;
 
         // libselinux bounds the buffer to one page. Match exactly so a
         // pathologically long context returns the same error shape.
@@ -521,51 +520,32 @@ impl Selinux {
         parse_single_context(&rbuf[..n])
     }
 
-    /// Open `<mount>/context` read-write, as both of libselinux's
-    /// `context` users do.
-    fn open_context(&self) -> Result<(std::fs::File, std::path::PathBuf)> {
-        use std::os::unix::fs::OpenOptionsExt;
-
-        let context_path = self.path.join("context");
+    /// Open `<mount>/<leaf>` read-write, as libselinux opens its
+    /// transaction files (std adds `O_CLOEXEC`).
+    fn open_rw(&self, leaf: &str) -> Result<(std::fs::File, std::path::PathBuf)> {
+        let path = self.path.join(leaf);
         let file = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
-            .custom_flags(libc::O_CLOEXEC)
-            .open(&context_path)
-            .map_err(|err| Error::from_io_path("open", &context_path, err))?;
-        Ok((file, context_path))
+            .open(&path)
+            .map_err(|err| Error::from_io_path("open", &path, err))?;
+        Ok((file, path))
     }
 
     /// Open `<mount>/<leaf>` and run the transactional write-then-read
-    /// the kernel exposes on `create` / `member` / `relabel` / `user`.
-    /// Returns the raw bytes the kernel wrote back (NUL terminator
-    /// and all — callers post-process per file's framing).
-    ///
-    /// When `read_back` is `false` the file is opened write-only,
-    /// matching `validatetrans` semantics: success of the write IS
-    /// the answer, and no readback is attempted.
+    /// the kernel exposes on `access` / `create` / `member` / `relabel`
+    /// / `user`. Returns the raw bytes the kernel wrote back (NUL
+    /// terminator and all — callers post-process per file's framing).
     ///
     /// `payload` is sent verbatim; callers append a trailing NUL when
     /// the kernel leaf requires it (only `context` does, per
     /// libselinux's `strlen+1` convention).
-    fn selinuxfs_write_read(&self, leaf: &str, payload: &[u8], read_back: bool) -> Result<Vec<u8>> {
+    fn selinuxfs_write_read(&self, leaf: &str, payload: &[u8]) -> Result<Vec<u8>> {
         use std::io::{Read, Write};
-        use std::os::unix::fs::OpenOptionsExt;
 
-        let path = self.path.join(leaf);
-        let mut file = std::fs::OpenOptions::new()
-            .read(read_back)
-            .write(true)
-            .custom_flags(libc::O_CLOEXEC)
-            .open(&path)
-            .map_err(|err| Error::from_io_path("open", &path, err))?;
-
+        let (mut file, path) = self.open_rw(leaf)?;
         file.write_all(payload)
             .map_err(|err| Error::from_io_path("write", &path, err))?;
-
-        if !read_back {
-            return Ok(Vec::new());
-        }
 
         let mut buf = vec![0u8; self.page_size];
         let n = file
@@ -618,7 +598,7 @@ impl Selinux {
         if payload.len() >= self.page_size {
             return Err(Error::overflow());
         }
-        let buf = self.selinuxfs_write_read("create", &payload, /* read_back = */ true)?;
+        let buf = self.selinuxfs_write_read("create", &payload)?;
         parse_single_context(&buf)
     }
 
@@ -658,8 +638,7 @@ impl Selinux {
         tclass: SecurityClass,
     ) -> Result<String> {
         let payload = format!("{} {} {}", scon, tcon, tclass.unmap());
-        let buf =
-            self.selinuxfs_write_read(leaf, payload.as_bytes(), /* read_back = */ true)?;
+        let buf = self.selinuxfs_write_read(leaf, payload.as_bytes())?;
         parse_single_context(&buf)
     }
 
@@ -683,12 +662,8 @@ impl Selinux {
         // new=newcon. Mis-ordering here yielded EINVAL on every
         // call before this fix.
         let payload = format!("{} {} {} {}", old, target, tclass.unmap(), new);
-        self.selinuxfs_write_read(
-            "validatetrans",
-            payload.as_bytes(),
-            /* read_back = */ false,
-        )?;
-        Ok(())
+        // Write-only: success of the write is the answer.
+        write_selinuxfs(&self.path, "validatetrans", payload.as_bytes())
     }
 
     /// Reachable contexts for `seuser` from `fromcon`. Equivalent to
@@ -699,8 +674,7 @@ impl Selinux {
     /// `get_ordered_context_list` re-sorts; this raw helper does not).
     pub fn compute_user_raw(&self, fromcon: &str, seuser: &str) -> Result<Vec<String>> {
         let payload = format!("{} {}", fromcon, seuser);
-        let buf =
-            self.selinuxfs_write_read("user", payload.as_bytes(), /* read_back = */ true)?;
+        let buf = self.selinuxfs_write_read("user", payload.as_bytes())?;
         parse_user_list(&buf)
     }
 }

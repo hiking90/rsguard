@@ -14,11 +14,11 @@
 //! multi-boolean changes are possible.
 
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::PathBuf;
 
 use crate::errors::*;
-use crate::init::Selinux;
+use crate::init::{write_selinuxfs, Selinux};
 
 /// Validate a boolean name before it is interpolated into a selinuxfs
 /// path. Booleans in SELinux policy are restricted to the identifier
@@ -154,14 +154,10 @@ pub fn get_boolean_pending(name: &str) -> Result<bool> {
 pub fn set_boolean(name: &str, value: bool) -> Result<()> {
     validate_name(name)?;
     let real = resolve_alias(name);
-    let path = bool_path(&real)?;
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .open(&path)
-        .map_err(|e| Error::from_io_path("open", &path, e))?;
+    validate_name(&real)?;
+    let selinux = Selinux::enabled()?;
     let byte: &[u8] = if value { b"1" } else { b"0" };
-    file.write_all(byte)
-        .map_err(|e| Error::from_io_path("write", &path, e))
+    write_selinuxfs(selinux.mount_path(), &format!("booleans/{real}"), byte)
 }
 
 /// Stage many booleans in one call. Convenience over `set_boolean`.
@@ -212,13 +208,7 @@ fn rollback(undo: &[(&str, bool)]) {
 /// Apply every pending boolean change atomically. `security_commit_booleans`.
 pub fn commit_booleans() -> Result<()> {
     let selinux = Selinux::enabled()?;
-    let path = selinux.mount_path().join("commit_pending_bools");
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .open(&path)
-        .map_err(|e| Error::from_io_path("open", &path, e))?;
-    file.write_all(b"1")
-        .map_err(|e| Error::from_io_path("write", &path, e))
+    write_selinuxfs(selinux.mount_path(), "commit_pending_bools", b"1")
 }
 
 #[cfg(test)]

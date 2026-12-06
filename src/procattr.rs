@@ -37,7 +37,6 @@
 use std::cell::RefCell;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 
 use rustix::process::Pid;
@@ -145,15 +144,8 @@ impl ProcAttr {
 /// the `thread-self` symlink (very old kernels — but the symlink has
 /// been universal since 3.17).
 fn open_self_attr(attr: &str, write: bool) -> Result<File> {
-    let try_open = |path: &PathBuf| {
-        let mut opts = OpenOptions::new();
-        if write {
-            opts.read(true).write(true);
-        } else {
-            opts.read(true);
-        }
-        opts.custom_flags(libc::O_CLOEXEC).open(path)
-    };
+    // std opens with O_CLOEXEC.
+    let try_open = |path: &PathBuf| OpenOptions::new().read(true).write(write).open(path);
 
     let p1 = PathBuf::from(format!("/proc/thread-self/attr/{}", attr));
     match try_open(&p1) {
@@ -176,11 +168,7 @@ fn open_self_attr(attr: &str, write: bool) -> Result<File> {
 /// Open `/proc/<pid>/attr/<attr>` for read.
 fn open_pid_attr(pid: Pid, attr: &str) -> Result<File> {
     let p = PathBuf::from(format!("/proc/{}/attr/{}", pid.as_raw_nonzero(), attr));
-    OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_CLOEXEC)
-        .open(&p)
-        .map_err(|e| Error::from_io_path("open", p, e))
+    File::open(&p).map_err(|e| Error::from_io_path("open", p, e))
 }
 
 /// Read a process attribute file and decode it as a context string.
