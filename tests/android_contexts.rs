@@ -174,9 +174,8 @@ fn readers_split_lines_as_their_c_readers_do() {
 
 #[test]
 fn default_paths_resolve_under_a_root() {
-    let root =
-        support::target_tmpdir().join(format!("android_contexts-root-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
+    let scratch = support::Scratch::new("android_contexts-root");
+    let root = scratch.path();
     let etc = root.join("system/etc/selinux");
     std::fs::create_dir_all(&etc).unwrap();
     std::fs::copy(
@@ -184,11 +183,10 @@ fn default_paths_resolve_under_a_root() {
         etc.join("plat_service_contexts"),
     )
     .unwrap();
-    let files = ContextKind::Service.existing_files(&root);
+    let files = ContextKind::Service.existing_files(root);
     assert_eq!(files, [etc.join("plat_service_contexts")]);
     let s = ServiceContexts::open(&files).expect("load");
     assert_eq!(s.paths(), files);
-    let _ = std::fs::remove_dir_all(&root);
 
     assert!(ServiceContexts::open_default(ContextKind::File).is_err());
 }

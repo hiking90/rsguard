@@ -24,13 +24,17 @@ use std::path::PathBuf;
 use rsguard::__bench::grafted_archives;
 use rsguard::label_file::{BinRaEncoding, LabelFile};
 
+mod support;
+
 const REPRESENTATIVE_FC: &[u8] = include_bytes!("corpus/representative.fc");
 
+/// A fresh name under [`support::target_tmpdir`], on disk rather than a
+/// tmpfs.
 fn tmp_path(suffix: &str) -> PathBuf {
     use std::sync::atomic::{AtomicU64, Ordering};
     static N: AtomicU64 = AtomicU64::new(0);
     let n = N.fetch_add(1, Ordering::Relaxed);
-    std::env::temp_dir().join(format!(
+    support::target_tmpdir().join(format!(
         "rsguard-binra-{}-{}-{}",
         std::process::id(),
         n,

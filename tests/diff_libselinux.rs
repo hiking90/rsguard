@@ -611,20 +611,12 @@ fn rsguard_validating_open(path: &Path, base_only: bool) -> bool {
 /// Write `contents` as a lone `file_contexts` in a fresh directory, run
 /// both validating loads on it, and return `(rsguard_ok, libselinux_ok)`.
 fn validate_both(name: &str, contents: &[u8]) -> (bool, bool) {
-    let dir = std::env::temp_dir().join(format!(
-        "rsguard-diff-validate-{}-{}",
-        name,
-        std::process::id()
-    ));
-    std::fs::create_dir_all(&dir).expect("create temp dir");
-    let fc = dir.join("file_contexts");
-    std::fs::write(&fc, contents).expect("write fixture");
-    let result = (
+    let scratch = support::Scratch::new(&format!("validate-{name}"));
+    let fc = scratch.write("file_contexts", contents);
+    (
         rsguard_validating_open(&fc, true),
         libselinux_validating_open(&fc, true),
-    );
-    let _ = std::fs::remove_dir_all(&dir);
-    result
+    )
 }
 
 #[test]

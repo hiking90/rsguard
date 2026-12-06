@@ -19,6 +19,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use rsguard::{ContextValidation, LabelFile};
 use selinux::call_back::CallBack;
 
+mod support;
+
 const FC: &[u8] = include_bytes!("corpus/typed_kinds.fc");
 
 /// `selinux_opt` type values from `<selinux/label.h>`.
@@ -90,11 +92,8 @@ fn rsguard_load(path: &std::path::Path) -> Option<LabelFile> {
 
 #[test]
 fn validate_with_matches_selinux_cb_validate() {
-    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
-        .join(format!("validate-callback-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("file_contexts");
-    std::fs::write(&path, FC).unwrap();
+    let scratch = support::Scratch::new("validate-callback");
+    let path = scratch.write("file_contexts", FC);
 
     let previous = selinux::call_back::ContextValidation::get_call_back();
     selinux::call_back::ContextValidation::set_call_back(Some(callback));
@@ -125,5 +124,4 @@ fn validate_with_matches_selinux_cb_validate() {
     assert!(rsguard_load(&path).is_none(), "rsguard rejects blk_t");
 
     selinux::call_back::ContextValidation::set_call_back(previous);
-    std::fs::remove_dir_all(&dir).unwrap();
 }
