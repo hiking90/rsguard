@@ -201,7 +201,7 @@ pub(crate) struct RaRegexSpec {
     ///   is laundered to `'static` and the caller is responsible for
     ///   keeping the underlying [`crate::mmap::Mmap`] alive for at
     ///   least as long as this spec — today that means stashing the
-    ///   `Arc<Mmap>` on the consuming [`crate::label_file::LabelFile`]
+    ///   `Mmap` on the consuming [`crate::label_file::LabelFile`]
     ///   so field-drop order tears down the borrows first.
     pub dfa_bytes: Cow<'static, [u8]>,
 }
@@ -354,7 +354,7 @@ pub(crate) fn read(
 /// so `buf` MUST remain mapped for as long as the archive is in use.
 ///
 /// In practice the caller is [`crate::label_file::LabelFile`], which
-/// holds an `Arc<Mmap>` alongside the spec tree it grafts the archive
+/// holds the `Mmap` alongside the spec tree it grafts the archive
 /// into and relies on Rust field-drop order to tear the borrows down
 /// before unmapping. See `try_load_bin_ra`.
 ///

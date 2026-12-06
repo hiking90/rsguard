@@ -208,7 +208,7 @@ impl std::str::FromStr for FileKind {
 /// share the mmap's page-cache backing for DFA bytes.
 ///
 /// The `'static` lifetime is laundered: the borrows actually live as
-/// long as the `Arc<Mmap>` parked on [`LabelFile::mmap_regions`].
+/// long as the `Mmap` parked on [`LabelFile::mmap_regions`].
 /// Field-drop order (`root` above `mmap_regions`) guarantees the
 /// borrows expire first. See [`crate::fcontext_bin_ra::read_mmap`]
 /// for the same invariant.
@@ -690,13 +690,10 @@ pub struct LabelFile {
     /// reachable from [`Self::root`]. Each loaded archive contributes
     /// one entry; the order here is irrelevant — what matters is
     /// that this field drops *after* `root` so borrowed DFA slices
-    /// remain valid for the entire lifetime of the labeler.
-    ///
-    /// `Arc` is used (rather than a bare `Mmap`) so the handle can
-    /// move through the loader without reopening the file, and to
-    /// keep the door open for sharing the same mapping between
-    /// `LabelFile` instances in the future.
-    mmap_regions: Vec<std::sync::Arc<Mmap>>,
+    /// remain valid for the entire lifetime of the labeler. Moving an
+    /// `Mmap` does not move the mapping, so the borrows survive the
+    /// push.
+    mmap_regions: Vec<Mmap>,
 }
 
 impl std::fmt::Debug for LabelFile {
@@ -1673,11 +1670,10 @@ impl LabelFile {
             let mmap = Mmap::new(&file, &candidate)?
                 .ok_or_else(|| Error::invalid_data("fcontext_bin_ra: empty archive file"))?;
             let len = mmap.as_slice().len();
-            let mmap = Arc::new(mmap);
             // SAFETY: the borrowed slices inside `archive` point into
             // `mmap.as_slice()`. The caller parks the mapping on `self`
             // before validating or grafting, so the borrows the graft
-            // moves into `self.root` stay valid while the `Arc<Mmap>`
+            // moves into `self.root` stay valid while the `Mmap`
             // lives on `self.mmap_regions`. `LabelFile::root` is
             // declared above `mmap_regions`, so field-drop order
             // guarantees every borrow expires before the mapping is
