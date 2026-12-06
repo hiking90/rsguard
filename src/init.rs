@@ -308,11 +308,10 @@ impl Selinux {
     /// `DEFAULT_POLICY_VERSION` in that case. rsguard surfaces the IO
     /// error so callers can decide whether to fall back.
     pub fn policy_version(&self) -> Result<u32> {
-        let p = self.path.join("policyvers");
-        let s = std::fs::read_to_string(&p).map_err(|e| Error::from_io_path("read", &p, e))?;
-        s.trim()
-            .parse::<u32>()
-            .map_err(|_| Error::invalid_data("policy_version: malformed integer"))
+        read_selinuxfs_num(
+            &self.path.join("policyvers"),
+            "policy_version: malformed integer",
+        )
     }
 
     /// `<mount>/checkreqprot` — `true` iff the kernel evaluates
@@ -344,10 +343,10 @@ impl Selinux {
     /// [`SelinuxPaths::binary_policy`](crate::SelinuxPaths::binary_policy).
     pub fn binary_policy_path(&self) -> Result<std::path::PathBuf> {
         let ver = self.policy_version()?;
-        Ok(self
-            .policy_root()
-            .join("policy")
-            .join(format!("policy.{}", ver)))
+        Ok(crate::label_file::with_suffix(
+            self.paths().binary_policy(),
+            &ver.to_string(),
+        ))
     }
 
     /// `<mount>/policy` — selinuxfs alias for the running policy
@@ -684,13 +683,22 @@ impl Selinux {
 /// `true`; anything else is a kernel/buggy condition reported as
 /// `InvalidData`.
 fn read_selinuxfs_bool(mount: &std::path::Path, leaf: &str) -> Result<bool> {
-    let p = mount.join(leaf);
-    let s = std::fs::read_to_string(&p).map_err(|e| Error::from_io_path("read", &p, e))?;
-    match s.trim() {
-        "0" => Ok(false),
-        "1" => Ok(true),
+    match read_selinuxfs_num::<u32>(&mount.join(leaf), "read_selinuxfs_bool: malformed integer")? {
+        0 => Ok(false),
+        1 => Ok(true),
         _ => Err(Error::invalid_data("read_selinuxfs_bool: unexpected value")),
     }
+}
+
+/// Read the decimal number a selinuxfs file at `path` holds
+/// (`policyvers`, a class `index`, a permission value). A value that
+/// does not parse is `InvalidData` named `what`.
+pub(crate) fn read_selinuxfs_num<T: std::str::FromStr>(
+    path: &std::path::Path,
+    what: &'static str,
+) -> Result<T> {
+    let s = std::fs::read_to_string(path).map_err(|e| Error::from_io_path("read", path, e))?;
+    s.trim().parse().map_err(|_| Error::invalid_data(what))
 }
 
 /// Write `data` to `<mount>/<leaf>` in one `write`, as libselinux's

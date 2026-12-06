@@ -15,7 +15,6 @@
 //! the policy itself.
 
 use std::{
-    ffi::OsString,
     fs,
     io::{self, BufRead as _, Read as _},
     path::{Path, PathBuf},
@@ -28,7 +27,7 @@ use rustix::{
 
 use crate::{
     errors::*,
-    init::{page_size, write_selinuxfs, SELINUXMNT},
+    init::{page_size, read_selinuxfs_num, write_selinuxfs, SELINUXMNT},
     text::is_c_space,
     PolicyRoot,
 };
@@ -54,22 +53,15 @@ const DEFAULT_POLICY_VERSION: u32 = 15;
 /// `security_policyvers` on `mount`: `policyvers`, or
 /// [`DEFAULT_POLICY_VERSION`] when the file is missing.
 fn kernel_policy_version(mount: &Path) -> Result<u32> {
-    let path = mount.join("policyvers");
-    match fs::read_to_string(&path) {
-        Ok(s) => s
-            .trim()
-            .parse()
-            .map_err(|_| Error::invalid_data("policyvers: malformed integer")),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(DEFAULT_POLICY_VERSION),
-        Err(e) => Err(Error::from_io_path("read", path, e)),
+    match read_selinuxfs_num(&mount.join("policyvers"), "policyvers: malformed integer") {
+        Err(e) if e.errno() == Some(Errno::NOENT) => Ok(DEFAULT_POLICY_VERSION),
+        result => result,
     }
 }
 
 /// `<base>.<vers>`, as libselinux's `"%s.%d"`.
 fn versioned(base: &Path, vers: u32) -> PathBuf {
-    let mut path = OsString::from(base);
-    path.push(format!(".{vers}"));
-    PathBuf::from(path)
+    crate::label_file::with_suffix(base, &vers.to_string())
 }
 
 /// `<root>/policy/policy`, the base of the versioned policy files.

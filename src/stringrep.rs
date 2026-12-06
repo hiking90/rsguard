@@ -29,7 +29,7 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use crate::published::{LocalCopy, Published};
 
 use crate::errors::*;
-use crate::init::Selinux;
+use crate::init::{read_selinuxfs_num, Selinux};
 
 /// Serializes writers to the global mapping table. `set_class_mapping`,
 /// `reset_class_mapping`, and `refresh_mapping` all acquire this
@@ -306,28 +306,19 @@ fn with_class_value<R>(value: SecurityClass, f: impl FnOnce(&DiscoverClassNode) 
 
 /// Discover a security class by reading from the SELinux filesystem
 fn discover_class(name: &str) -> Result<Arc<DiscoverClassNode>> {
-    let selinux = Selinux::as_self()
-        .map_err(|_| Error::operation_failed("discover_class: SELinux not enabled"))?;
+    let selinux = Selinux::enabled()?;
 
     // Check for invalid characters in name
     if name.contains('/') {
         return Err(Error::invalid_data("discover_class: invalid class name"));
     }
 
-    let selinux_mnt = selinux.mount_path();
-    let class_path = selinux_mnt.join("class").join(name);
+    let class_path = selinux.mount_path().join("class").join(name);
 
-    // Read class index
-    let index_path = class_path.join("index");
-    let index_content = std::fs::read_to_string(&index_path)
-        .map_err(|err| Error::from_io_path("read_to_string", &index_path, err))?;
-
-    let class_value: u16 = index_content
-        .trim()
-        .parse()
-        .map_err(|_| Error::invalid_data("discover_class: parse class index"))?;
-
-    let class_value = SecurityClass::new(class_value);
+    let class_value = SecurityClass::new(read_selinuxfs_num(
+        &class_path.join("index"),
+        "discover_class: parse class index",
+    )?);
 
     let mut node = DiscoverClassNode::new(name.to_string(), class_value);
 
@@ -345,15 +336,8 @@ fn discover_class(name: &str) -> Result<Arc<DiscoverClassNode>> {
             .file_name()
             .into_string()
             .unwrap_or_else(|name| name.to_string_lossy().into_owned());
-        let perm_path = entry.path();
-
-        let perm_content = std::fs::read_to_string(&perm_path)
-            .map_err(|err| Error::from_io_path("read_to_string", &perm_path, err))?;
-
-        let perm_value: u32 = perm_content
-            .trim()
-            .parse()
-            .map_err(|_| Error::invalid_data("discover_class: parse permission value"))?;
+        let perm_value: u32 =
+            read_selinuxfs_num(&entry.path(), "discover_class: parse permission value")?;
 
         if perm_value == 0 || perm_value > MAXVECTORS as u32 {
             return Err(Error::invalid_data(
