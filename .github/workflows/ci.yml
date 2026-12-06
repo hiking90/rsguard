@@ -48,9 +48,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
       - uses: Swatinem/rust-cache@v2
       # Library docs only, so no dev-dependency system libraries needed.
       - run: cargo doc --no-deps
+        env:
+          RUSTDOCFLAGS: -D warnings
+      # docs.rs also builds the Android target, where Linux-only items
+      # are missing; rustdoc needs no NDK.
+      - run: cargo doc --no-deps --target aarch64-linux-android
         env:
           RUSTDOCFLAGS: -D warnings
 

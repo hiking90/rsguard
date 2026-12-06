@@ -1,13 +1,22 @@
 // Copyright 2022 Jeff Kim <hiking90@gmail.com>
 // SPDX-License-Identifier: Apache-2.0
 
-//! # rsguard — pure-Rust SELinux user-space helpers
+//! # rsguard — pure-Rust SELinux user-space library
 //!
-//! `rsguard` re-implements the *readable* subset of libselinux that
-//! applications most commonly need (file labeling, context lookup,
-//! permission checks) without any C library dependency. PCRE2 is
-//! replaced by `regex-automata`, syscalls go through `rustix`, and
-//! every feature is opt-in pure Rust.
+//! `rsguard` reimplements, without libselinux or PCRE2, the parts of
+//! libselinux that applications and system tools use: security
+//! contexts and access checks, the AVC, booleans, enforcing mode and
+//! policy loading, `file_contexts` labeling and restorecon, Android's
+//! context files, and the policy configuration files. PCRE2 is replaced
+//! by `regex-automata`, and syscalls go through `rustix`. The system C
+//! library still provides `fnmatch`, the user and group lookups,
+//! `syslog` and, on Android, the system properties.
+//!
+//! It follows libselinux 3.12. On Android it keeps the behavior of
+//! AOSP's libselinux, which is based on 3.7, in the places the README
+//! names, such as the order in which `file_contexts` lookups try specs.
+//! The README lists the libselinux counterpart of each part and every
+//! place where rsguard deliberately differs.
 //!
 //! This crate supports Linux and Android only — building on any other
 //! target is a hard compile error.

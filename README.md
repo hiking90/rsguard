@@ -1,16 +1,22 @@
 # rsguard
 
 A pure-Rust reimplementation of the parts of libselinux that applications
-use to *read* SELinux state and to label files: context lookup, permission
-checks, the access vector cache, `file_contexts` labeling and restorecon.
-There is no C dependency: regexes go through `regex-automata` instead of
-PCRE2, syscalls through `rustix`.
+and system tools use: security contexts and permission checks, the access
+vector cache, booleans, enforcing mode and policy loading, `file_contexts`
+labeling and restorecon, Android's context files, and the policy
+configuration files. It needs neither libselinux nor PCRE2: regexes go
+through `regex-automata` and syscalls through `rustix`, while the system
+C library still provides `fnmatch`, the user and group lookups, `syslog`
+and, on Android, the system properties. It follows
+libselinux 3.12; on Android it keeps the behavior of AOSP's libselinux
+(based on 3.7) in the places that
+[Deliberate differences](#deliberate-differences-from-libselinux) names.
 
 - Platforms: Linux and Android only (any other target is a compile error).
 - MSRV: Rust 1.85.
 - No Cargo features; everything is built in.
 
-For the full libselinux API, including policy management, use the
+For what the coverage table below does not list, use the
 [`selinux`](https://crates.io/crates/selinux) crate, which binds the C
 library.
 

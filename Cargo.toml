@@ -18,6 +18,11 @@ categories = ["os::linux-apis", "os::unix-apis"]
 # as src's unit tests embed files from tests/corpus.
 exclude = ["/.github/", "/scripts/", "/envsetup.sh", "/.gitignore"]
 
+# build.rs and compile_error! stop any other target, so docs.rs builds
+# only these. The Android target's docs leave out the Linux-only items.
+[package.metadata.docs.rs]
+targets = ["x86_64-unknown-linux-gnu", "aarch64-linux-android"]
+
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 # This crate only supports Linux and Android

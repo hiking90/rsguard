@@ -1,12 +1,11 @@
 // Copyright 2022 Jeff Kim <hiking90@gmail.com>
 // SPDX-License-Identifier: Apache-2.0
 
-//! Phase 0 measurement for the [`true_zero_copy_dfa`] plan: how much
-//! RSS is *actually* duplicated across N processes that each load
-//! the same `.bin.ra` archive?
+//! Measures how much RSS is duplicated across N processes that each
+//! load the same `.bin.ra` archive.
 //!
-//! The fork shape is realistic for the workloads the plan calls out:
-//! Android `init` spawning service processes, container orchestrators
+//! The fork shape follows workloads that load the same policy in many
+//! processes: Android `init` spawning service processes, container orchestrators
 //! launching identical workloads, `selinuxd` + `restorecond` + …
 //! consumers running side-by-side. Each child calls
 //! `Label::<LabelFile>::new` and then sleeps; the parent reads
@@ -19,8 +18,6 @@
 //!   across processes (page cache). The mmap of `.bin.ra` is here.
 //! - **`Pss`** — proportional set size; a page shared by N processes
 //!   contributes `1/N` to each. Best single-number summary.
-//!
-//! [`true_zero_copy_dfa`]: ../plans/true_zero_copy_dfa.md
 //!
 //! Usage:
 //!   cargo run --release --example multiproc_rss -- <file_contexts> [N]

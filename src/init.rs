@@ -236,8 +236,8 @@ impl Selinux {
     /// `security_load_policy`; the kernel checks `security:load_policy`
     /// and either takes the whole image or fails.
     ///
-    /// This loads the bytes as given; [`load_policy_file`](Self::load_policy_file)
-    /// finds the installed policy file. The kernel carries the current
+    /// This loads the bytes as given; on Linux, `load_policy_file` finds
+    /// the installed policy file. The kernel carries the current
     /// boolean values over to the new policy. As with
     /// [`set_enforcing`](Self::set_enforcing), the AVC sees the new
     /// policy on its next status page check.

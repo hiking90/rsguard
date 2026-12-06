@@ -603,9 +603,8 @@ where
     /// Check customizable types against `root`'s `customizable_types`
     /// instead of [`PolicyRoot::system`](crate::PolicyRoot::system)'s,
     /// reading it once when the run starts. Pair it with a
-    /// [`LabelFile`] built with
-    /// [`LabelFileBuilder::policy_root`](crate::LabelFileBuilder::policy_root)
-    /// and with [`alternative_root`](Self::alternative_root) to relabel
+    /// [`LabelFile`] built with `LabelFileBuilder::policy_root` (Linux
+    /// only) and with [`alternative_root`](Self::alternative_root) to relabel
     /// an image with its own policy. libselinux's restorecon reads the
     /// process-wide root, as without this option.
     pub fn policy_root(mut self, root: &crate::PolicyRoot) -> Self {

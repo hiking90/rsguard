@@ -988,9 +988,8 @@ fn libselinux_seuser(name: &str, service: Option<&str>) -> Option<(String, Optio
 
 /// `getseuserbyname` / `getseuser` against libselinux for a few names
 /// and services. With the stock Fedora seusers this covers exact names,
-/// `__default__` and missing users; the VM probe in
-/// plans/2026-11-24-phase13-seusers.md reruns it with `%group` lines and
-/// a `logins/` file added.
+/// `__default__` and missing users; `%group` lines and `logins/` files
+/// were checked once in the Fedora VM by adding them to its seusers.
 #[test]
 fn seuser_lookups_match_libselinux() {
     if !rsguard::Selinux::is_enabled() {
