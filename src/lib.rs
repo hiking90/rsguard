@@ -99,10 +99,8 @@ mod fcontext_bin_v5;
 #[allow(missing_debug_implementations)]
 pub mod __bench {
     use crate::errors::Result;
-    use crate::fcontext_bin_ra::SHA256_LEN as INNER_SHA256_LEN;
+    pub use crate::fcontext_bin_ra::SHA256_LEN;
     use regex_automata::dfa::dense::DFA;
-
-    pub const SHA256_LEN: usize = INNER_SHA256_LEN;
 
     pub struct RaArchive {
         inner: crate::fcontext_bin_ra::RaArchive,

@@ -24,7 +24,6 @@
 // SOFTWARE.
 
 use std::io;
-use std::num::TryFromIntError;
 use std::panic::Location;
 use std::path::PathBuf;
 use std::str::Utf8Error;
@@ -111,14 +110,6 @@ pub enum Error {
     /// Path is invalid.
     #[error("path is invalid: '{}'", .0.display())]
     PathIsInvalid(PathBuf),
-
-    /// Pid is invalid.
-    #[error("pid is invalid: '{:?}'", .0)]
-    PidIsInvalid(rustix::process::Pid),
-
-    /// Input security contexts have different formats.
-    #[error("input security contexts have different formats")]
-    SecurityContextFormatMismatch,
 
     /// Security context has an expected format.
     #[error("security context has an expected format")]
@@ -283,10 +274,6 @@ pub enum Error {
         /// `#[track_caller]` helper that built it.
         location: &'static Location<'static>,
     },
-
-    /// Integer is out of valid range.
-    #[error(transparent)]
-    IntegerOutOfRange(#[from] TryFromIntError),
 
     /// Sequence number is outdated.
     #[error(

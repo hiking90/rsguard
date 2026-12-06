@@ -40,11 +40,6 @@ const AVC_CACHE_SLOTS: usize = 512;
 
 const SELINUX_AVD_FLAGS_PERMISSIVE: u32 = 0x0001;
 
-/// "All bits set" sentinel for an [`AccessVector`]. Used as the
-/// initial `auditdeny` value — denials audit everything until the
-/// kernel-side policy narrows the set.
-const ACCESS_VECTOR_ALL: AccessVector = AccessVector::MAX;
-
 /// Opaque handle the kernel-side AVC keys by. Each unique context
 /// string maps to one [`SecurityId`]; the AVC's internal LRU caches
 /// hit on this rather than the raw context bytes.
@@ -101,7 +96,7 @@ impl AvDecision {
             allowed: 0,
             decided: 0,
             auditallow: 0,
-            auditdeny: ACCESS_VECTOR_ALL,
+            auditdeny: AccessVector::MAX,
             seqno: latest_notif,
             flags: 0,
         }
@@ -1238,10 +1233,6 @@ fn keep_local(owner: u64, generation: u64, key: AvcKey, avd: &AvDecision) {
 }
 
 impl Avc {
-    pub(crate) fn enforcing(&self) -> bool {
-        self.table.enforcing()
-    }
-
     /// The kernel's enforcing mode as the AVC last saw it, whatever
     /// its [`mode`](Self::mode).
     #[cfg(test)]
@@ -1254,7 +1245,7 @@ impl Avc {
     /// mode as last seen. [`Selinux::is_enforcing`] and
     /// [`Status::is_enforcing`] read the kernel's mode itself.
     pub fn is_enforcing(&self) -> bool {
-        self.enforcing()
+        self.table.enforcing()
     }
 
     /// The mode set with [`set_mode`](Self::set_mode); [`AvcMode::Kernel`]
@@ -1476,20 +1467,21 @@ impl Avc {
                         // enforcing, libselinux (avc.c) treats this as
                         // "allowed" rather than surfacing an error.
                         Err(e)
-                            if !self.enforcing() && e.errno() == Some(rustix::io::Errno::INVAL) =>
+                            if !self.is_enforcing()
+                                && e.errno() == Some(rustix::io::Errno::INVAL) =>
                         {
                             let mut avd = AvDecision {
                                 allowed: 0,
                                 decided: 0,
                                 auditallow: 0,
-                                auditdeny: ACCESS_VECTOR_ALL,
+                                auditdeny: AccessVector::MAX,
                                 seqno: 0,
                                 flags: SELINUX_AVD_FLAGS_PERMISSIVE,
                             };
                             // Return the decision before the
                             // permissive grant is folded in, as
                             // `lookup` and `insert` do.
-                            break avd.decide(requested, self.enforcing());
+                            break avd.decide(requested, self.is_enforcing());
                         }
                         Err(e) => return Err(e),
                     };
@@ -1655,11 +1647,11 @@ mod tests {
     fn audit_data_is_rendered_only_when_audited() {
         let data = CountingData(std::cell::Cell::new(0));
         // Allowed without auditallow, and a dontaudit denial: nothing.
-        assert!(audit_with(&decision(0b1, 0, ACCESS_VECTOR_ALL), 0b1, true, Some(&data)).is_none());
+        assert!(audit_with(&decision(0b1, 0, AccessVector::MAX), 0b1, true, Some(&data)).is_none());
         assert!(audit_with(&decision(0, 0, !0b1), 0b1, true, Some(&data)).is_none());
         assert_eq!(data.0.get(), 0);
 
-        match audit_with(&decision(0, 0, ACCESS_VECTOR_ALL), 0b1, true, Some(&data)) {
+        match audit_with(&decision(0, 0, AccessVector::MAX), 0b1, true, Some(&data)) {
             Some(AvcEvent::Deny { access, .. }) => {
                 assert_eq!(access.audit_data.as_deref(), Some("pid=7 comm=\"x\""));
             }
@@ -1667,7 +1659,7 @@ mod tests {
         }
         assert_eq!(data.0.get(), 1);
 
-        match audit(&decision(0, 0, ACCESS_VECTOR_ALL), 0b1, true) {
+        match audit(&decision(0, 0, AccessVector::MAX), 0b1, true) {
             Some(AvcEvent::Deny { access, .. }) => assert_eq!(access.audit_data, None),
             other => panic!("expected Deny, got {other:?}"),
         }
@@ -1678,7 +1670,7 @@ mod tests {
     #[test]
     fn display_puts_audit_data_after_for() {
         let data = "pid=7 comm=\"x\"";
-        let event = audit_with(&decision(0, 0, ACCESS_VECTOR_ALL), 0b1, true, Some(&data)).unwrap();
+        let event = audit_with(&decision(0, 0, AccessVector::MAX), 0b1, true, Some(&data)).unwrap();
         assert_eq!(
             event.to_string(),
             "avc:  denied  { 0x1 } for pid=7 comm=\"x\" scontext=s tcontext=t tclass=65520 \
@@ -1698,7 +1690,7 @@ mod tests {
     ) -> AvDecision {
         let mut avd = AvDecision::new(0);
         avd.allowed = allowed;
-        avd.decided = ACCESS_VECTOR_ALL;
+        avd.decided = AccessVector::MAX;
         avd.auditallow = auditallow;
         avd.auditdeny = auditdeny;
         avd
@@ -1706,8 +1698,8 @@ mod tests {
 
     #[test]
     fn grants_audit_only_auditallow_bits() {
-        assert!(audit(&decision(0b11, 0, ACCESS_VECTOR_ALL), 0b11, true).is_none());
-        match audit(&decision(0b11, 0b10, ACCESS_VECTOR_ALL), 0b11, true) {
+        assert!(audit(&decision(0b11, 0, AccessVector::MAX), 0b11, true).is_none());
+        match audit(&decision(0b11, 0b10, AccessVector::MAX), 0b11, true) {
             Some(AvcEvent::Grant(a)) => assert_eq!(a.audited, 0b10),
             other => panic!("expected Grant, got {other:?}"),
         }
@@ -1736,7 +1728,7 @@ mod tests {
 
     #[test]
     fn empty_request_is_not_audited() {
-        let avd = decision(0, ACCESS_VECTOR_ALL, ACCESS_VECTOR_ALL);
+        let avd = decision(0, AccessVector::MAX, AccessVector::MAX);
         assert!(audit(&avd, 0, true).is_none());
         assert!(audit(&avd, 0, false).is_none());
     }
@@ -1745,7 +1737,7 @@ mod tests {
     /// holds the grant, so a repeat is not (libselinux behaves alike).
     #[test]
     fn permissive_denial_is_audited_once() {
-        let mut cached = decision(0, 0, ACCESS_VECTOR_ALL);
+        let mut cached = decision(0, 0, AccessVector::MAX);
         let outcome = cached.decide(0b1, false);
         assert!(outcome.allowed && outcome.permissive);
         let first = audit_outcome(outcome, 0b1, None);
@@ -1761,7 +1753,7 @@ mod tests {
 
     #[test]
     fn display_matches_libselinux_layout() {
-        let event = audit(&decision(0, 0, ACCESS_VECTOR_ALL), 0b101, true).unwrap();
+        let event = audit(&decision(0, 0, AccessVector::MAX), 0b101, true).unwrap();
         assert_eq!(
             event.to_string(),
             "avc:  denied  { 0x5 } for  scontext=s tcontext=t tclass=65520 permissive=0"
@@ -1900,7 +1892,7 @@ mod tests {
             })
             .unwrap();
 
-        let enforcing = avc.enforcing();
+        let enforcing = avc.is_enforcing();
         let check = avc
             .has_perm_noaudit(&ssid, &tsid, tclass, 0b10)
             .expect("a denial is a decision");
@@ -1977,7 +1969,7 @@ mod tests {
             allowed,
             decided,
             auditallow: 0,
-            auditdeny: ACCESS_VECTOR_ALL,
+            auditdeny: AccessVector::MAX,
             seqno: 0,
             flags,
         })

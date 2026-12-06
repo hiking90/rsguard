@@ -45,10 +45,6 @@ use crate::{errors::*, label::*, mmap::*, regex_compat};
 /// Defined once in `fcontext_bin_common` and shared with the readers.
 use crate::fcontext_bin_common::SELINUX_MAGIC_COMPILED_FCONTEXT;
 
-/// Name that stands for a [`LabelFile::from_bytes`] input in error
-/// messages and in [`LabelStats`]'s `Display`. Never opened.
-const MEMORY_SOURCE: &str = "<memory>";
-
 /*
  * Max depth of specification nodes
  *

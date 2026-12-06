@@ -33,9 +33,10 @@
 use std::ffi::{CStr, CString};
 use std::path::{Path, PathBuf};
 
-use crate::android_contexts::{read_opened_regular, read_regular, MEMORY_SOURCE};
+use crate::android_contexts::{read_opened_regular, read_regular};
 use crate::config::{FilePathIndex, PolicyRoot};
 use crate::errors::{Error, Result};
+use crate::label::MEMORY_SOURCE;
 use crate::text;
 
 macro_rules! object_kinds {

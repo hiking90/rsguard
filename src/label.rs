@@ -14,10 +14,14 @@
 //! ```
 
 use std::path::{Path, PathBuf};
-use std::vec::Vec;
 
 use crate::errors::*;
 use crate::SecurityContext;
+
+/// Name that stands for a `from_bytes` input (file_contexts or an
+/// Android contexts file) in error messages and in [`LabelStats`]'s
+/// `Display`. Never opened.
+pub(crate) const MEMORY_SOURCE: &str = "<memory>";
 
 /// One spec-tree match.
 ///

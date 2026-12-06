@@ -117,7 +117,7 @@ struct Cli {
 }
 
 fn parse_args() -> Cli {
-    let mut args = std::env::args().skip(1).peekable();
+    let mut args = std::env::args().skip(1);
     let mut cli = Cli {
         threads: 1,
         ..Cli::default()

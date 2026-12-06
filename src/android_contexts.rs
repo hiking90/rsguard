@@ -24,6 +24,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use crate::errors::{Error, Result};
+use crate::label::MEMORY_SOURCE;
 use crate::text;
 
 /// One kind of Android context file.
@@ -224,9 +225,6 @@ fn under(root: &Path, path: &str) -> PathBuf {
 fn readable(path: &Path) -> bool {
     rustix::fs::access(path, rustix::fs::Access::READ_OK).is_ok()
 }
-
-/// Name standing for a `from_bytes` input in errors.
-pub(crate) const MEMORY_SOURCE: &str = "<memory>";
 
 pub(crate) fn read_regular(path: &Path) -> Result<Vec<u8>> {
     let file = std::fs::File::open(path).map_err(|e| Error::from_io_path("open", path, e))?;

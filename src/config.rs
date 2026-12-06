@@ -6,8 +6,6 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use strum_macros::FromRepr;
-
 use crate::errors::*;
 
 pub(crate) const NEL: usize = 30;
@@ -82,39 +80,40 @@ pub(crate) fn not_found_in_roots(refused: bool) -> io::Error {
     io::Error::from_raw_os_error(errno.raw_os_error())
 }
 
-#[derive(FromRepr, Debug, Clone, Copy, PartialEq)]
-#[repr(usize)]
+/// One configuration file of a policy root; the value indexes
+/// `PolicyRoot::file_paths`.
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum FilePathIndex {
-    Binpolicy = 0,
-    ContextsDir = 1,
-    FileContexts = 2,
-    HomedirContexts = 3,
-    DefaultContexts = 4,
-    UserContexts = 5,
-    FailsafeContext = 6,
-    DefaultType = 7,
-    MediaContexts = 8,
-    RemovableContext = 9,
-    CustomizableTypes = 10,
-    Seusers = 11,
-    Translations = 12,
-    NetfilterContexts = 13,
-    FileContextsHomedir = 14,
-    FileContextsLocal = 15,
-    SecurettyTypes = 16,
-    XContexts = 17,
-    Colors = 18,
-    VirtualDomain = 19,
-    VirtualImage = 20,
-    FileContextSubs = 21,
-    SepgsqlContexts = 22,
-    FileContextSubsDist = 23,
-    LxcContexts = 24,
-    BooleanSubs = 25,
-    OpensshContexts = 26,
-    SystemdContexts = 27,
-    SnapperdContexts = 28,
-    OpenrcContexts = 29,
+    Binpolicy,
+    ContextsDir,
+    FileContexts,
+    HomedirContexts,
+    DefaultContexts,
+    UserContexts,
+    FailsafeContext,
+    DefaultType,
+    MediaContexts,
+    RemovableContext,
+    CustomizableTypes,
+    Seusers,
+    Translations,
+    NetfilterContexts,
+    FileContextsHomedir,
+    FileContextsLocal,
+    SecurettyTypes,
+    XContexts,
+    Colors,
+    VirtualDomain,
+    VirtualImage,
+    FileContextSubs,
+    SepgsqlContexts,
+    FileContextSubsDist,
+    LxcContexts,
+    BooleanSubs,
+    OpensshContexts,
+    SystemdContexts,
+    SnapperdContexts,
+    OpenrcContexts,
 }
 
 /// A policy root directory (`/etc/selinux/<type>`) and the paths of the
@@ -614,8 +613,8 @@ impl PolicyRoot {
         // Each row: (index, path components relative to policy_root). The
         // table mirrors libselinux's `selinux_*_path()` family one-to-one
         // — adding a new path-kind here means adding one row, not another
-        // match arm. Row order must match the `FilePathIndex` numeric
-        // values because we index `file_paths` by `FilePathIndex as usize`.
+        // match arm. Each row stores its path at `FilePathIndex as usize`,
+        // so row order does not matter.
         const TABLE: &[(FilePathIndex, &[&str])] = &[
             (FilePathIndex::Binpolicy, &["policy", "policy"]),
             (FilePathIndex::ContextsDir, &["contexts"]),
