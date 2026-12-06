@@ -653,8 +653,11 @@ pub struct LabelFile {
     /// validation. Dropped when `load` returns, so a loaded `LabelFile`
     /// carries neither the validator nor the contexts it accepted.
     validation: Option<Validation>,
-    /// The digest of every input, finished by the load.
-    pub(crate) digest: LabelDigest,
+    /// The SHA-1 of every input, when the load asked for it
+    /// ([`LabelFileBuilder::digest`]).
+    pub(crate) digest: Option<[u8; 20]>,
+    /// The files the specs were read from, in load order.
+    pub(crate) spec_files: Vec<PathBuf>,
     /// See [`Self::flat_spec_order`].
     flat_spec_order: OnceLock<Vec<FlatSpecRef>>,
     /// See [`Self::stemless_nodes_v3_7`].
@@ -950,6 +953,8 @@ pub struct LabelFileBuilder {
     paths: Vec<PathBuf>,
     base_only: bool,
     validate: bool,
+    /// See [`LabelFileBuilder::digest`].
+    digest: bool,
     /// See [`LabelFileBuilder::validate_with`].
     validator: Option<Validator>,
     /// Where the default paths come from; `None` is
@@ -1196,6 +1201,16 @@ impl LabelFileBuilder {
         self
     }
 
+    /// When `true`, hash every input with SHA-1 while loading, for
+    /// [`LabelFile::digest`]. Mirrors `SELABEL_OPT_DIGEST`; without it
+    /// the inputs are not hashed, so a mapped `.bin.ra` is read only
+    /// where lookups touch it, and `digest` fails with `EINVAL`.
+    /// restorecon's `security.sehash` values do not need it.
+    pub fn digest(mut self, on: bool) -> Self {
+        self.digest = on;
+        self
+    }
+
     /// When `true`, check every spec's context against the loaded policy
     /// at load time. Mirrors `SELABEL_OPT_VALIDATE`.
     ///
@@ -1262,6 +1277,7 @@ impl LabelFileBuilder {
             self.policy_root.as_ref(),
             self.base_only,
             self.validate.then_some(self.validator),
+            self.digest,
         )
     }
 
@@ -1272,8 +1288,9 @@ impl LabelFileBuilder {
     /// [`validate`](Self::validate) applies.
     /// [`path`](Self::path) and [`base_only`](Self::base_only) do not:
     /// there is no base path to look for overlays or `subs` files next
-    /// to. The result's [`LabelFile::paths`] is empty, and its digest is
-    /// the SHA-1 of `data` with an empty spec-file list. Messages about
+    /// to. The result's [`LabelFile::paths`] is empty, and its digest,
+    /// under [`digest`](Self::digest), is the SHA-1 of `data` with an
+    /// empty spec-file list. Messages about
     /// the input name it `<memory>`; see
     /// [`build_from_bytes_named`](Self::build_from_bytes_named).
     pub fn build_from_bytes(self, data: &[u8]) -> Result<LabelFile> {
@@ -1286,7 +1303,12 @@ impl LabelFileBuilder {
     /// the file `data` was read from. `name` is not opened, and
     /// [`LabelFile::paths`] stays empty.
     pub fn build_from_bytes_named<P: AsRef<Path>>(self, data: &[u8], name: P) -> Result<LabelFile> {
-        LabelFile::load_bytes(data, name.as_ref(), self.validate.then_some(self.validator))
+        LabelFile::load_bytes(
+            data,
+            name.as_ref(),
+            self.validate.then_some(self.validator),
+            self.digest,
+        )
     }
 }
 
@@ -1363,7 +1385,8 @@ impl LabelFile {
             num_specs: 0,
             dropped_specs: 0,
             validation: validation.map(Validation::new),
-            digest: LabelDigest::default(),
+            digest: None,
+            spec_files: Vec::new(),
             flat_spec_order: OnceLock::new(),
             stemless_nodes_v3_7: OnceLock::new(),
             substitution_digests: Default::default(),
@@ -1377,15 +1400,20 @@ impl LabelFile {
         self.grafted_archives
     }
 
-    fn load_bytes(data: &[u8], name: &Path, validation: Option<Option<Validator>>) -> Result<Self> {
+    fn load_bytes(
+        data: &[u8],
+        name: &Path,
+        validation: Option<Option<Validator>>,
+        hash: bool,
+    ) -> Result<Self> {
         let mut thiz = Self::empty(Vec::new(), SubsTable::new(), SubsTable::new(), validation);
         thiz.parse_buffer(data, name, 0)?;
         if thiz.validation.is_some() {
             thiz.check_no_duplicate_specs(true, |_| name)?;
         }
-        let mut digest = Digest::default();
+        let mut digest = Digest::new(hash);
         digest.update(data);
-        thiz.digest = digest.finish();
+        (thiz.digest, thiz.spec_files) = digest.finish();
         thiz.validation = None;
         Ok(thiz)
     }
@@ -1395,6 +1423,7 @@ impl LabelFile {
         policy_root: Option<&crate::PolicyRoot>,
         baseonly: bool,
         validation: Option<Option<Validator>>,
+        hash: bool,
     ) -> Result<Self> {
         let validating = validation.is_some();
         if paths.len() > MAX_SPEC_FILES {
@@ -1402,7 +1431,7 @@ impl LabelFile {
                 "LabelFile: more than 254 file_contexts paths",
             ));
         }
-        let mut digest = Digest::default();
+        let mut digest = Digest::new(hash);
         let Inputs {
             paths,
             overlays,
@@ -1448,7 +1477,7 @@ impl LabelFile {
             }
         }
 
-        thiz.digest = digest.finish();
+        (thiz.digest, thiz.spec_files) = digest.finish();
         thiz.validation = None;
         thiz.paths = paths;
 
@@ -2922,7 +2951,7 @@ impl LabelFile {
         if digest.is_empty() {
             return Ok((Vec::new(), Vec::new()));
         }
-        Ok((digest, self.digest.specfiles()))
+        Ok((digest, self.specfile_lines()))
     }
 
     /// The partial-match digest of
@@ -5692,9 +5721,13 @@ mod tests {
     fn from_bytes_digest_is_sha1_of_input() {
         use sha1::{Digest as _, Sha1};
         let body = b"/bin/.*\tsystem_u:object_r:bin_t:s0\n";
-        let lf = LabelFile::from_bytes(body).unwrap();
-        assert_eq!(lf.digest.digest, Sha1::digest(body).as_slice());
-        assert!(lf.digest.spec_files.is_empty());
+        let lf = LabelFile::builder()
+            .digest(true)
+            .build_from_bytes(body)
+            .unwrap();
+        let digest = lf.digest().unwrap();
+        assert_eq!(digest.digest, Sha1::digest(body).as_slice());
+        assert!(digest.spec_files.is_empty());
     }
 
     /// libselinux's `read_spec_entry` rejects a field of `UINT16_MAX`
@@ -6004,6 +6037,7 @@ mod tests {
                 .path(&fc)
                 .base_only(true)
                 .validate(validate)
+                .digest(true)
                 .build()
         };
         let reference = load(false).unwrap();
@@ -6015,7 +6049,7 @@ mod tests {
         std::fs::write(&ra, &bytes).unwrap();
         let grafted = load(false).unwrap();
         assert_eq!(grafted.grafted_archives(), 1);
-        assert!(grafted.digest.spec_files.contains(&ra));
+        assert!(grafted.spec_files.contains(&ra));
 
         // A regex spec's kind byte follows its pattern and its u16
         // prefix length; `/c/z(/.*)?` is the last spec written.
@@ -6038,10 +6072,10 @@ mod tests {
             assert_eq!(label.grafted_archives(), 0, "validate={validate}");
             assert!(label.mmap_regions.is_empty(), "validate={validate}");
             assert_eq!(
-                label.digest.spec_files, reference.digest.spec_files,
+                label.spec_files, reference.spec_files,
                 "validate={validate}: the dropped archive is not a digest source"
             );
-            assert_eq!(label.digest.digest, reference.digest.digest);
+            assert_eq!(label.digest, reference.digest);
             assert_eq!(
                 label.num_specs(),
                 reference.num_specs(),

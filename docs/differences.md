@@ -41,9 +41,9 @@ item applies on every target, Android included, unless it names one.
   both, as AOSP's does.
 - Up to 254 paths may be loaded, besides the two overlays, as 3.12
   takes them; 3.11 and earlier failed past eight files when a digest was
-  requested, and rsguard always computes the digest. 3.12 also counts
-  the validate and subset options toward its limit; rsguard does not
-  count validation and has no subset option.
+  requested (`LabelFileBuilder::digest`, `SELABEL_OPT_DIGEST`). 3.12
+  also counts other options, such as validate and subset, toward its
+  limit; rsguard counts only paths and has no subset option.
 - On Linux, a `*` in a `file_contexts.subs` source is one whole path
   component and stands for one component of the path; a `*` inside a
   component fails the load, as in 3.12.

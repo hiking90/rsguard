@@ -118,9 +118,11 @@ A lookup answers from the archive as from the text it was compiled from
 (`tests/bin_ra_roundtrip.rs` compares the two), and the archive keeps
 each spec's line number, so `security.sehash` digests and
 `LookupRecord::lineno` are the text's too. The digest of the loaded
-files (`LabelFile::digest`) covers the archive's bytes and lists the
+files (`LabelFile::digest`, when the load asks for it with
+`LabelFileBuilder::digest`) covers the archive's bytes and lists the
 archive's path, as libselinux's covers `file_contexts.bin`'s when it
-loads that.
+loads that. Without it the mapped archive is read only where lookups
+touch it.
 
 The byte layout is described in `src/fcontext_bin_ra.rs`. It is not a
 stable interface: any rsguard release may change it, together with the

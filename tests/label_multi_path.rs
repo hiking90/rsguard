@@ -37,10 +37,11 @@ fn more_than_eight_files_load() {
         .collect();
     let label = LabelFile::builder()
         .paths(&paths)
+        .digest(true)
         .build()
         .expect("twelve files load");
     assert_eq!(raw(&label, "/p11"), Some(ctx("t11")));
-    assert_eq!(label.digest().spec_files, paths);
+    assert_eq!(label.digest().unwrap().spec_files, paths);
 }
 
 /// A spec in a later file outranks one in an earlier file even when the
@@ -185,12 +186,16 @@ fn subs_come_from_the_first_file() {
     let label = LabelFile::builder()
         .paths([&first, &second])
         .base_only(true)
+        .digest(true)
         .build()
         .expect("load");
     assert_eq!(raw(&label, "/alias/x"), Some(ctx("real_t")));
     assert_eq!(raw(&label, "/second/x"), None);
     assert_eq!(raw(&label, "/dist/x"), None);
-    assert_eq!(label.digest().spec_files, [first_subs, first, second]);
+    assert_eq!(
+        label.digest().unwrap().spec_files,
+        [first_subs, first, second]
+    );
 }
 
 #[test]
