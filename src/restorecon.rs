@@ -1191,7 +1191,8 @@ fn split_dir_base(path: &[u8]) -> (&[u8], &[u8]) {
 /// `/proc/self/fd/<N>` for `fd`. `getxattr`/`setxattr` on it reach the
 /// inode an `O_PATH` fd holds, symlinks included.
 fn proc_fd_path(fd: BorrowedFd<'_>) -> PathBuf {
-    Path::new(PROC_SELF_FD).join(fd.as_raw_fd().to_string())
+    // One allocation per file, where `join(fd.to_string())` takes two.
+    PathBuf::from(format!("{PROC_SELF_FD}/{}", fd.as_raw_fd()))
 }
 
 /// State every worker of one [`walk_root`] reads.
@@ -1525,10 +1526,15 @@ impl<'s> Shared<'_> {
                     root_dev: st.root_dev,
                 });
             }
-            let visited = self.visit(st, Some(&top), top.fd(), name, child.clone(), stats);
-            match visited {
-                Ok(Some(item)) => return Some(Work::Pinned(item)),
-                Ok(None) => {}
+            if self.excluded(&child, stats) {
+                continue;
+            }
+            match pin(top.fd(), name, &child) {
+                Ok((pinned, stat)) => {
+                    if let Some(item) = self.admit(st, Some(&top), pinned, stat, child, stats) {
+                        return Some(Work::Pinned(item));
+                    }
+                }
                 Err(e) => self.entry_failed(stats, &child, e, Some(&top)),
             }
         }
@@ -1581,6 +1587,29 @@ impl<'s> Shared<'_> {
         hit
     }
 
+    /// The checks every pinned entry passes before anything else, in
+    /// this order: `xdev` against `root_dev` (the device of the first
+    /// walked entry), a filesystem without `seclabel`, then app data
+    /// that installd labels. `None` when the entry is skipped, which is
+    /// counted; otherwise its [`AppData`] class.
+    fn passes_filters(
+        &self,
+        dev: u64,
+        root_dev: Option<u64>,
+        logical: &Path,
+        stats: &mut RestoreconStats,
+    ) -> Option<Option<AppData>> {
+        if self.opts.xdev && root_dev.is_some_and(|d| d != dev) || self.unlabeled(dev, logical) {
+            stats.skipped += 1;
+            return None;
+        }
+        let class = self.app_data(logical);
+        if self.skip_package(class, logical, stats) {
+            return None;
+        }
+        Some(class)
+    }
+
     /// Pin a [`Work::Named`] entry outside the walk lock. If it turned
     /// into a directory since `readdir` (a rename race), it is admitted
     /// under the lock like any directory.
@@ -1606,13 +1635,7 @@ impl<'s> Shared<'_> {
         }
         #[allow(clippy::unnecessary_cast)] // c_ulong on 32-bit targets
         let dev = stat.st_dev as u64;
-        if self.opts.xdev && root_dev.is_some_and(|d| d != dev) || self.unlabeled(dev, &logical) {
-            stats.skipped += 1;
-            return None;
-        }
-        if self.skip_package(self.app_data(&logical), &logical, stats) {
-            return None;
-        }
+        self.passes_filters(dev, root_dev, &logical, stats)?;
         Some(Item {
             logical,
             pinned,
@@ -1657,22 +1680,8 @@ impl<'s> Shared<'_> {
         // xdev: pin to the device of the first walked entry.
         #[allow(clippy::unnecessary_cast)] // c_ulong on 32-bit targets
         let dev = stat.st_dev as u64;
-        match st.root_dev {
-            Some(d) if opts.xdev && d != dev => {
-                stats.skipped += 1;
-                return None;
-            }
-            None => st.root_dev = Some(dev),
-            _ => {}
-        }
-        if self.unlabeled(dev, &logical) {
-            stats.skipped += 1;
-            return None;
-        }
-        let class = self.app_data(&logical);
-        if self.skip_package(class, &logical, stats) {
-            return None;
-        }
+        let root_dev = *st.root_dev.get_or_insert(dev);
+        let class = self.passes_filters(dev, Some(root_dev), &logical, stats)?;
 
         let file_type = FileType::from_raw_mode(stat.st_mode);
         if parent.is_none() && file_type != FileType::Symlink {
