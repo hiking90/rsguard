@@ -42,7 +42,7 @@ fn validate_name(name: &str) -> Result<()> {
 /// Build the selinuxfs path for a particular boolean.
 fn bool_path(name: &str) -> Result<PathBuf> {
     validate_name(name)?;
-    let selinux = Selinux::as_self().map_err(|_| Error::SelinuxNotEnabled)?;
+    let selinux = Selinux::enabled()?;
     Ok(selinux.mount_path().join("booleans").join(name))
 }
 
@@ -98,7 +98,7 @@ pub(crate) fn boolean_sub_in(root: &crate::PolicyRoot, name: &str) -> String {
 /// `security_get_boolean_names`. Order is filesystem order — callers
 /// that need a stable ordering should sort the result themselves.
 pub fn get_boolean_names() -> Result<Vec<String>> {
-    let selinux = Selinux::as_self().map_err(|_| Error::SelinuxNotEnabled)?;
+    let selinux = Selinux::enabled()?;
     let dir = selinux.mount_path().join("booleans");
     let entries = fs::read_dir(&dir).map_err(|e| Error::from_io_path("read_dir", &dir, e))?;
     let mut names = Vec::new();
@@ -211,7 +211,7 @@ fn rollback(undo: &[(&str, bool)]) {
 
 /// Apply every pending boolean change atomically. `security_commit_booleans`.
 pub fn commit_booleans() -> Result<()> {
-    let selinux = Selinux::as_self().map_err(|_| Error::SelinuxNotEnabled)?;
+    let selinux = Selinux::enabled()?;
     let path = selinux.mount_path().join("commit_pending_bools");
     let mut file = fs::OpenOptions::new()
         .write(true)

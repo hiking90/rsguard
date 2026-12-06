@@ -791,7 +791,7 @@ impl Avc {
     /// reload and its callbacks never see `SetEnforcing`/`PolicyLoad`.
     #[cfg(test)]
     pub(crate) fn new() -> Result<Self> {
-        let selinux = crate::init::Selinux::as_self().map_err(|_| Error::SelinuxNotEnabled)?;
+        let selinux = crate::init::Selinux::enabled()?;
         Self::from_mount(selinux.mount_path(), selinux.page_size())
     }
 
@@ -937,7 +937,7 @@ impl Avc {
     ) -> Result<SecurityId> {
         sync_kernel_state();
         let key = AvcKey::new(ssid, tsid, tclass);
-        let selinux = Selinux::as_self().map_err(|_| Error::SelinuxNotEnabled)?;
+        let selinux = Selinux::enabled()?;
         let seqno = match self.table.create_entry(key)? {
             Some((Some(sid), _)) => return Ok(sid),
             Some((None, seqno)) => Some(seqno),
@@ -972,7 +972,7 @@ impl Avc {
         tsid: &SecurityId,
         tclass: SecurityClass,
     ) -> Result<SecurityId> {
-        let selinux = Selinux::as_self().map_err(|_| Error::SelinuxNotEnabled)?;
+        let selinux = Selinux::enabled()?;
         let raw = selinux.compute_member_raw(ssid.context(), tsid.context(), tclass)?;
         self.context_to_sid(&SecurityContext::from_raw(raw))
     }
@@ -1477,7 +1477,7 @@ impl Avc {
         let (avd, allowed, denied, permissive) = match self.lookup(ssid, tsid, tclass, requested) {
             Some(decision) => decision,
             None => {
-                let selinux = Selinux::as_self().map_err(|_| Error::SelinuxNotEnabled)?;
+                let selinux = Selinux::enabled()?;
 
                 // Bound the recompute retries so a host under constant
                 // policy churn cannot spin forever; the final attempt
