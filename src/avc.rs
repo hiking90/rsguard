@@ -21,8 +21,10 @@ use std::collections::HashMap;
 use std::num::NonZeroUsize;
 use std::sync::{
     atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering},
-    Arc, Mutex, MutexGuard, PoisonError,
+    Arc, Mutex, MutexGuard,
 };
+
+use crate::poison::lock;
 
 use lru::LruCache;
 
@@ -970,13 +972,9 @@ impl Avc {
     }
 }
 
-/// Lock `m`, taking the data of a lock poisoned by a panicking holder.
-/// No code under these locks leaves the data invalid: the callbacks and
-/// the sidtab are only pushed to, and the cache goes through
-/// [`AvcTable::cache`], which empties it after a poisoning.
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(PoisonError::into_inner)
-}
+// The callbacks and the sidtab are only pushed to, so a poisoned lock
+// on them is taken as it is ([`lock`]); the cache goes through
+// [`AvcTable::cache`], which empties it after a poisoning.
 
 impl AvcTable {
     /// Lock the cache. A thread that panicked holding it may have left

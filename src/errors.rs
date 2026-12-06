@@ -235,14 +235,6 @@ pub enum Error {
         other: PathBuf,
     },
 
-    /// Lock was poisoned.
-    #[error("Poisoned Lock at {location}")]
-    LockPoisoned {
-        /// Where the error was built: the call site of the
-        /// `#[track_caller]` helper that built it.
-        location: &'static Location<'static>,
-    },
-
     /// An OS-level operation failed.
     ///
     /// Carries two independent axes — source (`std::io::Error` vs a
@@ -394,13 +386,6 @@ impl Error {
     pub(crate) fn operation_failed(operation: &'static str) -> Self {
         Error::OperationFailed {
             operation,
-            location: Location::caller(),
-        }
-    }
-
-    #[track_caller]
-    pub(crate) fn lock_poisoned() -> Self {
-        Error::LockPoisoned {
             location: Location::caller(),
         }
     }

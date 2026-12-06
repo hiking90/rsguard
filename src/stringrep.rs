@@ -30,6 +30,7 @@ use crate::published::{LocalCopy, Published};
 
 use crate::errors::*;
 use crate::init::{read_selinuxfs_num, Selinux};
+use crate::poison;
 
 /// Serializes writers to the global mapping table. `set_class_mapping`,
 /// `reset_class_mapping`, and `refresh_mapping` all acquire this
@@ -613,7 +614,7 @@ pub fn set_class_mapping(map: &[(&str, &[&str])]) -> Result<()> {
     }
     // Hold the writer lock across discover_class + swap so a concurrent
     // refresh_mapping cannot interleave a stale snapshot rebuild.
-    let _w = MAPPING_WRITE.lock().map_err(|_| Error::lock_poisoned())?;
+    let _w = poison::lock(&MAPPING_WRITE);
     let mut classes = Vec::with_capacity(map.len());
     for (class_name, perm_names) in map {
         let class = MappedClass::resolve(class_name, perm_names).map_err(|e| match e {
@@ -629,27 +630,28 @@ pub fn set_class_mapping(map: &[(&str, &[&str])]) -> Result<()> {
         })?;
         classes.push(class);
     }
-    set_mapping(Some(MappingTable { classes }))
+    set_mapping(Some(MappingTable { classes }));
+    Ok(())
 }
 
 /// Install or drop the mapping table. `MAPPING_ACTIVE` follows it, so
 /// that a process without a mapping (the usual case) skips the lock.
 /// The caller holds `MAPPING_WRITE`.
-fn set_mapping(table: Option<MappingTable>) -> Result<()> {
-    let mut g = MAPPING.write().map_err(|_| Error::lock_poisoned())?;
+///
+/// The table is only ever replaced whole, so a poisoned `MAPPING` or
+/// `MAPPING_WRITE` still holds a table that was installed in full,
+/// and its data is taken ([`poison`]).
+fn set_mapping(table: Option<MappingTable>) {
+    let mut g = poison::write(&MAPPING);
     MAPPING_ACTIVE.store(table.is_some(), Ordering::Release);
     *g = table;
-    Ok(())
 }
 
 /// Drop the installed mapping. The next AVC call will use identity
 /// mapping.
 pub fn reset_class_mapping() {
-    let _w = match MAPPING_WRITE.lock() {
-        Ok(g) => g,
-        Err(_) => return,
-    };
-    let _ = set_mapping(None);
+    let _w = poison::lock(&MAPPING_WRITE);
+    set_mapping(None);
 }
 
 /// Rebuild the installed mapping table against the current policy.
@@ -671,17 +673,10 @@ pub(crate) fn refresh_mapping() {
     // `RwLock<MappingTable>` is released between the snapshot read
     // and the final write to keep readers (AVC hot path) unblocked
     // while we do filesystem I/O in `discover_class`.
-    let _w = match MAPPING_WRITE.lock() {
-        Ok(g) => g,
-        Err(_) => return,
-    };
+    let _w = poison::lock(&MAPPING_WRITE);
 
     let snapshot: Vec<(String, Vec<String>)> = {
-        let g = match MAPPING.read() {
-            Ok(g) => g,
-            Err(_) => return,
-        };
-        match &*g {
+        match &*poison::read(&MAPPING) {
             Some(table) => table
                 .classes
                 .iter()
@@ -714,13 +709,13 @@ pub(crate) fn refresh_mapping() {
                         class_name,
                     ),
                 }
-                let _ = set_mapping(None);
+                set_mapping(None);
                 return;
             }
         }
     }
 
-    let _ = set_mapping(Some(MappingTable {
+    set_mapping(Some(MappingTable {
         classes: new_classes,
     }));
 }
@@ -731,7 +726,7 @@ fn with_mapping<R>(f: impl FnOnce(&MappingTable) -> R) -> Option<R> {
     if !MAPPING_ACTIVE.load(Ordering::Acquire) {
         return None;
     }
-    let g = MAPPING.read().ok()?;
+    let g = poison::read(&MAPPING);
     let table = g.as_ref()?;
     Some(f(table))
 }
@@ -986,7 +981,7 @@ mod tests {
         // concurrent `refresh_mapping` (a policy reload noticed by
         // another test's `has_perm`) can't wipe the synthetic table
         // mid-assertion.
-        let _w = MAPPING_WRITE.lock().unwrap();
+        let _w = poison::lock(&MAPPING_WRITE);
 
         let table = MappingTable {
             classes: vec![MappedClass {
@@ -1004,7 +999,7 @@ mod tests {
                 ],
             }],
         };
-        set_mapping(Some(table)).unwrap();
+        set_mapping(Some(table));
 
         // libselinux convention: `unmap_class` translates user→kernel
         // (used right before a selinuxfs write); `map_class` is the
@@ -1026,6 +1021,6 @@ mod tests {
         // write is enough to clear the table, and we still want
         // `_w` held until function exit so any pending refresh
         // observes a clean reset rather than the synthetic state.
-        let _ = set_mapping(None);
+        set_mapping(None);
     }
 }

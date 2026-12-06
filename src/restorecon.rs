@@ -95,7 +95,12 @@ use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+
+// A worker that panicked is re-raised by `walk_root`, and the data
+// behind the walk's locks stays consistent between statements, so a
+// poisoned lock is taken as it is.
+use crate::poison::lock;
 
 use rustix::fs::{Dir, FileType, Mode, OFlags, Stat};
 
@@ -1031,13 +1036,6 @@ fn walk_root(
         Some(err) => Err(err),
         None => Ok(stats),
     }
-}
-
-/// Lock `m`, ignoring poisoning: a worker that panicked is re-raised by
-/// [`walk_root`], and the data behind these locks stays consistent
-/// between statements.
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// `true` when `err` is the `ENOENT` we should silently skip under
