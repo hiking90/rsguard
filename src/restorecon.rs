@@ -1041,25 +1041,9 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// `true` when `err` is the `ENOENT` we should silently skip under
-/// `ignore_no_entry`. Looks past the `Error::Io` wrapper to the
-/// underlying `io::ErrorKind::NotFound` / `Errno::NOENT`.
+/// `ignore_no_entry`.
 fn is_ignorable_no_entry(err: &Error, opts: &RestoreconOptions) -> bool {
-    if !opts.ignore_no_entry {
-        return false;
-    }
-    matches!(
-        err,
-        Error::Io {
-            source: crate::errors::IoSource::Io(ioerr),
-            ..
-        } if ioerr.kind() == std::io::ErrorKind::NotFound
-    ) || matches!(
-        err,
-        Error::Io {
-            source: crate::errors::IoSource::Errno(rustix::io::Errno::NOENT),
-            ..
-        }
-    )
+    opts.ignore_no_entry && err.errno() == Some(rustix::io::Errno::NOENT)
 }
 
 /// Map the logical path the policy sees to the on-disk path the

@@ -157,7 +157,7 @@ impl<'a> SehashScan<'a> {
 
         let (pinned, st) = match pin(rustix::fs::CWD, &*self.path, &self.path) {
             Ok(v) => v,
-            Err(e) if is_not_found(&e) => return Ok(out),
+            Err(e) if e.errno() == Some(rustix::io::Errno::NOENT) => return Ok(out),
             Err(e) => return Err(e),
         };
         if FileType::from_raw_mode(st.st_mode) != FileType::Directory
@@ -286,20 +286,4 @@ impl<'a> SehashScan<'a> {
             removal,
         });
     }
-}
-
-fn is_not_found(err: &Error) -> bool {
-    matches!(
-        err,
-        Error::Io {
-            source: IoSource::Errno(rustix::io::Errno::NOENT),
-            ..
-        }
-    ) || matches!(
-        err,
-        Error::Io {
-            source: IoSource::Io(e),
-            ..
-        } if e.kind() == std::io::ErrorKind::NotFound
-    )
 }

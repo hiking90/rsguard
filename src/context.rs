@@ -744,27 +744,19 @@ impl SecurityContext {
         path: &std::path::Path,
         label: &crate::LabelFile,
     ) -> Result<crate::label::VerifyResult> {
-        use crate::errors::IoSource;
         use crate::label::VerifyResult;
+        use rustix::io::Errno;
 
         let st = rustix::fs::lstat(path).map_err(|e| Error::from_errno("lstat", e))?;
         let expected = match label.lookup(path, st.st_mode) {
             Ok(rec) => rec.into_context(),
-            Err(Error::Io {
-                source: IoSource::Io(ref ioerr),
-                ..
-            }) if ioerr.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(VerifyResult::NoPolicyMatch);
-            }
+            Err(e) if e.errno() == Some(Errno::NOENT) => return Ok(VerifyResult::NoPolicyMatch),
             Err(e) => return Err(e),
         };
 
         let on_disk = match crate::xattr::SelinuxXattr::get_label(&crate::xattr::Symlink(path)) {
             Ok(c) => c,
-            Err(Error::Io {
-                source: IoSource::Errno(rustix::io::Errno::NODATA),
-                ..
-            }) => return Ok(VerifyResult::NoXattr),
+            Err(e) if e.errno() == Some(Errno::NODATA) => return Ok(VerifyResult::NoXattr),
             Err(e) => return Err(e),
         };
 
