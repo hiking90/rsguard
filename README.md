@@ -351,8 +351,11 @@ items separated by commas).
   backtrack and give the answer PCRE2 would give with no limit.
 - Of two literal specs of the same pattern and input, a Linux lookup
   takes the first loaded whose file kind fits, and the substitution
-  digest of `SehashInput::V3_12` hashes them in load order; libselinux
-  sorts them with `qsort`, which need not keep that order.
+  digest of `SehashInput::V3_12` hashes them in load order. libselinux
+  sorts them with `qsort`. glibc's is a merge sort that keeps that
+  order, falling back to an unstable sort only when it cannot allocate
+  its buffer (2.38 and earlier also for an array over a quarter of
+  physical memory); musl's smoothsort need not keep it.
 - An `XContexts` or `DbContexts` line whose context is not UTF-8 is
   skipped; libselinux returns its bytes. Patterns are matched by the C
   library's `fnmatch`, as libselinux does, so they match as they do for
