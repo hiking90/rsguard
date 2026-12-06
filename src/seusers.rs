@@ -36,7 +36,10 @@ use crate::errors::*;
 /// is not MLS, and for the identity fallback.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SeUserEntry {
+    /// The SELinux user name; the Linux user name itself for the
+    /// identity fallback.
     pub seuser: String,
+    /// The MLS level or range from the matching line.
     pub level: Option<String>,
 }
 

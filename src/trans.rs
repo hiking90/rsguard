@@ -208,6 +208,9 @@ fn cached_round_trip(function: TransFunction, input: &str) -> String {
     })
 }
 
+/// The color string `mcstransd` gives a raw context; libselinux's
+/// `selinux_raw_context_to_color`. When `mcstransd` is not running or
+/// the request fails, `raw` is returned unchanged.
 pub fn raw_context_to_color(raw: &str) -> Result<String> {
     if !Selinux::has_trans() {
         return Ok(raw.to_owned());
@@ -215,6 +218,10 @@ pub fn raw_context_to_color(raw: &str) -> Result<String> {
     Ok(cached_round_trip(TransFunction::RawToColor, raw))
 }
 
+/// The translated (display) form `mcstransd` gives a raw (kernel)
+/// context; libselinux's `selinux_raw_to_trans_context`. When
+/// `mcstransd` is not running or the request fails, `raw` is returned
+/// unchanged.
 pub fn raw_to_trans_context(raw: &str) -> Result<String> {
     if !Selinux::has_trans() {
         return Ok(raw.to_owned());
@@ -222,10 +229,10 @@ pub fn raw_to_trans_context(raw: &str) -> Result<String> {
     Ok(cached_round_trip(TransFunction::RawToTrans, raw))
 }
 
-/// Convert a trans-form (display) context into the raw form the
-/// kernel expects. Mirrors libselinux's
-/// `selinux_trans_to_raw_context`. Daemon-absent or daemon-failure
-/// returns identity so non-MLS environments transparently work.
+/// The raw (kernel) form `mcstransd` gives a translated (display)
+/// context; libselinux's `selinux_trans_to_raw_context`. When
+/// `mcstransd` is not running or the request fails, `trans` is
+/// returned unchanged.
 pub fn trans_to_raw_context(trans: &str) -> Result<String> {
     if !Selinux::has_trans() {
         return Ok(trans.to_owned());

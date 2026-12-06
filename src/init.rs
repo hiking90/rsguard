@@ -39,6 +39,9 @@ pub(crate) fn page_size() -> usize {
     }
 }
 
+/// The process-wide SELinux handle: the `selinuxfs` mount, the page
+/// size, whether `mcstransd`'s socket exists, and the [`Avc`]. Get it
+/// with [`Selinux::as_self`].
 pub struct Selinux {
     page_size: usize,
     path: PathBuf,
@@ -80,6 +83,12 @@ impl Selinux {
         Err(Error::PathIsInvalid(path.to_path_buf()))
     }
 
+    /// The process-wide handle, built on the first call. Fails when
+    /// `/sys/fs/selinux` is not a writable `selinuxfs` mount
+    /// ([`Error::PathIsInvalid`], or [`Error::Io`] when `statfs` fails)
+    /// or when the AVC cannot open or map `/sys/fs/selinux/status`. The first
+    /// call's result, success or error, is returned for the rest of
+    /// the process.
     pub fn as_self() -> Result<&'static Self> {
         static INSTANCE: OnceLock<Result<Selinux>> = OnceLock::new();
         let result = INSTANCE

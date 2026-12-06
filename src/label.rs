@@ -114,7 +114,9 @@ pub enum VerifyResult {
     /// contexts so the caller can render a "would relabel from X to
     /// Y" message without re-running the same syscalls.
     Mismatch {
+        /// The file's `security.selinux` xattr, read with `lgetxattr`.
         on_disk: SecurityContext,
+        /// The context the loaded `file_contexts` gives the path.
         expected: SecurityContext,
     },
     /// The loaded `file_contexts` has no spec covering this path —

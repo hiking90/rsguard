@@ -58,17 +58,29 @@ const MEMORY_SOURCE: &str = "<memory>";
  */
 const SPEC_NODE_MAX_DEPTH: u32 = 3;
 
+/// The file type a `file_contexts` spec applies to, written as the
+/// spec's optional mode marker (`--`, `-d`, …); libselinux's
+/// `LABEL_FILE_KIND_*`.
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum FileKind {
+    /// Any file type: a spec without a mode marker, or a lookup with
+    /// mode 0.
     #[default]
     All,
+    /// `--`, a regular file (`S_IFREG`).
     Regular,
+    /// `-d`, a directory (`S_IFDIR`).
     Directory,
+    /// `-s`, a socket (`S_IFSOCK`).
     Socket,
+    /// `-l`, a symbolic link (`S_IFLNK`).
     Symlink,
+    /// `-b`, a block device (`S_IFBLK`).
     BlockDevice,
+    /// `-c`, a character device (`S_IFCHR`).
     CharDevice,
+    /// `-p`, a FIFO (`S_IFIFO`).
     Fifo,
 }
 
@@ -534,6 +546,11 @@ pub(crate) struct SpecNode {
     children: Vec<SpecNode>,
 }
 
+/// A loaded `file_contexts` configuration and its lookup engine;
+/// libselinux's `selabel_open(SELABEL_CTX_FILE, …)` handle. Build one
+/// with [`LabelFile::open_default`], [`LabelFile::open`],
+/// [`LabelFile::from_bytes`] or [`LabelFile::builder`], and map a path
+/// to its context with [`LabelFile::lookup`].
 pub struct LabelFile {
     /// Base `file_contexts` files, in load order; empty for a
     /// [`LabelFile::from_bytes`] load. Exposed via `paths()`.
@@ -3458,7 +3475,11 @@ struct SpecKey<'a> {
 pub struct LabelStats {
     /// See [`LabelFile::paths`].
     pub paths: Vec<PathBuf>,
+    /// See [`LabelFile::num_specs`].
     pub num_specs: usize,
+    /// Number of nodes directly below the spec tree's root: one per
+    /// distinct leading path component (stem) that specs are grouped
+    /// under.
     pub root_children: usize,
     /// Specs silently dropped at load time because the regex used a
     /// PCRE feature the pure-Rust backend cannot translate. Non-zero

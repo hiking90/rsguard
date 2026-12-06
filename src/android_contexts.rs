@@ -376,6 +376,7 @@ impl ServiceContexts {
         self.specs.len()
     }
 
+    /// `true` when no key was loaded.
     pub fn is_empty(&self) -> bool {
         self.specs.is_empty()
     }
@@ -541,6 +542,7 @@ impl PropertyContexts {
         self.exact.len() + self.prefixes.len()
     }
 
+    /// `true` when no entry, exact or prefix, was loaded.
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }

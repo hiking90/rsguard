@@ -368,6 +368,7 @@ macro_rules! object_contexts {
                 self.specs.specs.len()
             }
 
+            /// `true` when no spec was loaded.
             pub fn is_empty(&self) -> bool {
                 self.specs.specs.is_empty()
             }

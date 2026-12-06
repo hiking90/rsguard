@@ -94,7 +94,11 @@ pub enum Error {
     /// Generic operation error.
     #[error("operation failed at {location}: {operation}")]
     OperationFailed {
+        /// Short description of what failed, such as
+        /// `"SecurityContext::current: empty"`.
         operation: &'static str,
+        /// Where the error was built: the call site of the
+        /// `#[track_caller]` helper that built it.
         location: &'static Location<'static>,
     },
 
@@ -117,19 +121,27 @@ pub enum Error {
     /// Maximum number of items exceeded.
     #[error("Maximum number of items exceeded at {location}")]
     Overflow {
+        /// Where the error was built: the call site of the
+        /// `#[track_caller]` helper that built it.
         location: &'static Location<'static>,
     },
 
     /// Not enough data.
     #[error("Not enough data at {location}")]
     NotEnoughData {
+        /// Where the error was built: the call site of the
+        /// `#[track_caller]` helper that built it.
         location: &'static Location<'static>,
     },
 
     /// Invalid data.
     #[error("Invalid data in {operation} at {location}")]
     InvalidData {
+        /// Short description of the data and the fault, such as
+        /// `"fcontext_bin: bad magic"`.
         operation: &'static str,
+        /// Where the error was built: the call site of the
+        /// `#[track_caller]` helper that built it.
         location: &'static Location<'static>,
     },
 
@@ -190,6 +202,7 @@ pub enum Error {
     DuplicateKey {
         /// File holding the second specification.
         path: PathBuf,
+        /// The name given twice, as written in the line's first field.
         key: String,
         /// Context of the first specification.
         first: String,
@@ -202,8 +215,12 @@ pub enum Error {
     /// fails the whole load as it does there.
     #[error("{}: line {lineno}: {reason}", .path.display())]
     MalformedLine {
+        /// File holding the line, or `<memory>` for input given as
+        /// bytes.
         path: PathBuf,
+        /// 1-based line number in `path`.
         lineno: usize,
+        /// Why the line is rejected, such as `"missing fields"`.
         reason: &'static str,
     },
 
@@ -214,11 +231,18 @@ pub enum Error {
         "conflicting specifications for {} and {}",
         .path.display(), .other.display()
     )]
-    HardlinkConflict { path: PathBuf, other: PathBuf },
+    HardlinkConflict {
+        /// The path being relabeled when the conflict was found.
+        path: PathBuf,
+        /// The earlier path to the same inode.
+        other: PathBuf,
+    },
 
     /// Lock was poisoned.
     #[error("Poisoned Lock at {location}")]
     LockPoisoned {
+        /// Where the error was built: the call site of the
+        /// `#[track_caller]` helper that built it.
         location: &'static Location<'static>,
     },
 
@@ -235,17 +259,22 @@ pub enum Error {
         operation: &'static str,
         /// Optional filesystem/named-object target for richer diagnostics.
         context: IoContext,
-        /// `#[track_caller]` capture from the helper that built this error.
+        /// Where the error was built: the call site of the
+        /// `#[track_caller]` helper that built it.
         location: &'static Location<'static>,
     },
 
     /// Data is not encoded as UTF-8.
     #[error("{operation}: not valid UTF-8: {source}")]
     NotUTF8 {
+        /// Short name of the value that was decoded, such as
+        /// `"getsockopt(SO_PEERSEC)"`.
         operation: &'static str,
+        /// The UTF-8 decoding error.
         #[source]
         source: Utf8Error,
-        #[doc(hidden)]
+        /// Where the error was built: the call site of the
+        /// `#[track_caller]` helper that built it.
         location: &'static Location<'static>,
     },
 
@@ -259,7 +288,12 @@ pub enum Error {
         seqno,
         latest_notif
     )]
-    SeqnoOutdated { seqno: u32, latest_notif: u32 },
+    SeqnoOutdated {
+        /// The policy sequence number of the decision being cached.
+        seqno: u32,
+        /// The latest policy sequence number the AVC has seen.
+        latest_notif: u32,
+    },
 
     /// SELinux is not enabled.
     #[error("SELinux is not enabled")]

@@ -55,6 +55,8 @@
 //! exist for rsguard's own tests, benches and examples. They are not
 //! part of the API, and any release may change or remove them.
 
+#![warn(missing_docs)]
+
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
 compile_error!("This crate only supports Linux and Android operating systems");
 
