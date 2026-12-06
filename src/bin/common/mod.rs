@@ -18,7 +18,7 @@ pub fn sehash_input(version: &str, status: i32) -> SehashInput {
     SehashInput::for_release_str(version).unwrap_or_else(|| {
         eprintln!(
             "unsupported libselinux release {version:?} for --sehash-libselinux \
-             (3.0 to 3.11 are known)"
+             (3.0 to 3.12 are known)"
         );
         std::process::exit(status);
     })

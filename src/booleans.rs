@@ -59,10 +59,12 @@ pub fn boolean_sub(name: &str) -> String {
     boolean_sub_in(crate::PolicyRoot::system(), name)
 }
 
-/// [`boolean_sub`] with the table of `root`. Most distributions ship no
-/// table; a missing or unreadable one maps every name to itself.
+/// [`boolean_sub`] with the table of `root`, found through the
+/// configuration roots ([`PolicyRoot::open`](crate::PolicyRoot::open)).
+/// Most distributions ship no table; a missing or unreadable one maps
+/// every name to itself.
 pub(crate) fn boolean_sub_in(root: &crate::PolicyRoot, name: &str) -> String {
-    let Ok(content) = fs::read(root.paths().booleans_subs()) else {
+    let Ok(Some(content)) = root.read_optional(root.paths().booleans_subs()) else {
         return name.to_owned();
     };
     // Bytes split on C `isspace`, as `selinux_boolean_sub` reads them.

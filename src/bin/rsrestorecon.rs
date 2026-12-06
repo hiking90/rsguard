@@ -79,7 +79,7 @@ Options:
       --sehash-sha256        write security.sehash as SHA-256, as Fedora's libselinux
       --sehash-libselinux <X.Y>
                              hash security.sehash input as libselinux X.Y does
-                             (3.0 to 3.11; default 3.11, or init's on Android)
+                             (3.0 to 3.12; default 3.12, or init's on Android)
   -h, --help                 print this message";
 
 fn usage() -> ! {

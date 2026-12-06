@@ -180,7 +180,7 @@ fn run_corpus_diff(
             continue;
         }
         stats.total += 1;
-        let our_res = ours.lookup(path, mode);
+        let our_res = lookup_as_loaded(ours, path, mode);
         let mode_opt = if mode == 0 {
             None
         } else {
@@ -561,7 +561,9 @@ fn winner_order_matches_libselinux() {
 
     let mut diverged = Vec::new();
     for &(key, mode) in keys {
-        let our = ours.lookup(key, mode).ok().map(|r| r.raw().to_owned());
+        let our = lookup_as_loaded(&ours, key, mode)
+            .ok()
+            .map(|r| r.raw().to_owned());
         let mode_opt = if mode == 0 {
             None
         } else {
@@ -1859,6 +1861,21 @@ fn libselinux_version() -> Option<(u32, u32)> {
     Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
 }
 
+/// rsguard's lookup in the order of the loaded libselinux: 3.7 and
+/// earlier try the specs as one array (`lookup_v3_7`, Android's order),
+/// later releases walk the tree (`lookup` on Linux).
+fn lookup_as_loaded(
+    label: &rsguard::LabelFile,
+    key: impl AsRef<std::ffi::OsStr>,
+    mode: u32,
+) -> rsguard::Result<rsguard::LookupRecord> {
+    if loaded_libselinux_release().is_some_and(|r| r < (3, 8)) {
+        label.lookup_v3_7(key, mode)
+    } else {
+        label.lookup(key, mode)
+    }
+}
+
 /// The release of the libselinux this test loads: the
 /// `RSGUARD_LIBSELINUX_VERSION` variable (`X.Y[.Z]`), which names a
 /// build loaded through `LD_LIBRARY_PATH`, else pkg-config's.
@@ -2062,7 +2079,9 @@ fn subs_aliases_match_libselinux() {
         b"/last/x",
     ] {
         let path = Path::new(OsStr::from_bytes(key));
-        let our = ours.lookup(path, 0).ok().map(|r| r.raw().to_owned());
+        let our = lookup_as_loaded(&ours, path, 0)
+            .ok()
+            .map(|r| r.raw().to_owned());
         let their = theirs
             .look_up_by_path(path, None)
             .ok()
@@ -2106,7 +2125,9 @@ fn regex_anchoring_matches_libselinux_3_12() {
     let ours = rsguard_with("anchoring", fc, &[]);
     let release = loaded_libselinux_release();
     for key in ["/a", "/b", "/abc", "/x/b", "/fooX$", "/fooX$Y"] {
-        let our = ours.lookup(key, 0).ok().map(|r| r.raw().to_owned());
+        let our = lookup_as_loaded(&ours, key, 0)
+            .ok()
+            .map(|r| r.raw().to_owned());
         let their = theirs
             .look_up_by_path(Path::new(key), None)
             .ok()
@@ -2127,6 +2148,347 @@ fn regex_anchoring_matches_libselinux_3_12() {
             assert_eq!(our, their, "{key}");
         }
     }
+}
+
+/// A regex PCRE2 cannot compile fails every lookup that tries it, in
+/// libselinux (`compile_regex` in `lookup_all`, then `goto fail`) and in
+/// rsguard (a DFA that fails to build, 4ea9d8e1); a lookup a literal or
+/// a later regex answers first, or one that never reaches the spec's
+/// node, still succeeds.
+#[test]
+fn a_regex_that_does_not_compile_fails_the_lookups_that_reach_it() {
+    let fc = b"/.*\tsystem_u:object_r:default_t:s0\n\
+               /d/p)|(/q\tsystem_u:object_r:etc_t:s0\n\
+               /d/lit\tsystem_u:object_r:etc_t:s0\n\
+               /d/z.*\tsystem_u:object_r:var_log_t:s0\n";
+    let compare = |name: &str, fc: &[u8], keys: &[&str]| {
+        let theirs = file_labeler(name, fc);
+        let ours = rsguard_with(name, fc, &[]);
+        for key in keys {
+            let our = lookup_as_loaded(&ours, key, 0)
+                .ok()
+                .map(|r| r.raw().to_owned());
+            let their = theirs
+                .look_up_by_path(Path::new(key), None)
+                .ok()
+                .map(|c| String::from_utf8_lossy(c.as_bytes()).into_owned());
+            assert_eq!(our, their, "{name}: {key}");
+        }
+        ours
+    };
+    let ours = compare("uncompilable", fc, &["/d/x", "/d/lit", "/d/z1", "/e"]);
+    assert!(ours.lookup("/d/x", 0).is_err());
+    // The next two are cases where 3.8 and later's tree walk and 3.7's
+    // array part, which `lookup_as_loaded` follows as loaded; the comments
+    // describe the tree walk.
+    //
+    // A match in a shallower node, though it outranks the spec, does not
+    // hide it: the deepest node is tried first.
+    compare(
+        "uncompilable-deeper",
+        b"/d/p)|(/q\tsystem_u:object_r:etc_t:s0\n/.*\tsystem_u:object_r:default_t:s0\n",
+        &["/d/x", "/e"],
+    );
+    // A node below the deepest one is not tried: the deepest node of
+    // `/d/b` is `d`.
+    compare(
+        "uncompilable-below",
+        b"/.*\tsystem_u:object_r:default_t:s0\n/d/b/p)|(/q\tsystem_u:object_r:etc_t:s0\n",
+        &["/d/b", "/d/b/x", "/d"],
+    );
+}
+
+extern "C" {
+    fn selabel_lookup_raw(
+        rec: *const c_void,
+        con: *mut *mut std::ffi::c_char,
+        key: *const std::ffi::c_char,
+        type_: std::ffi::c_int,
+    ) -> std::ffi::c_int;
+    fn selabel_lookup_best_match_raw(
+        rec: *const c_void,
+        con: *mut *mut std::ffi::c_char,
+        key: *const std::ffi::c_char,
+        aliases: *const *const std::ffi::c_char,
+        type_: std::ffi::c_int,
+    ) -> std::ffi::c_int;
+}
+
+/// libselinux's `selabel_lookup_best_match_raw` of `key` with `aliases`
+/// (`selabel_lookup_raw` without aliases): the context, or the `errno`.
+fn libselinux_lookup(
+    labeler: &selinux::label::Labeler<selinux::label::back_end::File>,
+    key: &str,
+    aliases: &[&str],
+) -> Result<String, i32> {
+    use std::ffi::{CStr, CString};
+    let ckey = CString::new(key).expect("key without NUL");
+    let caliases: Vec<CString> = aliases
+        .iter()
+        .map(|a| CString::new(*a).expect("alias without NUL"))
+        .collect();
+    let mut ptrs: Vec<*const std::ffi::c_char> = caliases.iter().map(|a| a.as_ptr()).collect();
+    ptrs.push(std::ptr::null());
+    let mut con: *mut std::ffi::c_char = std::ptr::null_mut();
+    // SAFETY: the handle is live; `ptrs` is a NULL-terminated array of C
+    // strings that outlive the call; `con` is set to a malloc'd string on
+    // success, freed below.
+    unsafe {
+        // An errno left by an earlier call cannot pass for this one's.
+        *libc::__errno_location() = 0;
+        let rc = if aliases.is_empty() {
+            selabel_lookup_raw(labeler.as_ptr().cast(), &mut con, ckey.as_ptr(), 0)
+        } else {
+            selabel_lookup_best_match_raw(
+                labeler.as_ptr().cast(),
+                &mut con,
+                ckey.as_ptr(),
+                ptrs.as_ptr(),
+                0,
+            )
+        };
+        if rc < 0 {
+            return Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(0));
+        }
+        let out = CStr::from_ptr(con).to_string_lossy().into_owned();
+        libc::free(con.cast());
+        Ok(out)
+    }
+}
+
+/// rsguard's lookup in the shape of [`libselinux_lookup`]: the context,
+/// or the `errno` (`ENOENT` for a lookup that matched nothing or a
+/// `<<none>>` spec).
+fn rsguard_lookup(label: &rsguard::LabelFile, key: &str, aliases: &[&str]) -> Result<String, i32> {
+    let result = if aliases.is_empty() {
+        label.lookup(key, 0)
+    } else {
+        label.lookup_best_match(key, aliases, 0)
+    };
+    lookup_result(result)
+}
+
+/// A lookup's result in the shape of [`libselinux_lookup`].
+fn lookup_result(result: rsguard::Result<rsguard::LookupRecord>) -> Result<String, i32> {
+    result.map(|r| r.raw().to_owned()).map_err(|e| {
+        let mut source = std::error::Error::source(&e);
+        while let Some(s) = source {
+            if let Some(io) = s.downcast_ref::<std::io::Error>() {
+                match (io.raw_os_error(), io.kind()) {
+                    (Some(n), _) => return n,
+                    (None, std::io::ErrorKind::NotFound) => return libc::ENOENT,
+                    _ => {}
+                }
+            }
+            if let Some(errno) = s.downcast_ref::<rustix::io::Errno>() {
+                return errno.raw_os_error();
+            }
+            source = s.source();
+        }
+        panic!("rsguard error without an errno: {e}")
+    })
+}
+
+/// A `<<none>>` match ends the lookup (`ENOENT`) before a regex in an
+/// ancestor that does not compile is tried; an empty key or alias fails
+/// `lookup_best_match` with `EINVAL`; an alias is taken only with a
+/// fixed prefix longer than the key's (0 when the key found nothing).
+/// libselinux 3.8 and later, whose lookup walks the tree.
+#[test]
+fn lookup_errors_and_best_match_match_libselinux() {
+    if loaded_libselinux_release().is_some_and(|r| r < (3, 8)) {
+        eprintln!("SKIP lookup_errors_and_best_match_match_libselinux: before 3.8");
+        return;
+    }
+    /// A key and its aliases.
+    type Lookup<'a> = (&'a str, &'a [&'a str]);
+    let cases: [(&str, &[u8], &[Lookup<'_>]); 3] = [
+        (
+            "none-before-uncompilable",
+            b"/d/x.*\t<<none>>\n/(d|e)/p)|(/q\tsystem_u:object_r:etc_t:s0\n",
+            &[("/d/xy", &[]), ("/d/x", &["/d/e/x"])],
+        ),
+        (
+            "empty-alias",
+            b"/d/.*\tsystem_u:object_r:etc_t:s0\n",
+            &[("/d/x", &[""]), ("/d/x", &["/d/y"])],
+        ),
+        (
+            "prefix-zero-alias",
+            b"[/]x(/.*)?\tsystem_u:object_r:etc_t:s0\n/y/.*\tsystem_u:object_r:var_log_t:s0\n",
+            &[
+                ("/nope", &["/x/y"]),
+                ("/nope", &["/y/z"]),
+                ("/x/a", &["/y/z"]),
+            ],
+        ),
+    ];
+    // Up to 3.11 `lookup_best_match` passed over any failed lookup; 3.12
+    // stops at one that failed for another reason than ENOENT (4ea9d8e1).
+    let best_match_as_3_12 = loaded_libselinux_release().is_none_or(|r| r >= (3, 12));
+    for (name, fc, lookups) in cases {
+        let theirs = file_labeler(name, fc);
+        let ours = rsguard_with(name, fc, &[]);
+        for (key, aliases) in lookups {
+            if !aliases.is_empty() && !best_match_as_3_12 {
+                continue;
+            }
+            assert_eq!(
+                rsguard_lookup(&ours, key, aliases),
+                libselinux_lookup(&theirs, key, aliases),
+                "{name}: {key} {aliases:?}"
+            );
+        }
+    }
+}
+
+/// The answers of libselinux 3.8 and later's tree lookup where the best
+/// spec over every node visited (3.7's answer) differs: a deeper
+/// `<<none>>` under a later spec in an ancestor, a spec in a node below
+/// the key's deepest one, and two literals of one key and input.
+#[test]
+fn lookups_follow_the_tree_of_libselinux() {
+    if loaded_libselinux_release().is_some_and(|r| r < (3, 8)) {
+        eprintln!("SKIP lookups_follow_the_tree_of_libselinux: before 3.8");
+        return;
+    }
+    let cases: [(&str, &[u8], &[&str]); 3] = [
+        (
+            "tree-ancestor",
+            b"/a/b/.*\tsystem_u:object_r:etc_t:s0\n\
+              /a/n/.*\t<<none>>\n\
+              /a/.*\tsystem_u:object_r:var_log_t:s0\n\
+              /a/c/.*\tsystem_u:object_r:bin_t:s0\n",
+            &["/a/b/x", "/a/c/x", "/a/n/x", "/a/x"],
+        ),
+        (
+            "tree-below",
+            b"/.*\tsystem_u:object_r:default_t:s0\n\
+              /a/b/c|/a/b\tsystem_u:object_r:etc_t:s0\n",
+            &["/a/b", "/a/b/c", "/a"],
+        ),
+        (
+            "tree-literal-tie",
+            b"/l\t--\tsystem_u:object_r:etc_t:s0\n\
+              /l\tsystem_u:object_r:bin_t:s0\n\
+              /.*\tsystem_u:object_r:default_t:s0\n\
+              /n\t<<none>>\n",
+            &["/l", "/n", "/x"],
+        ),
+    ];
+    for (name, fc, keys) in cases {
+        let theirs = file_labeler(name, fc);
+        let ours = rsguard_with(name, fc, &[]);
+        for key in keys {
+            assert_eq!(
+                rsguard_lookup(&ours, key, &[]),
+                libselinux_lookup(&theirs, key, &[]),
+                "{name}: {key}"
+            );
+        }
+    }
+}
+
+/// rsguard's `lookup_v3_7`, the order of Android's lookups, against
+/// libselinux 3.7 and earlier, whose specs are one array tried from the
+/// end: the tree cases above, a spec that 3.7 counts as exact where
+/// rsguard's literals do not take it, the stem a one-component key
+/// lacks, and regexes that do not compile.
+#[test]
+fn lookups_follow_the_array_of_libselinux_3_7() {
+    if !loaded_libselinux_release().is_some_and(|r| r < (3, 8)) {
+        eprintln!("SKIP lookups_follow_the_array_of_libselinux_3_7: not 3.7 or earlier");
+        return;
+    }
+    let cases: [(&str, &[u8], &[&str]); 9] = [
+        (
+            "array-ancestor",
+            b"/.*\tsystem_u:object_r:default_t:s0\n\
+              /a/b/.*\tsystem_u:object_r:etc_t:s0\n\
+              /a/n/.*\t<<none>>\n\
+              /a/.*\tsystem_u:object_r:var_log_t:s0\n\
+              /a/c/.*\tsystem_u:object_r:bin_t:s0\n",
+            &["/a/b/x", "/a/c/x", "/a/n/x", "/a/x", "/x"],
+        ),
+        (
+            "array-below",
+            b"/.*\tsystem_u:object_r:default_t:s0\n\
+              /a/b/c|/a/b\tsystem_u:object_r:etc_t:s0\n\
+              /b/x|/b\tsystem_u:object_r:bin_t:s0\n",
+            &["/a/b", "/a/b/c", "/a", "/b", "/b/x"],
+        ),
+        (
+            "array-literal-tie",
+            b"/l\t--\tsystem_u:object_r:etc_t:s0\n\
+              /l\tsystem_u:object_r:bin_t:s0\n\
+              /.*\tsystem_u:object_r:default_t:s0\n\
+              /n\t<<none>>\n",
+            &["/l", "/n", "/x"],
+        ),
+        (
+            "array-escape",
+            b"/a/x\\d\tsystem_u:object_r:etc_t:s0\n\
+              /a/.*\tsystem_u:object_r:bin_t:s0\n\
+              /a/y\\.z\tsystem_u:object_r:var_log_t:s0\n",
+            &["/a/x1", "/a/x", "/a/y.z", "/a/yaz"],
+        ),
+        (
+            "array-uncompilable",
+            b"/d/p)|(/q\tsystem_u:object_r:etc_t:s0\n\
+              /.*\tsystem_u:object_r:default_t:s0\n\
+              /d/b/q)|(/q\tsystem_u:object_r:etc_t:s0\n",
+            &["/d/b", "/d/b/x", "/e"],
+        ),
+        (
+            "array-uncompilable-deeper",
+            b"/d/p)|(/q\tsystem_u:object_r:etc_t:s0\n\
+              /.*\tsystem_u:object_r:default_t:s0\n",
+            &["/d/x", "/e"],
+        ),
+        (
+            "array-none-uncompilable",
+            b"/d/x.*\t<<none>>\n/(d|e)/p)|(/q\tsystem_u:object_r:etc_t:s0\n",
+            &["/d/xy", "/d/x"],
+        ),
+        (
+            "array-stem",
+            b"/.*\tsystem_u:object_r:default_t:s0\n\
+              /a\\d/b\tsystem_u:object_r:etc_t:s0\n\
+              /a\\-b/c\tsystem_u:object_r:bin_t:s0\n\
+              a/p\tsystem_u:object_r:var_log_t:s0\n\
+              /x\\d/p)|(/q\tsystem_u:object_r:etc_t:s0\n",
+            &["/a1/b", "/a-b/c", "/x1/p", "/etc/passwd", "/a"],
+        ),
+        (
+            "array-stemless-uncompilable",
+            b"/.*\tsystem_u:object_r:default_t:s0\n\
+              /a\\.b/p)|(/q\tsystem_u:object_r:etc_t:s0\n",
+            &["/etc/x", "/a.b/x", "/e"],
+        ),
+    ];
+    for (name, fc, keys) in cases {
+        let theirs = file_labeler(name, fc);
+        let ours = rsguard_with(name, fc, &[]);
+        for key in keys {
+            let their = libselinux_lookup(&theirs, key, &[]);
+            // A regex that does not compile is EINVAL in both
+            // (`compile_regex`); a `<<none>>` or no match is ENOENT.
+            let our = lookup_result(ours.lookup_v3_7(key, 0));
+            assert_eq!(our, their, "{name}: {key}");
+        }
+    }
+
+    // The one known difference: rsguard tries only the nodes on the key's
+    // path, where 3.7 tries every spec of the key's first component. A
+    // spec off the path that does not compile fails 3.7's lookup.
+    let fc = b"/.*\tsystem_u:object_r:default_t:s0\n/d/b/q)|(/q\tsystem_u:object_r:etc_t:s0\n";
+    let theirs = file_labeler("array-off-path", fc);
+    let ours = rsguard_with("array-off-path", fc, &[]);
+    assert!(libselinux_lookup(&theirs, "/d/x", &[]).is_err());
+    assert_eq!(
+        lookup_result(ours.lookup_v3_7("/d/x", 0)).as_deref(),
+        Ok("system_u:object_r:default_t:s0")
+    );
 }
 
 /// rsguard's partial-match digest, computed with the loaded
@@ -2228,6 +2590,195 @@ fn partial_match_digests_match_libselinux() {
         let ours = rsguard::LabelFile::from_bytes(fc).expect("rsguard load");
         compare(name, &theirs, &ours, KEYS);
     }
+
+    // A regex that does not compile: each release gives its own digest
+    // (3.0 to 3.7 what they found before it, 3.11 the child nodes' specs,
+    // the others none).
+    let fc = b"/.*\tsystem_u:object_r:default_t:s0\n\
+               /a/p)|(/q\tsystem_u:object_r:etc_t:s0\n\
+               /a/c\tsystem_u:object_r:etc_t:s0\n\
+               /a/z.*\tsystem_u:object_r:var_log_t:s0\n\
+               /a/k/m\tsystem_u:object_r:etc_t:s0\n";
+    let theirs = file_labeler("sehash_uncompilable", fc);
+    let ours = rsguard::LabelFile::from_bytes(fc).expect("rsguard load");
+    compare(
+        "sehash_uncompilable",
+        &theirs,
+        &ours,
+        &["/", "/a", "/a/z", "/a/q", "/a/k", "/b"],
+    );
+
+    // 3.12 gives every key a substitution could rewrite, or below one,
+    // the substitution digest (6e29e27f). The wildcard entry loads only
+    // from 3.12 on.
+    if input == rsguard::restorecon::SehashInput::V3_12 {
+        let fc = include_bytes!("corpus/representative.fc");
+        let siblings: [(&str, &[u8]); 2] = [
+            ("subs", b"/srv/*/www /var/www\n/home2 /home\n"),
+            ("subs_dist", b"/web /srv\n"),
+        ];
+        let theirs = file_labeler_with("sehash_subs", fc, &siblings);
+        let ours = rsguard_with("sehash_subs", fc, &siblings);
+        let mut keys = KEYS.to_vec();
+        keys.extend([
+            "/srv",
+            "/srv/a",
+            "/srv/a/www",
+            "/home2",
+            "/home2/u",
+            "/web",
+            "/etc//selinux",
+            "/sr",
+        ]);
+        let compared = compare("sehash_subs", &theirs, &ours, &keys);
+        assert!(compared >= 10, "only {compared} keys had a digest");
+    }
+}
+
+/// libselinux's `selabel_open` on several `SELABEL_OPT_PATH`, without
+/// `BASEONLY`, as 3.12 takes them (1550c8aa), with `SELABEL_OPT_VALIDATE`
+/// when `validate`; `None` when it fails.
+fn multi_path_labeler(
+    paths: &[&Path],
+    validate: bool,
+) -> Option<selinux::label::Labeler<selinux::label::back_end::File>> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    static ON: u8 = 1;
+    let cpaths: Vec<CString> = paths
+        .iter()
+        .map(|p| CString::new(p.as_os_str().as_bytes()).expect("path without NUL"))
+        .collect();
+    let mut opts: Vec<(i32, *const c_void)> = cpaths
+        .iter()
+        .map(|p| (SELABEL_OPT_PATH, p.as_ptr().cast()))
+        .collect();
+    if validate {
+        opts.push((SELABEL_OPT_VALIDATE, std::ptr::from_ref(&ON).cast()));
+    }
+    selinux::label::Labeler::<selinux::label::back_end::File>::new(&opts, true).ok()
+}
+
+/// From 3.12: a `*` in a subs source is one path component (3340da21),
+/// several paths load with the first one's subs only and a duplicate
+/// check within each file (1550c8aa). rsguard on Linux does the same.
+#[test]
+fn subs_wildcards_and_several_paths_match_libselinux_3_12() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    if loaded_libselinux_release().is_none_or(|r| r < (3, 12)) {
+        eprintln!("SKIP subs_wildcards_and_several_paths_match_libselinux_3_12: before 3.12");
+        return;
+    }
+    let lookup_both = |name: &str,
+                       theirs: &selinux::label::Labeler<selinux::label::back_end::File>,
+                       ours: &rsguard::LabelFile,
+                       keys: &[&[u8]]| {
+        for key in keys {
+            let path = Path::new(OsStr::from_bytes(key));
+            let our = lookup_as_loaded(ours, path, 0)
+                .ok()
+                .map(|r| r.raw().to_owned());
+            let their = theirs
+                .look_up_by_path(path, None)
+                .ok()
+                .map(|c| String::from_utf8_lossy(c.as_bytes()).into_owned());
+            assert_eq!(our, their, "{name}: {}", String::from_utf8_lossy(key));
+        }
+    };
+
+    let fc = b"/.*\tsystem_u:object_r:default_t:s0\n\
+               /var/www(/.*)?\tsystem_u:object_r:etc_t:s0\n\
+               /var/log(/.*)?\tsystem_u:object_r:var_log_t:s0\n";
+    let siblings: [(&str, &[u8]); 2] = [
+        ("subs", b"/srv/*/www /var/www\n/ext/* /var/log\n/*/root /\n"),
+        ("subs_dist", b"/web /srv\n"),
+    ];
+    let theirs = file_labeler_with("wild", fc, &siblings);
+    let ours = rsguard_with("wild", fc, &siblings);
+    lookup_both(
+        "wild",
+        &theirs,
+        &ours,
+        &[
+            b"/srv/a/www",
+            b"/srv/a/www/x",
+            b"/srv/a/b/www",
+            b"/srv//www",
+            b"/srv/a/wwwx",
+            b"/ext/a",
+            b"/ext/a/b",
+            b"/ext/",
+            b"/x/root/var/log/m",
+            b"/web/a/www",
+        ],
+    );
+
+    // A `*` inside a component fails the load on both sides.
+    let dir =
+        Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("partial-wild-{}", std::process::id()));
+    let path = write_with_siblings(&dir, fc, &[("subs", b"/srv* /var/www\n")]);
+    assert!(multi_path_labeler(&[&path], false).is_none());
+    assert!(rsguard::LabelFile::builder().path(&path).build().is_err());
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Two paths stating the same spec, the second with its own subs.
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("several-paths-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let a = dir.join("a");
+    let b = dir.join("b");
+    // Only `<<none>>` in the validating loads: the other contexts would
+    // need a kernel to check them.
+    std::fs::write(&a, b"/x\t<<none>>\n").unwrap();
+    std::fs::write(&b, b"/x\t<<none>>\n").unwrap();
+    assert!(
+        multi_path_labeler(&[&a, &b], true).is_some(),
+        "3.12 loads a spec restated by a later file"
+    );
+    assert!(
+        rsguard::LabelFile::builder()
+            .paths([&a, &b])
+            .validate(true)
+            .build()
+            .is_ok(),
+        "rsguard loads a spec restated by a later file"
+    );
+
+    std::fs::write(
+        &a,
+        b"/x\t<<none>>\n/var/log(/.*)?\tsystem_u:object_r:var_log_t:s0\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &b,
+        b"/x\tsystem_u:object_r:etc_t:s0\n/y\tsystem_u:object_r:etc_t:s0\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("a.subs"), b"/alias /var/log\n").unwrap();
+    std::fs::write(dir.join("b.subs"), b"/balias /var/log\n").unwrap();
+    let theirs = multi_path_labeler(&[&a, &b], false).expect("libselinux loads both");
+    let ours = rsguard::LabelFile::builder()
+        .paths([&a, &b])
+        .build()
+        .expect("rsguard loads both");
+    lookup_both(
+        "paths",
+        &theirs,
+        &ours,
+        &[b"/x", b"/y", b"/alias/m", b"/balias/m", b"/var/log/m"],
+    );
+
+    // Within one file the duplicate fails both.
+    std::fs::write(&a, b"/x\t<<none>>\n").unwrap();
+    std::fs::write(&b, b"/y\t<<none>>\n/y\t<<none>>\n").unwrap();
+    assert!(multi_path_labeler(&[&a, &b], true).is_none());
+    assert!(rsguard::LabelFile::builder()
+        .paths([&a, &b])
+        .validate(true)
+        .build()
+        .is_err());
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// `set_enforcing` flips the kernel's mode, which libselinux's

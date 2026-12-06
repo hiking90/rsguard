@@ -287,6 +287,147 @@ fn lookups_read_the_given_root() {
     );
 }
 
+/// With the policy installed under `usr/lib/selinux` and nothing in
+/// `etc/selinux` but the config, every lookup of `PolicyRoot::under`
+/// reads the `usr/lib` file, as libselinux 3.12 opens it through
+/// `selinux_policy_fopen`.
+#[test]
+fn lookups_find_the_files_in_usr_lib() {
+    use rsguard::object_contexts::{DbContexts, DbObjectKind, XContexts, XObjectKind};
+    let scratch = Scratch::new("usr-lib-lookups");
+    let vendor = scratch.0.join("usr/lib/selinux");
+    std::fs::create_dir_all(&vendor).unwrap();
+    std::fs::rename(lookup_root(&scratch), vendor.join("store")).unwrap();
+    write(&scratch.0.join("etc/selinux/config"), "SELINUXTYPE=store\n");
+    let root = PolicyRoot::under(&scratch.0);
+    assert_eq!(root.dir(), scratch.0.join("etc/selinux/store"));
+
+    assert_eq!(root.getseuserbyname("alice").unwrap().seuser, "staff_u");
+    assert_eq!(
+        root.getseuser("alice", Some("sshd")).unwrap().seuser,
+        "guest_u"
+    );
+    assert_eq!(
+        root.default_type_for_role("staff_r").unwrap().as_deref(),
+        Some("staff_t")
+    );
+    assert!(root.context_for_media("cdrom").unwrap().is_some());
+    assert_eq!(root.boolean_sub("old_name"), "new_name");
+    let x = XContexts::open_in(&root).unwrap();
+    assert!(x.lookup(XObjectKind::Property, "WM_NAME").is_some());
+    assert_eq!(
+        x.path(),
+        Some(vendor.join("store/contexts/x_contexts").as_path())
+    );
+    let db = DbContexts::open_in(&root).unwrap();
+    assert!(db.lookup(DbObjectKind::Table, "pg.public.secret").is_some());
+    // A root made by `at` searches nowhere else.
+    let at = PolicyRoot::at(root.dir()).unwrap();
+    assert!(XContexts::open_in(&at).is_err());
+}
+
+/// The default `file_contexts` inputs are found one by one: here the
+/// base and `.subs_dist` ship under `usr/lib`, while the admin's `.local`
+/// and `.subs` are in `etc`, as on a system that keeps its policy in
+/// `/usr` (libselinux 3.12, 27280a14).
+#[test]
+fn file_contexts_inputs_are_found_root_by_root() {
+    let scratch = Scratch::new("usr-lib-file-contexts");
+    let etc = scratch.0.join("etc/selinux/img/contexts/files");
+    let usr = scratch.0.join("usr/lib/selinux/img/contexts/files");
+    write(&scratch.0.join("etc/selinux/config"), "SELINUXTYPE=img\n");
+    write(
+        &usr.join("file_contexts"),
+        "/.*\tsystem_u:object_r:etc_t:s0\n/real(/.*)?\tsystem_u:object_r:real_t:s0\n",
+    );
+    write(&usr.join("file_contexts.subs_dist"), "/dist /real\n");
+    write(
+        &etc.join("file_contexts.local"),
+        "/local\tsystem_u:object_r:local_t:s0\n",
+    );
+    write(&etc.join("file_contexts.subs"), "/admin /real\n");
+    let root = PolicyRoot::under(&scratch.0);
+    let label = LabelFile::builder().policy_root(&root).build().unwrap();
+    assert_eq!(label.paths(), [usr.join("file_contexts")]);
+    let ty = |key: &str| {
+        let ctx = label.lookup(key, libc::S_IFREG).unwrap();
+        ctx.raw().split(':').nth(2).unwrap().to_owned()
+    };
+    assert_eq!(ty("/a"), "etc_t");
+    assert_eq!(ty("/local"), "local_t");
+    assert_eq!(ty("/dist/x"), "real_t");
+    assert_eq!(ty("/admin/x"), "real_t");
+
+    // A base in etc wins over the one in usr/lib.
+    write(
+        &etc.join("file_contexts"),
+        "/.*\tsystem_u:object_r:admin_t:s0\n",
+    );
+    let label = LabelFile::builder().policy_root(&root).build().unwrap();
+    assert_eq!(label.paths(), [etc.join("file_contexts")]);
+}
+
+/// An overlay whose `stat` fails with something other than `EACCES`
+/// (here `ELOOP`, a symlink to itself) is skipped: `open_file` gives
+/// `ENOENT`, and only `ENOENT` from the load skips an overlay, as
+/// libselinux's `status && errno != ENOENT` does.
+#[test]
+fn an_overlay_that_loops_is_skipped() {
+    let scratch = Scratch::new("overlay-eloop");
+    let fc = scratch.0.join("file_contexts");
+    write(&fc, "/.*\tsystem_u:object_r:etc_t:s0\n");
+    let local = scratch.0.join("file_contexts.local");
+    std::os::unix::fs::symlink(&local, &local).unwrap();
+    let label = LabelFile::open(&fc).unwrap();
+    assert_eq!(label.num_specs(), 1);
+}
+
+/// Only files this process can read take part (libselinux 3.12,
+/// a4509834): a newer `.bin` it may not read does not hide the text
+/// next to it, and an unreadable base in `etc` passes to `usr/lib`.
+#[test]
+fn unreadable_file_contexts_are_passed_over() {
+    use std::os::unix::fs::PermissionsExt as _;
+    if rustix::process::geteuid().is_root() {
+        eprintln!("SKIP unreadable_file_contexts_are_passed_over: root reads any file");
+        return;
+    }
+    let scratch = Scratch::new("unreadable-file-contexts");
+    let unreadable =
+        |p: &Path| std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let etc = scratch.0.join("etc/selinux/targeted/contexts/files");
+    let usr = scratch.0.join("usr/lib/selinux/targeted/contexts/files");
+    write(
+        &etc.join("file_contexts"),
+        "/.*\tsystem_u:object_r:etc_t:s0\n",
+    );
+    write(&etc.join("file_contexts.bin"), "newer, and unreadable");
+    unreadable(&etc.join("file_contexts.bin"));
+    let root = PolicyRoot::under(&scratch.0);
+    let label = LabelFile::builder().policy_root(&root).build().unwrap();
+    assert_eq!(label.paths(), [etc.join("file_contexts")]);
+    assert_eq!(label.num_specs(), 1);
+
+    // With the text unreadable too, the base in usr/lib is loaded.
+    write(
+        &usr.join("file_contexts"),
+        "/.*\tsystem_u:object_r:usr_t:s0\n",
+    );
+    unreadable(&etc.join("file_contexts"));
+    let label = LabelFile::builder().policy_root(&root).build().unwrap();
+    assert_eq!(label.paths(), [usr.join("file_contexts")]);
+
+    // With no readable base anywhere, the load fails with EACCES.
+    let eacces = |load: rsguard::Result<LabelFile>| match load {
+        Ok(_) => panic!("loaded unreadable files"),
+        Err(e) => assert!(e.to_string().contains("os error 13"), "{e}"),
+    };
+    unreadable(&usr.join("file_contexts"));
+    eacces(LabelFile::builder().policy_root(&root).build());
+    // A given path is not searched, and its unreadable files give EACCES.
+    eacces(LabelFile::open(etc.join("file_contexts")));
+}
+
 /// `REQUIRESEUSERS` comes from the root's config: `under` reads it, so a
 /// user no `seusers` line maps fails there.
 #[test]

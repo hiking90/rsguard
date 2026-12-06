@@ -62,7 +62,8 @@ pub(crate) fn getseuserbyname_in(cfg: &PolicyRoot, linux_user: &str) -> Result<S
     let mls = crate::init::Selinux::is_mls_enabled();
     let gid = nss::primary_gid(linux_user);
     let in_group = |group: &str| nss::in_group(group, linux_user, gid);
-    let found = lookup_in_file(cfg.path(FilePathIndex::Seusers), linux_user, mls, in_group)?;
+    let seusers = cfg.path(FilePathIndex::Seusers);
+    let found = lookup_in_file(cfg, seusers, linux_user, mls, in_group)?;
     resolve(found, linux_user, cfg.require_seusers())
 }
 
@@ -90,7 +91,7 @@ pub(crate) fn getseuser_in(
 ) -> Result<SeUserEntry> {
     if is_file_name(linux_user) {
         let path = cfg.dir().join("logins").join(linux_user);
-        if let Ok(data) = std::fs::read(&path) {
+        if let Ok(Some(data)) = cfg.read_optional(&path) {
             if let Some(entry) = login_entry(&data, service)? {
                 return Ok(entry);
             }
@@ -117,20 +118,20 @@ fn resolve(found: Option<SeUserEntry>, linux_user: &str, require: bool) -> Resul
     }
 }
 
-/// Scan a seusers file for `linux_user`; `None` when nothing applies
-/// (the file missing included). `in_group(group)` answers whether the
-/// user belongs to `group`; it is asked only until a group line
-/// matches.
+/// Scan the seusers file `seusers_path`, found through the
+/// configuration roots of `root` ([`PolicyRoot::open`]), for
+/// `linux_user`; `None` when nothing applies (the file missing
+/// included). `in_group(group)` answers whether the user belongs to
+/// `group`; it is asked only until a group line matches.
 fn lookup_in_file(
+    root: &PolicyRoot,
     seusers_path: &Path,
     linux_user: &str,
     mls: bool,
     mut in_group: impl FnMut(&str) -> bool,
 ) -> Result<Option<SeUserEntry>> {
-    let data = match std::fs::read(seusers_path) {
-        Ok(data) => data,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(Error::from_io_path("read", seusers_path, e)),
+    let Some(data) = root.read_optional(seusers_path)? else {
+        return Ok(None);
     };
 
     // Entries stay bytes until one is chosen; only that one must be
@@ -429,6 +430,18 @@ mod tests {
         }
     }
 
+    /// [`lookup_in_file`] on `path` alone, through a root that searches
+    /// nowhere else.
+    fn lookup_at(
+        path: &Path,
+        linux_user: &str,
+        mls: bool,
+        in_group: impl FnMut(&str) -> bool,
+    ) -> Result<Option<SeUserEntry>> {
+        let root = PolicyRoot::at(path.parent().unwrap()).unwrap();
+        lookup_in_file(&root, path, linux_user, mls, in_group)
+    }
+
     /// Names that would leave `logins/` are not file names.
     #[test]
     fn file_names_stay_in_their_directory() {
@@ -507,7 +520,7 @@ mod tests {
 
     fn lookup(body: &str, user: &str, groups: &[&str]) -> Option<SeUserEntry> {
         let f = Fixture::new(body);
-        lookup_in_file(&f.0, user, true, |g| groups.contains(&g)).expect("lookup")
+        lookup_at(&f.0, user, true, |g| groups.contains(&g)).expect("lookup")
     }
 
     fn su(seuser: &str, level: &str) -> Option<SeUserEntry> {
@@ -543,7 +556,7 @@ mod tests {
     #[test]
     fn a_missing_file_is_no_match_and_require_turns_it_into_an_error() {
         let missing = Path::new("/nonexistent/rsguard/seusers");
-        let found = lookup_in_file(missing, "alice", true, |_| false).unwrap();
+        let found = lookup_at(missing, "alice", true, |_| false).unwrap();
         assert_eq!(found, None);
         assert_eq!(
             resolve(None, "alice", false).unwrap(),
@@ -587,18 +600,18 @@ mod tests {
         body.extend_from_slice("alice\u{3000}:a_u:s0\n".as_bytes());
         let f = Fixture::new(body);
         let none = |_: &str| false;
-        let found = lookup_in_file(&f.0, "bob", true, none).unwrap();
+        let found = lookup_at(&f.0, "bob", true, none).unwrap();
         assert_eq!(found, Some(su("user_u", "s0").unwrap()));
         // U+3000 is not C whitespace: it is part of the luser.
-        let found = lookup_in_file(&f.0, "alice\u{3000}", true, none).unwrap();
+        let found = lookup_at(&f.0, "alice\u{3000}", true, none).unwrap();
         assert_eq!(found, Some(su("a_u", "s0").unwrap()));
         // `\v` ends the seuser, as `isspace` does.
         let f = Fixture::new("bob:b_u\x0bjunk\n");
-        let found = lookup_in_file(&f.0, "bob", false, none).unwrap();
+        let found = lookup_at(&f.0, "bob", false, none).unwrap();
         assert_eq!(found.map(|e| e.seuser).as_deref(), Some("b_u"));
         // The chosen entry is not UTF-8.
         let f = Fixture::new(b"bob:\xff_u:s0\n");
-        assert!(lookup_in_file(&f.0, "bob", true, none).is_err());
+        assert!(lookup_at(&f.0, "bob", true, none).is_err());
     }
 
     #[test]

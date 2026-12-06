@@ -229,10 +229,16 @@ pub(crate) const MEMORY_SOURCE: &str = "<memory>";
 
 pub(crate) fn read_regular(path: &Path) -> Result<Vec<u8>> {
     let file = std::fs::File::open(path).map_err(|e| Error::from_io_path("open", path, e))?;
+    read_opened_regular(file, path)
+}
+
+/// The bytes of `file`, opened from `path`, which must be a regular
+/// file: libselinux's backends refuse anything else (`EINVAL`).
+pub(crate) fn read_opened_regular(mut file: std::fs::File, path: &Path) -> Result<Vec<u8>> {
+    use std::io::Read as _;
     let meta = file
         .metadata()
         .map_err(|e| Error::from_io_path("stat", path, e))?;
-    // libselinux's backend refuses anything but a regular file.
     if !meta.is_file() {
         return Err(Error::from_io_path(
             "open",
@@ -240,7 +246,10 @@ pub(crate) fn read_regular(path: &Path) -> Result<Vec<u8>> {
             std::io::Error::from_raw_os_error(rustix::io::Errno::INVAL.raw_os_error()),
         ));
     }
-    std::fs::read(path).map_err(|e| Error::from_io_path("read", path, e))
+    let mut data = Vec::new();
+    file.read_to_end(&mut data)
+        .map_err(|e| Error::from_io_path("read", path, e))?;
+    Ok(data)
 }
 
 fn open_all<T>(

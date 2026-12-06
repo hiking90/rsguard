@@ -36,7 +36,7 @@ fn usage(prog: &str) -> ! {
          -e  Directory to exclude (repeat option for more than one directory).\n\t\
          -f  Optional specfile for calculating the digest.\n\t\
          --sehash-libselinux X.Y  Compute digests as libselinux X.Y does\n\t    \
-         (3.0 to 3.11; default 3.11, or init's on Android).\n\t\
+         (3.0 to 3.12; default 3.12, or init's on Android).\n\t\
          pathname  Path to search for xattr \"security.sehash\" entries.\n"
     );
     std::process::exit(255);

@@ -550,30 +550,29 @@ impl SecurityContext {
                 .into_iter()
                 .chain([paths.default_context()]);
             for file in files {
-                if let Err(e) = crate::policy_files::process_ordered_context_file(
-                    file,
-                    fromrole,
-                    fromtype,
-                    fromlevel,
-                    linux_user,
-                    selinux,
-                    &mut reachable,
-                ) {
-                    log::error!(
+                // Found through the configuration roots; a file no root
+                // has is skipped.
+                match root.read_optional(file) {
+                    Ok(Some(data)) => crate::policy_files::process_ordered_context_file(
+                        &data,
+                        fromrole,
+                        fromtype,
+                        fromlevel,
+                        linux_user,
+                        selinux,
+                        &mut reachable,
+                    ),
+                    Ok(None) => {}
+                    Err(e) => log::error!(
                         "ordered_contexts_for_se_user: error in processing {}: {e}",
                         file.display()
-                    );
+                    ),
                 }
             }
         }
 
         if reachable.is_empty() {
-            let failsafe = crate::policy_files::failsafe_context(
-                paths.fail_safe_context(),
-                linux_user,
-                level,
-                selinux,
-            )?;
+            let failsafe = crate::policy_files::failsafe_context(root, linux_user, level, selinux)?;
             return Ok(vec![Self::from_raw(failsafe)]);
         }
         Ok(reachable.into_iter().map(Self::from_raw).collect())

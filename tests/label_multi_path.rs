@@ -2,10 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! `LabelFileBuilder::paths`: several `file_contexts` loaded in order,
-//! as AOSP's libselinux loads one file per partition. Upstream
-//! libselinux keeps only the last `SELABEL_OPT_PATH`, so there is no
-//! libselinux to diff against; the expectations follow AOSP's
-//! `label_file.c` `init`.
+//! as AOSP's libselinux loads one file per partition and libselinux
+//! 3.12 loads several `SELABEL_OPT_PATH` (1550c8aa). The two differ in
+//! the duplicate check and the subs files; Linux follows 3.12 and
+//! Android follows AOSP.
 
 #![cfg(any(target_os = "linux", target_os = "android"))]
 
@@ -139,11 +139,13 @@ fn overlays_come_from_the_first_file() {
     assert_eq!(raw(&label, "/a/b"), Some(ctx("first_local_t")));
 }
 
-/// With `validate(true)`, a spec repeated in a later file is a
-/// duplicate, as AOSP's per-file `nodups_specs` over everything loaded
-/// so far reports it. `<<none>>` needs no kernel check.
+/// With `validate(true)`, a spec repeated in a later file is a duplicate
+/// on Android, as AOSP's per-file `nodups_specs` over everything loaded
+/// so far reports it. On Linux it is not: libselinux 3.12 checks within
+/// each file, so a later file may restate a spec. `<<none>>` needs no
+/// kernel check.
 #[test]
-fn validate_rejects_duplicates_across_files() {
+fn duplicates_across_files() {
     let dir = Dir::new("dups");
     let a = dir.write("a", "/x\t<<none>>\n");
     let b = dir.write("b", "/x\t<<none>>\n");
@@ -155,11 +157,65 @@ fn validate_rejects_duplicates_across_files() {
             .build()
     };
     assert_eq!(load(false).expect("unvalidated").num_specs(), 2);
-    match load(true) {
+    let validated = load(true);
+    #[cfg(target_os = "android")]
+    match validated {
         Err(Error::DuplicateSpec { spec, .. }) => assert_eq!(spec, "/x"),
         Err(other) => panic!("expected DuplicateSpec, got {other:?}"),
         Ok(_) => panic!("a duplicate across files must fail a validating load"),
     }
+    #[cfg(not(target_os = "android"))]
+    match validated {
+        Ok(label) => assert_eq!(label.num_specs(), 2),
+        Err(e) => panic!("a later file may restate a spec: {e}"),
+    }
+}
+
+/// Within one file a repeated spec fails a validating load on every
+/// target, and the error names that file, not the last one.
+#[test]
+fn duplicates_within_a_file_name_it() {
+    let dir = Dir::new("dups-within");
+    let a = dir.write("a", "/x\t<<none>>\n/x\t<<none>>\n");
+    let b = dir.write("b", "/y\t<<none>>\n");
+    let load = LabelFile::builder()
+        .paths([&a, &b])
+        .base_only(true)
+        .validate(true)
+        .build();
+    match load {
+        Err(Error::DuplicateSpec { spec, path, .. }) => {
+            assert_eq!(spec, "/x");
+            #[cfg(not(target_os = "android"))]
+            assert_eq!(path, a);
+            #[cfg(target_os = "android")]
+            let _ = path;
+        }
+        Err(other) => panic!("expected DuplicateSpec, got {other:?}"),
+        Ok(_) => panic!("a duplicate within a file must fail a validating load"),
+    }
+}
+
+/// On Linux only the first file's `.subs_dist` and `.subs` are read, as
+/// in libselinux 3.12; a later file's do not apply and are not hashed.
+#[cfg(not(target_os = "android"))]
+#[test]
+fn subs_come_from_the_first_file() {
+    let dir = Dir::new("subs");
+    let first = dir.write("first", &format!("/real(/.*)?\t{}\n", ctx("real_t")));
+    let second = dir.write("second", &format!("/other\t{}\n", ctx("other_t")));
+    let first_subs = dir.write("first.subs", "/alias /real\n");
+    dir.write("second.subs", "/second /real\n");
+    dir.write("second.subs_dist", "/dist /real\n");
+    let label = LabelFile::builder()
+        .paths([&first, &second])
+        .base_only(true)
+        .build()
+        .expect("load");
+    assert_eq!(raw(&label, "/alias/x"), Some(ctx("real_t")));
+    assert_eq!(raw(&label, "/second/x"), None);
+    assert_eq!(raw(&label, "/dist/x"), None);
+    assert_eq!(label.digest().spec_files, [first_subs, first, second]);
 }
 
 #[test]
@@ -174,20 +230,23 @@ fn a_missing_file_fails_the_load() {
         .is_err());
 }
 
+/// At most 254 files, with or without `base_only`, as libselinux 3.12
+/// takes them: `BASEONLY` is one of its at most 255 options, and the
+/// overlays otherwise take input numbers 254 and 255.
 #[test]
 fn too_many_files_are_rejected() {
     let dir = Dir::new("many");
     let a = dir.write("a", &format!("/x\t{}\n", ctx("x_t")));
-    let paths = vec![a; 201];
-    assert!(LabelFile::builder()
-        .paths(&paths)
-        .base_only(true)
-        .build()
-        .is_err());
-    // The limit is the 200 paths, not the digest.
-    assert!(LabelFile::builder()
-        .paths(&paths[..200])
-        .base_only(true)
-        .build()
-        .is_ok());
+    let paths = vec![a; 255];
+    let load = |n: usize, base_only: bool| {
+        LabelFile::builder()
+            .paths(&paths[..n])
+            .base_only(base_only)
+            .build()
+            .is_ok()
+    };
+    for base_only in [true, false] {
+        assert!(load(254, base_only), "{base_only}");
+        assert!(!load(255, base_only), "{base_only}");
+    }
 }
