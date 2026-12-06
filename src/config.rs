@@ -433,8 +433,8 @@ impl PolicyRoot {
     /// against this root's `customizable_types`, read on each call
     /// unless this is [`system`](Self::system).
     pub fn is_customizable(&self, context: &crate::SecurityContext) -> Result<bool> {
-        let list = crate::policy_files::customizable_types(self)?;
         let ty = context.type_()?;
+        let list = crate::policy_files::customizable_types(self)?;
         Ok(list.iter().any(|t| t == ty))
     }
 
@@ -442,8 +442,8 @@ impl PolicyRoot {
     /// against this root's `securetty_types`, read on each call unless
     /// this is [`system`](Self::system).
     pub fn check_securetty(&self, context: &crate::SecurityContext) -> Result<bool> {
-        let list = crate::policy_files::securetty_types(self)?;
         let ty = context.type_()?;
+        let list = crate::policy_files::securetty_types(self)?;
         Ok(list.iter().any(|t| t == ty))
     }
 

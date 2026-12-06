@@ -8,8 +8,8 @@
 //!
 //! | rsguard | libselinux upstream |
 //! |---|---|
-//! | `is_customizable_type` | `is_context_customizable` ([is_customizable_type.c](https://github.com/SELinuxProject/selinux/blob/main/libselinux/src/is_customizable_type.c)) |
-//! | `is_securetty_type`    | `selinux_check_securetty_context` ([selinux_check_securetty_context.c](https://github.com/SELinuxProject/selinux/blob/main/libselinux/src/selinux_check_securetty_context.c)) |
+//! | [`SecurityContext::is_customizable`] | `is_context_customizable` ([is_customizable_type.c](https://github.com/SELinuxProject/selinux/blob/main/libselinux/src/is_customizable_type.c)) |
+//! | [`SecurityContext::check_securetty`] | `selinux_check_securetty_context` ([selinux_check_securetty_context.c](https://github.com/SELinuxProject/selinux/blob/main/libselinux/src/selinux_check_securetty_context.c)) |
 //! | [`default_type_for_role`] | `get_default_type` ([get_default_type.c](https://github.com/SELinuxProject/selinux/blob/main/libselinux/src/get_default_type.c)) |
 //! | [`context_for_media`]     | `matchmediacon` ([matchmediacon.c](https://github.com/SELinuxProject/selinux/blob/main/libselinux/src/matchmediacon.c)) |
 //!
@@ -37,8 +37,8 @@ use crate::errors::*;
 use crate::text;
 use crate::SecurityContext;
 
-/// Cache for the two parsers on the AVC hot path
-/// (`is_customizable_type`, `is_securetty_type`). The list itself is
+/// Cache for the two type lists of the system root
+/// ([`customizable_types`], [`securetty_types`]). The list itself is
 /// copy-on-policy-reload: readers borrow an `Arc<Vec<String>>` so a
 /// concurrent [`invalidate_caches`] swap can race a long lookup
 /// without freeing memory the lookup still holds.
@@ -131,17 +131,6 @@ fn type_list(
     Ok(list)
 }
 
-/// `true` iff `type_name` appears verbatim in the policy's
-/// `customizable_types` file. Missing file → `Ok(false)`.
-///
-/// Equivalent to libselinux's `is_context_customizable` after a
-/// successful context-type extraction. `SecurityContext::is_customizable`
-/// is the public entry point.
-pub(crate) fn is_customizable_type(type_name: &str) -> Result<bool> {
-    let list = customizable_types(PolicyRoot::system())?;
-    Ok(list.iter().any(|t| t == type_name))
-}
-
 /// The `customizable_types` of `root`, kept as [`type_list`] describes.
 pub(crate) fn customizable_types(root: &PolicyRoot) -> Result<Arc<Vec<String>>> {
     type_list(
@@ -150,15 +139,6 @@ pub(crate) fn customizable_types(root: &PolicyRoot) -> Result<Arc<Vec<String>>> 
         FilePathIndex::CustomizableTypes,
         parse_customizable,
     )
-}
-
-/// `true` iff `type_name` appears in `securetty_types`. Missing file
-/// → `Ok(false)`. Equivalent to libselinux's
-/// `selinux_check_securetty_context` after type extraction.
-/// `SecurityContext::check_securetty` is the public entry point.
-pub(crate) fn is_securetty_type(type_name: &str) -> Result<bool> {
-    let list = securetty_types(PolicyRoot::system())?;
-    Ok(list.iter().any(|t| t == type_name))
 }
 
 /// The `securetty_types` of `root`, kept like [`customizable_types`].
