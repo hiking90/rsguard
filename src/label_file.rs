@@ -192,18 +192,6 @@ impl std::str::FromStr for FileKind {
     }
 }
 
-#[derive(Default)]
-struct SelabelLookupRec {
-    /// Raw security context string. May borrow into an mmap-backed
-    /// archive (zero-copy graft) or own a heap string (text-compile
-    /// path). The borrowed variant's `'static` lifetime is laundered;
-    /// safety rests on `LabelFile::mmap_regions` outliving every
-    /// reachable `RegexSpec`, same invariant as `dfa_bytes`.
-    ctx_raw: std::borrow::Cow<'static, str>,
-    ctx_trans: Option<String>,
-    lineno: usize,
-}
-
 /// In-memory regex form for a single spec.
 ///
 /// Three variants split along two axes:
@@ -287,7 +275,12 @@ enum DfaBytesKind {
 
 #[derive(Default)]
 struct RegexSpec {
-    lookup_rec: SelabelLookupRec,
+    /// Raw security context string. May borrow into an mmap-backed
+    /// archive (zero-copy graft) or own a heap string (text-compile
+    /// path). The borrowed variant's `'static` lifetime is laundered;
+    /// safety rests on `LabelFile::mmap_regions` outliving every
+    /// reachable spec, same invariant as `dfa_bytes`.
+    ctx_raw: std::borrow::Cow<'static, str>,
     /// Original regex source string. `Cow::Borrowed` for archive-
     /// grafted specs (zero-copy into mmap), `Cow::Owned` for text.
     regex_str: std::borrow::Cow<'static, str>,
@@ -472,15 +465,17 @@ impl MatchError {
 
 #[derive(Default)]
 struct LiteralSpec {
-    lookup_rec: SelabelLookupRec,
+    /// Raw security context string, borrowed or owned as
+    /// [`RegexSpec::ctx_raw`] is.
+    ctx_raw: std::borrow::Cow<'static, str>,
     /// Original regex source (kept for diagnostics).
     regex_str: std::borrow::Cow<'static, str>,
     /// Decoded literal-match key (no metacharacters; what an exact
     /// match compares against). Borrowed when grafted from an mmap-
-    /// backed archive, owned for text-compiled specs.
+    /// backed archive, owned for text-compiled specs. Its byte length
+    /// is libselinux's `prefix_len` for the spec.
     literal_match: std::borrow::Cow<'static, str>,
     lineno: usize,
-    prefix_len: usize,
     inputno: usize,
     file_kind: FileKind,
 }
@@ -499,17 +494,24 @@ enum Hit<'a> {
 }
 
 impl<'a> Hit<'a> {
-    fn lookup_rec(self) -> &'a SelabelLookupRec {
+    fn ctx_raw(self) -> &'a str {
         match self {
-            Hit::Literal(s) => &s.lookup_rec,
-            Hit::Regex(s) => &s.lookup_rec,
+            Hit::Literal(s) => &s.ctx_raw,
+            Hit::Regex(s) => &s.ctx_raw,
         }
     }
 
     fn prefix_len(self) -> usize {
         match self {
-            Hit::Literal(s) => s.prefix_len,
+            Hit::Literal(s) => s.literal_match.len(),
             Hit::Regex(s) => s.prefix_len,
+        }
+    }
+
+    fn lineno(self) -> usize {
+        match self {
+            Hit::Literal(s) => s.lineno,
+            Hit::Regex(s) => s.lineno,
         }
     }
 
@@ -544,6 +546,21 @@ pub(crate) struct SpecNode {
     /// is input, then line order; a compiled `.bin` keeps its own order.
     regex_specs: Vec<RegexSpec>,
     children: Vec<SpecNode>,
+}
+
+impl SpecNode {
+    /// The index of the child whose stem is `stem`, appending one with
+    /// the stem `new_stem` gives when there is none.
+    fn child_index(&mut self, stem: &str, new_stem: impl FnOnce() -> Cow<'static, str>) -> usize {
+        if let Some(i) = self.children.iter().position(|c| c.stem == stem) {
+            return i;
+        }
+        self.children.push(SpecNode {
+            stem: new_stem(),
+            ..Default::default()
+        });
+        self.children.len() - 1
+    }
 }
 
 /// A loaded `file_contexts` configuration and its lookup engine;
@@ -589,16 +606,10 @@ pub struct LabelFile {
     /// its input.
     subset: bool,
 
-    validating: bool,
-    /// The check of [`LabelFileBuilder::validate_with`]; `None` checks
-    /// with the kernel. Dropped when `load` returns.
-    validator: Option<Validator>,
-    /// Contexts already accepted during the current validating load,
-    /// with the context each was replaced by. [`validate_context`]
-    /// consults it so each unique context is checked once instead of
-    /// once per spec line. Emptied when `load` returns, so a loaded
-    /// `LabelFile` carries no copy of it.
-    validated_contexts: HashMap<String, Option<String>>,
+    /// The state of a validating load; `None` for a load without
+    /// validation. Dropped when `load` returns, so a loaded `LabelFile`
+    /// carries neither the validator nor the contexts it accepted.
+    validation: Option<Validation>,
     digest: Digest,
     /// See [`Self::flat_spec_order`].
     flat_spec_order: OnceLock<Vec<FlatSpecRef>>,
@@ -803,9 +814,9 @@ fn emit_node<'a>(
 
     let mut lit_specs = Vec::with_capacity(node.literal_specs.len());
     for lit in &node.literal_specs {
-        intern_ctx(&lit.lookup_rec.ctx_raw, sidtab, sidtab_lookup);
+        intern_ctx(&lit.ctx_raw, sidtab, sidtab_lookup);
         lit_specs.push(RaLiteralSpec {
-            ctx_raw: lit.lookup_rec.ctx_raw.clone(),
+            ctx_raw: lit.ctx_raw.clone(),
             lineno: lit.lineno as u32,
             regex_str: lit.regex_str.clone(),
             literal_match: lit.literal_match.clone(),
@@ -815,7 +826,7 @@ fn emit_node<'a>(
 
     let mut rx_specs = Vec::with_capacity(node.regex_specs.len());
     for rx in &node.regex_specs {
-        intern_ctx(&rx.lookup_rec.ctx_raw, sidtab, sidtab_lookup);
+        intern_ctx(&rx.ctx_raw, sidtab, sidtab_lookup);
         // Force regex compilation so we can serialize the resulting
         // DFA. Compilation failures are propagated — a half-compiled
         // archive would be useless.
@@ -850,7 +861,7 @@ fn emit_node<'a>(
             }
         };
         rx_specs.push(RaRegexSpec {
-            ctx_raw: rx.lookup_rec.ctx_raw.clone(),
+            ctx_raw: rx.ctx_raw.clone(),
             lineno: rx.lineno as u32,
             regex_str: rx.regex_str.clone(),
             prefix_len: rx.prefix_len as u16,
@@ -1004,6 +1015,55 @@ pub fn canonicalize_spec_context(ctx: &str) -> Result<ContextValidation> {
         Err(Error::InvalidData { .. }) => Ok(ContextValidation::Invalid),
         Err(e) => Err(e),
     }
+}
+
+/// The state of a validating load ([`LabelFileBuilder::validate`]).
+struct Validation {
+    /// The check of [`LabelFileBuilder::validate_with`]; `None` checks
+    /// with the kernel.
+    validator: Option<Validator>,
+    /// Contexts already accepted, with the context each was replaced
+    /// by, so each unique context is checked once instead of once per
+    /// spec line.
+    seen: HashMap<String, Option<String>>,
+}
+
+impl Validation {
+    fn new(validator: Option<Validator>) -> Self {
+        Self {
+            validator,
+            seen: HashMap::new(),
+        }
+    }
+
+    /// [`validate_context`] with this load's check and the contexts it
+    /// has accepted.
+    fn check(&mut self, ctx: &str, path: &Path, lineno: Option<usize>) -> Result<Option<String>> {
+        validate_context(&mut self.seen, self.validator.as_ref(), ctx, path, lineno)
+    }
+}
+
+/// Run [`Validation::check`] on every spec context in a parsed v6 `.bin`
+/// `node` and its descendants, replacing those the check replaces.
+fn validate_bin_node(
+    validation: &mut Validation,
+    node: &mut crate::fcontext_bin::BinNode,
+    path: &Path,
+) -> Result<()> {
+    let contexts = node
+        .literal_specs
+        .iter_mut()
+        .map(|s| &mut s.ctx_raw)
+        .chain(node.regex_specs.iter_mut().map(|s| &mut s.ctx_raw));
+    for ctx in contexts {
+        if let Some(replaced) = validation.check(ctx, path, None)? {
+            *ctx = replaced;
+        }
+    }
+    for child in &mut node.children {
+        validate_bin_node(validation, child, path)?;
+    }
+    Ok(())
 }
 
 /// Check `ctx` as libselinux's `compat_validate` does for
@@ -1316,9 +1376,7 @@ impl LabelFile {
             num_specs: 0,
             dropped_specs: 0,
             subset: false,
-            validating: validation.is_some(),
-            validator: validation.flatten(),
-            validated_contexts: HashMap::new(),
+            validation: validation.map(Validation::new),
             digest: Digest::default(),
             flat_spec_order: OnceLock::new(),
             stemless_nodes_v3_7: OnceLock::new(),
@@ -1333,12 +1391,6 @@ impl LabelFile {
         self.grafted_archives
     }
 
-    /// Drop what only the load needed.
-    fn end_validation(&mut self) {
-        self.validator = None;
-        self.validated_contexts = HashMap::new();
-    }
-
     fn load_bytes(
         data: &[u8],
         name: &Path,
@@ -1348,12 +1400,12 @@ impl LabelFile {
         let mut thiz = Self::empty(Vec::new(), SubsTable::new(), SubsTable::new(), validation);
         thiz.subset = subset.is_some();
         thiz.parse_buffer(data, subset.as_deref(), name, 0)?;
-        if thiz.validating {
+        if thiz.validation.is_some() {
             thiz.check_no_duplicate_specs(true, |_| name)?;
         }
         thiz.digest.update(data);
         thiz.digest.finalize();
-        thiz.end_validation();
+        thiz.validation = None;
         Ok(thiz)
     }
 
@@ -1420,7 +1472,7 @@ impl LabelFile {
 
         digest.finalize();
         thiz.digest = digest;
-        thiz.end_validation();
+        thiz.validation = None;
         thiz.paths = paths;
 
         Ok(thiz)
@@ -1658,7 +1710,7 @@ impl LabelFile {
         // to the tree. Each distinct context is checked once, and the
         // message names the archive but no line. A spec the subset
         // leaves out is not checked, as in a text load.
-        if self.validating {
+        if let Some(validation) = self.validation.as_mut() {
             for (node, _) in archive.nodes.iter_mut().zip(&keep).filter(|(_, &k)| k) {
                 let contexts = node
                     .literal_specs
@@ -1666,14 +1718,8 @@ impl LabelFile {
                     .map(|s| &mut s.ctx_raw)
                     .chain(node.regex_specs.iter_mut().map(|s| &mut s.ctx_raw));
                 for ctx in contexts {
-                    if let Some(replaced) = validate_context(
-                        &mut self.validated_contexts,
-                        self.validator.as_ref(),
-                        ctx,
-                        &candidate,
-                        None,
-                    )? {
-                        *ctx = std::borrow::Cow::Owned(replaced);
+                    if let Some(replaced) = validation.check(ctx, &candidate, None)? {
+                        *ctx = Cow::Owned(replaced);
                     }
                 }
             }
@@ -1723,7 +1769,7 @@ impl LabelFile {
     ) -> Result<()> {
         use crate::fcontext_bin_ra::DfaKind;
 
-        let dfa_kind_runtime = match archive.dfa_kind {
+        let dfa_kind = match archive.dfa_kind {
             DfaKind::Dense => DfaBytesKind::Dense,
             DfaKind::Sparse => DfaBytesKind::Sparse,
         };
@@ -1755,49 +1801,26 @@ impl LabelFile {
             };
             let is_root = i == 0 && parent.is_none();
 
-            let live_path = if is_root {
-                Vec::new()
-            } else {
-                let mut cursor = &mut self.root;
-                for &idx in &parent_path {
-                    cursor = &mut cursor.children[idx];
-                }
-                let child_idx = match cursor.children.iter().position(|c| c.stem == stem) {
-                    Some(i) => i,
-                    None => {
-                        cursor.children.push(SpecNode {
-                            stem,
-                            ..Default::default()
-                        });
-                        cursor.children.len() - 1
-                    }
-                };
-                let mut p = parent_path;
-                p.push(child_idx);
-                p
-            };
-
             let mut live = &mut self.root;
-            for &idx in &live_path {
+            for &idx in &parent_path {
                 live = &mut live.children[idx];
+            }
+            let mut live_path = parent_path;
+            if !is_root {
+                let idx = live.child_index(&stem, || stem.clone());
+                live = &mut live.children[idx];
+                live_path.push(idx);
             }
 
             live.literal_specs.reserve(literal_specs.len());
             for lit in literal_specs {
-                let lookup_rec = SelabelLookupRec {
-                    ctx_raw: lit.ctx_raw,
-                    lineno: lit.lineno as usize,
-                    ..Default::default()
-                };
-                let prefix_len = lit.literal_match.len();
                 live.literal_specs.push(LiteralSpec {
+                    ctx_raw: lit.ctx_raw,
                     regex_str: lit.regex_str,
                     literal_match: lit.literal_match,
                     lineno: lit.lineno as usize,
-                    prefix_len,
                     inputno: inputno as usize,
                     file_kind: FileKind::try_from(lit.file_kind)?,
-                    lookup_rec,
                 });
                 self.num_specs += 1;
             }
@@ -1809,21 +1832,16 @@ impl LabelFile {
                 // case in restorecon-style walkers) never pay the
                 // deserialize at all. This keeps archive cold-load on
                 // par with text cold-load.
-                let lookup_rec = SelabelLookupRec {
-                    ctx_raw: rx.ctx_raw,
-                    lineno: rx.lineno as usize,
-                    ctx_trans: None,
-                };
                 live.regex_specs.push(RegexSpec {
+                    ctx_raw: rx.ctx_raw,
                     regex_str: rx.regex_str,
                     regex: OnceLock::new(),
                     dfa_bytes: Some(rx.dfa_bytes),
-                    dfa_kind: dfa_kind_runtime,
+                    dfa_kind,
                     prefix_len: rx.prefix_len as usize,
                     file_kind: FileKind::try_from(rx.file_kind)?,
                     inputno: inputno as usize,
                     lineno: rx.lineno as usize,
-                    lookup_rec,
                 });
                 self.num_specs += 1;
             }
@@ -1913,11 +1931,12 @@ impl LabelFile {
             return Err(Error::invalid_data("insert_spec: spec entry too long."));
         }
 
-        let (prefix_len, has_meta) = regex_has_meta_chars(regex_str, path, lineno);
+        let scan = regex_has_meta_chars(regex_str, path, lineno);
+        let prefix_len = scan.text.len();
 
         assert!(prefix_len < u16::MAX as usize);
 
-        if has_meta {
+        if scan.stop.is_some() {
             // Preflight: if the PCRE-to-Rust translator rejects the
             // pattern up front, we cannot build a DFA for it. Rather
             // than later emit a silent never-match DFA at lookup time
@@ -1934,7 +1953,7 @@ impl LabelFile {
                     e,
                 );
                 self.dropped_specs += 1;
-                if self.validating {
+                if self.validation.is_some() {
                     return Err(Error::invalid_data(
                         "process_text: regex_compat rejected pattern in validating mode",
                     ));
@@ -1942,70 +1961,19 @@ impl LabelFile {
                 return Ok(());
             }
 
-            let mut node = &mut self.root;
-            let mut p = 0;
-            let mut depth = 0;
-
-            while depth < SPEC_NODE_MAX_DEPTH {
-                // Only file-context patterns that are absolute paths
-                // decompose into stems. Requiring a leading '/' also keeps
-                // the byte slicing below char-boundary-safe: after this
-                // guard `p + 1` always sits just past an ASCII '/', so
-                // `regex_str[p + 1..]` never splits a multi-byte UTF-8
-                // sequence (which would panic on a non-ASCII pattern).
-                if !regex_str.starts_with('/') {
-                    break;
-                }
-
-                let q = if let Some(q) = regex_str[p + 1..].find('/') {
-                    q + p + 1
-                } else {
-                    break;
-                };
-
-                let regex_stem_len = q - p - 1;
-                // Double quote the stem.
-                if regex_stem_len == 0 {
-                    p = q;
-                    continue;
-                }
-
-                let Some(stem) =
-                    regex_simplify(&regex_str[p + 1..p + 1 + regex_stem_len], path, lineno)
-                else {
-                    break;
-                };
-
-                if depth == 0 && prefix.is_some_and(|p| p[1..] != stem) {
-                    return Ok(());
-                }
-
-                node = match node.children.iter().position(|c| c.stem == stem) {
-                    Some(i) => &mut node.children[i],
-                    None => {
-                        node.children.push(SpecNode {
-                            stem: std::borrow::Cow::Owned(stem),
-                            ..Default::default()
-                        });
-                        node.children.last_mut().expect("Just pushed a new node.")
-                    }
-                };
-
-                p += regex_stem_len + 1; // +1 for the '/' character
-                depth += 1;
-            }
+            let Some(node) = text_spec_node(&mut self.root, regex_str, prefix, |stem| {
+                regex_simplify(stem, path, lineno).map(Cow::Owned)
+            }) else {
+                return Ok(());
+            };
 
             node.regex_specs.push(RegexSpec {
-                regex_str: std::borrow::Cow::Owned(regex_str.to_owned()),
+                ctx_raw: Cow::Owned(context.to_owned()),
+                regex_str: Cow::Owned(regex_str.to_owned()),
                 prefix_len,
                 file_kind,
                 inputno: inputno as usize,
                 lineno,
-                lookup_rec: SelabelLookupRec {
-                    ctx_raw: std::borrow::Cow::Owned(context.to_owned()),
-                    ctx_trans: None,
-                    lineno,
-                },
                 regex: OnceLock::new(),
                 dfa_bytes: None,
                 dfa_kind: DfaBytesKind::default(),
@@ -2013,7 +1981,7 @@ impl LabelFile {
 
             self.num_specs += 1;
 
-            if self.validating {
+            if let Some(validation) = self.validation.as_mut() {
                 let regex_specs = node
                     .regex_specs
                     .last_mut()
@@ -2030,103 +1998,35 @@ impl LabelFile {
 
                 // Same order as libselinux's insert_spec: regex first,
                 // then the context.
-                if let Some(replaced) = validate_context(
-                    &mut self.validated_contexts,
-                    self.validator.as_ref(),
-                    context,
-                    path,
-                    Some(lineno),
-                )? {
-                    regex_specs.lookup_rec.ctx_raw = std::borrow::Cow::Owned(replaced);
+                if let Some(replaced) = validation.check(context, path, Some(lineno))? {
+                    regex_specs.ctx_raw = Cow::Owned(replaced);
                 }
             }
         } else {
-            let mut node = &mut self.root;
-            let mut p = 0;
-            let mut depth = 0;
-
-            let Some(literal_regex) = regex_simplify(regex_str, path, lineno) else {
-                log::warn!(
-                    "process_text: regex_simplify failed for {}: {} at line {}",
-                    regex_str,
-                    path.display(),
-                    lineno
-                );
-                return Err(Error::invalid_data("process_text: regex_simplify failed."));
+            // Without a stop the scan's text is the whole de-escaped
+            // pattern, so its stems are the literal's.
+            let literal_regex = scan.text;
+            let Some(node) = text_spec_node(&mut self.root, &literal_regex, prefix, |s| {
+                Some(Cow::Borrowed(s))
+            }) else {
+                return Ok(());
             };
 
-            while depth < SPEC_NODE_MAX_DEPTH {
-                if !literal_regex.starts_with('/') {
-                    break;
-                }
-
-                let Some(q) = literal_regex[p + 1..].find('/').map(|q| q + p + 1) else {
-                    break;
-                };
-
-                let length = q - p - 1;
-                // Double quote the stem.
-                if length == 0 {
-                    p = q;
-                    continue;
-                }
-
-                assert!(length < u16::MAX as usize);
-
-                let stem = &literal_regex[p + 1..p + 1 + length];
-
-                if depth == 0 && prefix.is_some_and(|prefix| &prefix[1..] != stem) {
-                    return Ok(());
-                }
-
-                node = match node.children.iter().position(|c| c.stem == stem) {
-                    Some(i) => &mut node.children[i],
-                    None => {
-                        node.children.push(SpecNode {
-                            stem: std::borrow::Cow::Owned(stem.to_owned()),
-                            ..Default::default()
-                        });
-                        node.children.last_mut().expect("Just pushed a new node.")
-                    }
-                };
-
-                p = q; // +1 for the '/' character
-                depth += 1;
-            }
-
-            // Now that `regex_has_meta_chars` counts bytes, `prefix_len`
-            // equals the byte length of the de-escaped literal. Keep this
-            // as a debug-only check: a mismatch would be an internal logic
-            // error, but it must never crash a release build parsing a
-            // (possibly untrusted) file_contexts file.
-            debug_assert!(prefix_len == literal_regex.len());
-
             node.literal_specs.push(LiteralSpec {
-                regex_str: std::borrow::Cow::Owned(regex_str.to_owned()),
-                literal_match: std::borrow::Cow::Owned(literal_regex),
-                prefix_len,
+                ctx_raw: Cow::Owned(context.to_owned()),
+                regex_str: Cow::Owned(regex_str.to_owned()),
+                literal_match: Cow::Owned(literal_regex),
                 lineno,
                 file_kind,
                 inputno: inputno as usize,
-                lookup_rec: SelabelLookupRec {
-                    ctx_raw: std::borrow::Cow::Owned(context.to_owned()),
-                    ctx_trans: None,
-                    lineno,
-                },
             });
 
             self.num_specs += 1;
 
-            if self.validating {
-                if let Some(replaced) = validate_context(
-                    &mut self.validated_contexts,
-                    self.validator.as_ref(),
-                    context,
-                    path,
-                    Some(lineno),
-                )? {
+            if let Some(validation) = self.validation.as_mut() {
+                if let Some(replaced) = validation.check(context, path, Some(lineno))? {
                     let spec = node.literal_specs.last_mut().expect("Just pushed a spec.");
-                    spec.lookup_rec.ctx_raw = std::borrow::Cow::Owned(replaced);
+                    spec.ctx_raw = Cow::Owned(replaced);
                 }
             }
         }
@@ -2204,7 +2104,7 @@ impl LabelFile {
                 s.literal_match.as_ref(),
                 s.inputno,
                 s.file_kind,
-                s.lookup_rec.ctx_raw.as_ref(),
+                s.ctx_raw.as_ref(),
             )
         });
         let regexes = nodes.iter().flat_map(|n| &n.regex_specs).map(|s| {
@@ -2212,7 +2112,7 @@ impl LabelFile {
                 s.regex_str.as_ref(),
                 s.inputno,
                 s.file_kind,
-                s.lookup_rec.ctx_raw.as_ref(),
+                s.ctx_raw.as_ref(),
             )
         });
         // Checked separately: a literal and a regex never duplicate
@@ -2247,16 +2147,16 @@ impl LabelFile {
         // array once (`load_mmap_ctxarray`); `validate_context`
         // deduplicates to the same effect. v6 records no line numbers
         // for literal specs, so none is reported.
-        if self.validating {
-            self.validate_bin_node(&mut root, path)?;
+        if let Some(validation) = self.validation.as_mut() {
+            validate_bin_node(validation, &mut root, path)?;
         }
         // The binary file gives us a fully-formed spec tree. Graft it
         // into the live tree; each regex is compiled from its pattern
         // on first lookup, as for text-loaded specs, except that a
         // validating load compiles them all now and fails on one that
         // does not compile, as a validating text load does.
-        self.graft_binary_root(&root, inputno)?;
-        if self.validating {
+        Self::graft_into(&mut self.root, root, inputno, &mut self.num_specs)?;
+        if self.validation.is_some() {
             Self::compile_input_regexes(&self.root, inputno)?;
         }
         Ok(())
@@ -2310,42 +2210,13 @@ impl LabelFile {
                 }
             }
         });
-        if rejected.is_some() && self.validating {
+        if rejected.is_some() && self.validation.is_some() {
             return Err(Error::invalid_data(
                 "process_binary: regex_compat rejected pattern in validating mode",
             ));
         }
         for child in &mut node.children {
             self.drop_unsupported_bin_regexes(child, path)?;
-        }
-        Ok(())
-    }
-
-    /// Run [`validate_context`] on every spec context in `node` and its
-    /// descendants, replacing those the check replaces.
-    fn validate_bin_node(
-        &mut self,
-        node: &mut crate::fcontext_bin::BinNode,
-        path: &Path,
-    ) -> Result<()> {
-        let contexts = node
-            .literal_specs
-            .iter_mut()
-            .map(|s| &mut s.ctx_raw)
-            .chain(node.regex_specs.iter_mut().map(|s| &mut s.ctx_raw));
-        for ctx in contexts {
-            if let Some(replaced) = validate_context(
-                &mut self.validated_contexts,
-                self.validator.as_ref(),
-                ctx,
-                path,
-                None,
-            )? {
-                *ctx = replaced;
-            }
-        }
-        for child in &mut node.children {
-            self.validate_bin_node(child, path)?;
         }
         Ok(())
     }
@@ -2383,75 +2254,41 @@ impl LabelFile {
         Ok(())
     }
 
-    /// Walk a `BinNode` tree starting at the root and merge each spec
-    /// into `self.root`. Children with matching stems are folded into
-    /// the existing subtree so a base + local binary pair end up with
-    /// a single tree (same invariant the text path maintains).
-    fn graft_binary_root(
-        &mut self,
-        bin_root: &crate::fcontext_bin::BinNode,
-        inputno: u8,
-    ) -> Result<()> {
-        // SAFETY-of-correctness note: we use raw indices into
-        // `self.root` instead of holding a `&mut SpecNode` across
-        // recursive descent because Rust's borrow checker would
-        // otherwise reject re-borrows when locating an existing child.
-        Self::graft_into(&mut self.root, bin_root, inputno, &mut self.num_specs)
-    }
-
+    /// Merge the specs of a parsed v6 `.bin` tree `bin` into `node`, and
+    /// its children into `node`'s children of the same stem, so a base
+    /// and local binary pair end up with a single tree (same invariant
+    /// the text path maintains). `bin`'s strings move into the specs.
     fn graft_into(
         node: &mut SpecNode,
-        bin: &crate::fcontext_bin::BinNode,
+        bin: crate::fcontext_bin::BinNode,
         inputno: u8,
         num_specs: &mut usize,
     ) -> Result<()> {
-        for lit in &bin.literal_specs {
+        for lit in bin.literal_specs {
             node.literal_specs.push(LiteralSpec {
-                regex_str: std::borrow::Cow::Owned(lit.regex_str.clone()),
-                literal_match: std::borrow::Cow::Owned(lit.literal_match.clone()),
+                ctx_raw: Cow::Owned(lit.ctx_raw),
+                regex_str: Cow::Owned(lit.regex_str),
+                literal_match: Cow::Owned(lit.literal_match),
                 lineno: 0,
-                prefix_len: lit.literal_match.len(),
                 inputno: inputno as usize,
                 file_kind: FileKind::try_from(lit.file_kind)?,
-                lookup_rec: SelabelLookupRec {
-                    ctx_raw: std::borrow::Cow::Owned(lit.ctx_raw.clone()),
-                    ctx_trans: None,
-                    lineno: 0,
-                },
             });
             *num_specs += 1;
         }
-        for rspec in &bin.regex_specs {
+        for rspec in bin.regex_specs {
             node.regex_specs.push(RegexSpec {
-                regex_str: std::borrow::Cow::Owned(rspec.regex_str.clone()),
+                ctx_raw: Cow::Owned(rspec.ctx_raw),
+                regex_str: Cow::Owned(rspec.regex_str),
                 prefix_len: rspec.prefix_len as usize,
                 file_kind: FileKind::try_from(rspec.file_kind)?,
                 inputno: inputno as usize,
                 lineno: rspec.lineno as usize,
-                lookup_rec: SelabelLookupRec {
-                    ctx_raw: std::borrow::Cow::Owned(rspec.ctx_raw.clone()),
-                    lineno: rspec.lineno as usize,
-                    ..Default::default()
-                },
                 ..Default::default()
             });
             *num_specs += 1;
         }
-        for child in &bin.children {
-            let idx = match node
-                .children
-                .iter()
-                .position(|c| c.stem.as_ref() == child.stem)
-            {
-                Some(i) => i,
-                None => {
-                    node.children.push(SpecNode {
-                        stem: std::borrow::Cow::Owned(child.stem.clone()),
-                        ..Default::default()
-                    });
-                    node.children.len() - 1
-                }
-            };
+        for child in bin.children {
+            let idx = node.child_index(&child.stem, || Cow::Owned(child.stem.clone()));
             Self::graft_into(&mut node.children[idx], child, inputno, num_specs)?;
         }
         Ok(())
@@ -2681,12 +2518,6 @@ impl LabelFile {
                 ))
             }
         };
-        let found = hit.lookup_rec();
-        let ctx = match found.ctx_trans.as_deref() {
-            Some(t) => crate::SecurityContext::from_raw_with_trans(&*found.ctx_raw, t),
-            None => crate::SecurityContext::from_raw(&*found.ctx_raw),
-        };
-        let mut rec = LookupRecord::new(ctx, true, found.lineno as u32);
         // `lookup_best_match` ranks by these. 3.7 takes both from
         // `spec_hasMetaChars`: a spec without a metacharacter is exact,
         // and the fixed prefix is the raw pattern up to the first one.
@@ -2700,9 +2531,12 @@ impl LabelFile {
                 }
             }
         };
-        rec.prefix_len = prefix_len as u32;
-        rec.is_literal = is_literal;
-        Ok(rec)
+        Ok(LookupRecord::new(
+            crate::SecurityContext::from_raw(hit.ctx_raw()),
+            hit.lineno() as u32,
+            prefix_len as u32,
+            is_literal,
+        ))
     }
 
     /// libselinux 3.8 and later's lookup (`lookup_check_node` as 3.12
@@ -2792,8 +2626,7 @@ impl LabelFile {
                     }
                 }
                 if let Some(spec) = literal {
-                    let answer =
-                        (spec.lookup_rec.ctx_raw != NONE_CONTEXT).then_some(Hit::Literal(spec));
+                    let answer = (spec.ctx_raw != NONE_CONTEXT).then_some(Hit::Literal(spec));
                     return Ok(ControlFlow::Break(answer));
                 }
             }
@@ -2806,7 +2639,7 @@ impl LabelFile {
             if !spec.file_kind.covers(wanted) || !spec.matches(key)? {
                 continue;
             }
-            if spec.lookup_rec.ctx_raw == NONE_CONTEXT {
+            if spec.ctx_raw == NONE_CONTEXT {
                 return Ok(ControlFlow::Break(None));
             }
             *matched = Some(spec);
@@ -2910,7 +2743,7 @@ impl LabelFile {
         }
         Ok(best
             .map(|(_, hit)| hit)
-            .filter(|hit| hit.lookup_rec().ctx_raw != NONE_CONTEXT))
+            .filter(|hit| hit.ctx_raw() != NONE_CONTEXT))
     }
 
     /// Return a snapshot of the loaded label store. The returned
@@ -3095,12 +2928,12 @@ impl LabelFile {
                 Self::subtree_specs(child, &mut out);
             }
         }
-        let mut matched = Vec::new();
-        for lit in sorted_literals(node, input) {
-            if lit.literal_match.as_bytes().starts_with(key) {
-                matched.push(lit.digest_spec());
-            }
-        }
+        let mut matched: Vec<DigestSpec<'_>> = sorted_literals(node, input, |lit| {
+            lit.literal_match.as_bytes().starts_with(key)
+        })
+        .into_iter()
+        .map(LiteralSpec::digest_spec)
+        .collect();
         for n in path.iter().rev() {
             for spec in n.regex_specs.iter().rev() {
                 match spec.could_match_prefix(key) {
@@ -3123,7 +2956,7 @@ impl LabelFile {
     /// added, then each child in stem order. `<<none>>` specs are left
     /// out.
     fn subtree_specs<'a>(node: &'a SpecNode, out: &mut Vec<DigestSpec<'a>>) {
-        let literals = sorted_literals(node, SehashInput::V3_11)
+        let literals = sorted_literals(node, SehashInput::V3_11, |_| true)
             .into_iter()
             .map(LiteralSpec::digest_spec);
         let regexes = node.regex_specs.iter().map(RegexSpec::digest_spec);
@@ -3334,13 +3167,13 @@ struct FlatSpecRef {
 
 impl LiteralSpec {
     fn digest_spec(&self) -> DigestSpec<'_> {
-        (&self.regex_str, self.file_kind, &self.lookup_rec.ctx_raw)
+        (&self.regex_str, self.file_kind, &self.ctx_raw)
     }
 }
 
 impl RegexSpec {
     fn digest_spec(&self) -> DigestSpec<'_> {
-        (&self.regex_str, self.file_kind, &self.lookup_rec.ctx_raw)
+        (&self.regex_str, self.file_kind, &self.ctx_raw)
     }
 }
 
@@ -3390,9 +3223,14 @@ fn key_stem_v3_7(key: &[u8]) -> Option<&[u8]> {
 /// `node`'s literal specs in the array order of `input`'s release
 /// (`compare_literal_spec`): by literal, then later input first (3.9
 /// and later, 98110193) or higher file kind first (3.8). Ties keep the
-/// order they were added.
-fn sorted_literals(node: &SpecNode, input: SehashInput) -> Vec<&LiteralSpec> {
-    let mut v: Vec<&LiteralSpec> = node.literal_specs.iter().collect();
+/// order they were added. Only the specs `keep` takes are sorted; the
+/// sort is stable, so this is the order of the whole array filtered.
+fn sorted_literals(
+    node: &SpecNode,
+    input: SehashInput,
+    keep: impl Fn(&LiteralSpec) -> bool,
+) -> Vec<&LiteralSpec> {
+    let mut v: Vec<&LiteralSpec> = node.literal_specs.iter().filter(|s| keep(s)).collect();
     v.sort_by(|a, b| {
         let tie = if input == SehashInput::V3_8 {
             u8::from(b.file_kind).cmp(&u8::from(a.file_kind))
@@ -3438,11 +3276,11 @@ fn hash_specs<D: sha2::Digest>(specs: &[DigestSpec<'_>], input: SehashInput) -> 
 /// input in the order they were added; rsguard keeps it (as glibc's
 /// merge sort does). Regex specs are in the order they were added.
 fn hash_spec_tree<D: sha2::Digest>(hasher: &mut D, node: &SpecNode) {
-    for lit in sorted_literals(node, SehashInput::V3_12) {
+    for lit in sorted_literals(node, SehashInput::V3_12, |_| true) {
         hasher.update(lit.regex_str.as_bytes());
         hasher.update([0u8]);
         hasher.update([u8::from(lit.file_kind), lit.inputno as u8]);
-        hasher.update(lit.lookup_rec.ctx_raw.as_bytes());
+        hasher.update(lit.ctx_raw.as_bytes());
         hasher.update([0u8]);
     }
     for rx in &node.regex_specs {
@@ -3450,7 +3288,7 @@ fn hash_spec_tree<D: sha2::Digest>(hasher: &mut D, node: &SpecNode) {
         hasher.update(rx.regex_str.as_bytes());
         hasher.update([0u8]);
         hasher.update([u8::from(rx.file_kind), rx.inputno as u8]);
-        hasher.update(rx.lookup_rec.ctx_raw.as_bytes());
+        hasher.update(rx.ctx_raw.as_bytes());
         hasher.update([0u8]);
     }
     let mut children: Vec<&SpecNode> = node.children.iter().collect();
@@ -3652,7 +3490,7 @@ impl LabelFile {
                 acc.insert(SpecKey {
                     is_literal: true,
                     regex_str: &lit.regex_str,
-                    ctx_raw: &lit.lookup_rec.ctx_raw,
+                    ctx_raw: &lit.ctx_raw,
                     file_kind: lit.file_kind,
                 });
             }
@@ -3660,7 +3498,7 @@ impl LabelFile {
                 acc.insert(SpecKey {
                     is_literal: false,
                     regex_str: &spec.regex_str,
-                    ctx_raw: &spec.lookup_rec.ctx_raw,
+                    ctx_raw: &spec.ctx_raw,
                     file_kind: spec.file_kind,
                 });
             }
@@ -3936,14 +3774,9 @@ fn subs_init(path: &Path, digest: &mut Digest, subs: &mut SubsTable) -> Result<(
 /// longer line into several; rsguard reads each line whole.
 #[cfg(not(target_os = "android"))]
 fn parse_subs(buffer: &[u8], path: &Path, subs: &mut SubsTable) -> Result<()> {
-    // C `isspace` in the C locale; `u8::is_ascii_whitespace` leaves
-    // out `\v`.
-    let is_space = |b: &u8| matches!(b, b' ' | b'\t'..=b'\r');
     let first = subs.len();
-    for line in buffer.split(|&b| b == b'\n') {
-        // C string functions stop at a NUL.
-        let line = line.split(|&b| b == 0).next().unwrap_or_default();
-        let mut tokens = line.split(is_space).filter(|t| !t.is_empty());
+    for line in crate::text::c_lines(buffer) {
+        let mut tokens = crate::text::fields(line);
         let Some(src) = tokens.next() else { continue };
         if src[0] == b'#' {
             continue;
@@ -4287,7 +4120,11 @@ fn scan_literal_prefix(regex: &str) -> LiteralPrefix {
     LiteralPrefix { text, stop: None }
 }
 
-fn regex_has_meta_chars(regex: &str, path: &Path, lineno: usize) -> (usize, bool) {
+/// [`scan_literal_prefix`] for a spec: libselinux `regex_has_meta_chars`
+/// as `insert_spec` calls it, logging an unsupported escape as it does.
+/// The pattern has a metacharacter when `stop` is `Some`; otherwise
+/// `text` is the de-escaped literal.
+fn regex_has_meta_chars(regex: &str, path: &Path, lineno: usize) -> LiteralPrefix {
     let scan = scan_literal_prefix(regex);
     if let Some(MetaStop::UnsupportedEscape(next)) = scan.stop {
         log::info!("{}:  line {} has unsupported escaped character {} ({:#x}) for literal matching, continuing using regex",
@@ -4295,7 +4132,53 @@ fn regex_has_meta_chars(regex: &str, path: &Path, lineno: usize) -> (usize, bool
             if next.is_ascii() && !next.is_ascii_control() { next } else { '?' },
             next as u32);
     }
-    (scan.text.len(), scan.stop.is_some())
+    scan
+}
+
+/// The node a text spec goes in, as libselinux's `insert_spec` finds
+/// it: down from `root` along the stems of `pattern` (each run between
+/// two `/`, empty runs skipped), at most [`SPEC_NODE_MAX_DEPTH`] deep,
+/// adding the nodes that are missing. `stem_of` turns a run into its
+/// stem, or stops the descent there with `None`. `None` when the subset
+/// `prefix` rejects the first stem.
+///
+/// Only a pattern that starts with `/` has stems. That also keeps the
+/// byte slicing char-boundary-safe: `p + 1` always sits just past an
+/// ASCII `/`, so no slice splits a multi-byte UTF-8 sequence.
+fn text_spec_node<'n, 'p>(
+    root: &'n mut SpecNode,
+    pattern: &'p str,
+    prefix: Option<&str>,
+    mut stem_of: impl FnMut(&'p str) -> Option<Cow<'p, str>>,
+) -> Option<&'n mut SpecNode> {
+    let mut node = root;
+    if !pattern.starts_with('/') {
+        return Some(node);
+    }
+    let mut p = 0;
+    let mut depth = 0;
+    while depth < SPEC_NODE_MAX_DEPTH {
+        let Some(q) = pattern[p + 1..].find('/').map(|q| q + p + 1) else {
+            break;
+        };
+        let run = &pattern[p + 1..q];
+        p = q;
+        // Double quote the stem.
+        if run.is_empty() {
+            continue;
+        }
+        assert!(run.len() < u16::MAX as usize);
+        let Some(stem) = stem_of(run) else {
+            break;
+        };
+        if depth == 0 && prefix.is_some_and(|prefix| prefix[1..] != *stem) {
+            return None;
+        }
+        let i = node.child_index(&stem, || Cow::Owned(stem.as_ref().to_owned()));
+        node = &mut node.children[i];
+        depth += 1;
+    }
+    Some(node)
 }
 
 fn regex_simplify(regex: &str, path: &Path, lineno: usize) -> Option<String> {
@@ -4553,7 +4436,8 @@ mod tests {
         ];
 
         for (regex, expected) in test_cases {
-            let result = regex_has_meta_chars(regex, Path::new("test"), 1);
+            let scan = regex_has_meta_chars(regex, Path::new("test"), 1);
+            let result = (scan.text.len(), scan.stop.is_some());
             assert_eq!(result, expected, "Failed for regex: {}", regex);
         }
     }
@@ -4605,7 +4489,7 @@ mod tests {
                 !matches!(err, Error::InvalidSpecContext { .. }),
                 "{line:?}: got {err:?}"
             );
-            assert!(lf.validated_contexts.is_empty());
+            assert!(lf.validation.unwrap().seen.is_empty());
         }
     }
 
@@ -4622,7 +4506,7 @@ mod tests {
         )
         .expect("<<none>> needs no kernel check");
         assert_eq!(lf.num_specs(), 2);
-        assert!(lf.validated_contexts.is_empty());
+        assert!(lf.validation.unwrap().seen.is_empty());
     }
 
     /// A non-validating load never consults the kernel, so a context no
@@ -4688,7 +4572,7 @@ mod tests {
         )
         .expect("kernel-issued context must validate");
         assert_eq!(lf.num_specs(), 2);
-        assert_eq!(lf.validated_contexts.len(), 1);
+        assert_eq!(lf.validation.unwrap().seen.len(), 1);
     }
 
     /// v5 `.bin` specs go through `insert_spec`, so they are validated
@@ -5775,7 +5659,7 @@ mod tests {
         let lf = label_from_text(text);
         move |key, mode| {
             let hit = lf.lookup_tree(key.as_bytes(), FileKind::from_mode(mode));
-            hit.unwrap().map(|h| h.lookup_rec().ctx_raw.to_string())
+            hit.unwrap().map(|h| h.ctx_raw().to_string())
         }
     }
 
@@ -5822,7 +5706,7 @@ mod tests {
         let mut lf = label_from_text("/.*\tu:r:default_t:s0\n/a.*\tu:r:a_t:s0\n");
         let tree = |lf: &LabelFile, key: &str| {
             let hit = lf.lookup_tree(key.as_bytes(), FileKind::All).unwrap();
-            hit.map(|h| h.lookup_rec().ctx_raw.to_string())
+            hit.map(|h| h.ctx_raw().to_string())
         };
         assert_eq!(tree(&lf, "/ab").as_deref(), Some("u:r:a_t:s0"));
         lf.root.regex_specs.reverse();
@@ -6142,12 +6026,16 @@ mod tests {
     #[test]
     fn regex_has_meta_chars_counts_bytes() {
         let p = Path::new("<test>");
+        let scan = |regex| {
+            let s = regex_has_meta_chars(regex, p, 0);
+            (s.text.len(), s.stop.is_some())
+        };
         // De-escaped literal "/café" is 6 bytes (é = 2), not 5 chars.
-        assert_eq!(regex_has_meta_chars("/caf\u{e9}", p, 0), (6, false));
+        assert_eq!(scan("/caf\u{e9}"), (6, false));
         // Escapes count the de-escaped char's byte length: "\." -> "." = 1.
-        assert_eq!(regex_has_meta_chars(r"/a\.", p, 0), (3, false));
+        assert_eq!(scan(r"/a\."), (3, false));
         // A meta char stops the scan and reports has_meta = true.
-        assert!(regex_has_meta_chars("/a.*", p, 0).1);
+        assert!(scan("/a.*").1);
     }
 
     #[test]

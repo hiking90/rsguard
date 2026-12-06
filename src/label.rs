@@ -29,20 +29,23 @@ use crate::SecurityContext;
 #[derive(Clone, Debug)]
 pub struct LookupRecord {
     context: SecurityContext,
-    is_valid: bool,
     lineno: u32,
     pub(crate) prefix_len: u32,
     pub(crate) is_literal: bool,
 }
 
 impl LookupRecord {
-    pub(crate) fn new(context: SecurityContext, is_valid: bool, lineno: u32) -> Self {
+    pub(crate) fn new(
+        context: SecurityContext,
+        lineno: u32,
+        prefix_len: u32,
+        is_literal: bool,
+    ) -> Self {
         Self {
             context,
-            is_valid,
             lineno,
-            prefix_len: 0,
-            is_literal: false,
+            prefix_len,
+            is_literal,
         }
     }
 
@@ -66,13 +69,6 @@ impl LookupRecord {
     /// Shortcut for `self.context().trans()`.
     pub fn trans(&self) -> &str {
         self.context.trans()
-    }
-
-    /// `true` when the wrapped string was produced (and, if the
-    /// backend was built with validation, accepted) by the loaded
-    /// policy.
-    pub fn is_valid(&self) -> bool {
-        self.is_valid
     }
 
     /// 1-based line number of the spec in the source `file_contexts`.
