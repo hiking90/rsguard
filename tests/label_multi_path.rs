@@ -14,30 +14,7 @@ use std::path::PathBuf;
 use rsguard::{Error, LabelFile};
 
 mod support;
-
-struct Dir(PathBuf);
-
-impl Dir {
-    fn new(name: &str) -> Self {
-        let dir = support::target_tmpdir()
-            .join(format!("label_multi_path-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("create scratch dir");
-        Dir(dir)
-    }
-
-    fn write(&self, name: &str, body: &str) -> PathBuf {
-        let p = self.0.join(name);
-        std::fs::write(&p, body).expect("write fixture");
-        p
-    }
-}
-
-impl Drop for Dir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
+use support::Scratch as Dir;
 
 fn ctx(t: &str) -> String {
     format!("u:object_r:{t}:s0")
