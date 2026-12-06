@@ -1242,18 +1242,22 @@ const TMPFS_MAGIC: u32 = 0x0102_1994;
 const SYSFS_MAGIC: u32 = 0x6265_6572;
 
 impl RootFs {
+    /// The kind of `fd`'s filesystem; `Other` when `fstatfs` fails.
     fn of(fd: BorrowedFd<'_>) -> RootFs {
-        match rustix::fs::fstatfs(fd) {
-            // `f_type` is signed on some targets; libselinux compares
-            // the low 32 bits too.
-            #[allow(clippy::unnecessary_cast)]
-            Ok(s) => match s.f_type as u32 {
-                RAMFS_MAGIC | TMPFS_MAGIC => RootFs::Memory,
-                SYSFS_MAGIC => RootFs::Sysfs,
-                _ => RootFs::Other,
-            },
-            Err(_) => RootFs::Other,
-        }
+        Self::try_of(fd).unwrap_or(RootFs::Other)
+    }
+
+    /// The kind of `fd`'s filesystem; `None` when `fstatfs` fails.
+    fn try_of(fd: BorrowedFd<'_>) -> Option<RootFs> {
+        let s = rustix::fs::fstatfs(fd).ok()?;
+        // `f_type` is signed on some targets; libselinux compares the
+        // low 32 bits too.
+        #[allow(clippy::unnecessary_cast)]
+        Some(match s.f_type as u32 {
+            RAMFS_MAGIC | TMPFS_MAGIC => RootFs::Memory,
+            SYSFS_MAGIC => RootFs::Sysfs,
+            _ => RootFs::Other,
+        })
     }
 }
 

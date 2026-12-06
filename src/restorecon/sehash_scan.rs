@@ -6,7 +6,7 @@
 //! `security.sehash` xattr, compare each with the digest the policy
 //! gives now, and optionally remove it.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::ffi::OsStrExt;
@@ -68,6 +68,40 @@ impl SehashEntry {
     pub fn digest_hex(&self) -> String {
         self.digest.iter().map(|b| format!("{b:02x}")).collect()
     }
+}
+
+/// What one [`SehashScan::run`] keeps while it walks.
+struct WalkState {
+    /// Devices of the filesystems mounted without `seclabel`; empty when
+    /// they are not skipped.
+    unlabeled: HashSet<u64>,
+    /// The [`RootFs`] of each device met. `f_type` belongs to the
+    /// superblock, which one `st_dev` names, so one `fstatfs` answers
+    /// for every directory of a filesystem; libselinux calls `statfs`
+    /// for each.
+    fs_kinds: HashMap<u64, RootFs>,
+}
+
+impl WalkState {
+    /// The [`RootFs`] of `dir`, a directory on device `dev`. A failed
+    /// `fstatfs` counts as [`RootFs::Other`] and is not kept, so the next
+    /// directory of the device asks again.
+    fn fs_kind(&mut self, dev: u64, dir: BorrowedFd<'_>) -> RootFs {
+        if let Some(&kind) = self.fs_kinds.get(&dev) {
+            return kind;
+        }
+        match RootFs::try_of(dir) {
+            Some(kind) => *self.fs_kinds.entry(dev).or_insert(kind),
+            None => RootFs::Other,
+        }
+    }
+}
+
+/// `st`'s device number.
+fn dev_of(st: &rustix::fs::Stat) -> u64 {
+    #[allow(clippy::unnecessary_cast)] // c_ulong on 32-bit targets
+    let dev = st.st_dev as u64;
+    dev
 }
 
 /// Builder returned by [`LabelFile::sehash_entries`].
@@ -148,10 +182,13 @@ impl<'a> SehashScan<'a> {
     /// its subdirectories, siblings in `readdir` order). A path that
     /// does not exist gives an empty list, as in libselinux.
     pub fn run(self) -> Result<Vec<SehashEntry>> {
-        let unlabeled = if self.skip_non_seclabel {
-            mounts::unlabeled_devices()
-        } else {
-            HashSet::new()
+        let mut walk = WalkState {
+            unlabeled: if self.skip_non_seclabel {
+                mounts::unlabeled_devices()
+            } else {
+                HashSet::new()
+            },
+            fs_kinds: HashMap::new(),
         };
         let mut out = Vec::new();
 
@@ -160,14 +197,15 @@ impl<'a> SehashScan<'a> {
             Err(e) if e.errno() == Some(rustix::io::Errno::NOENT) => return Ok(out),
             Err(e) => return Err(e),
         };
+        let dev = dev_of(&st);
         if FileType::from_raw_mode(st.st_mode) != FileType::Directory
-            || self.skipped(&self.path, &st, &unlabeled)
+            || self.skipped(&self.path, dev, &walk)
         {
             return Ok(out);
         }
         let fd = rustix::fs::openat(&pinned, ".", DIR_FLAGS, Mode::empty())
             .map_err(|e| Error::from_io_path("open directory", &self.path, e.into()))?;
-        self.examine(fd.as_fd(), &self.path, &mut out);
+        self.examine(fd.as_fd(), dev, &mut walk, &self.path, &mut out);
         if !self.recursive {
             return Ok(out);
         }
@@ -195,7 +233,7 @@ impl<'a> SehashScan<'a> {
             }
             let child = logical.join(OsStr::from_bytes(name.to_bytes()));
             let parent = dir.fd().expect("Dir::fd is infallible on Linux");
-            if let Some(frame) = self.enter(parent, name, child, &unlabeled, &mut out) {
+            if let Some(frame) = self.enter(parent, name, child, &mut walk, &mut out) {
                 stack.push(frame);
             }
         }
@@ -209,7 +247,7 @@ impl<'a> SehashScan<'a> {
         parent: BorrowedFd<'_>,
         name: &std::ffi::CStr,
         logical: PathBuf,
-        unlabeled: &HashSet<u64>,
+        walk: &mut WalkState,
         out: &mut Vec<SehashEntry>,
     ) -> Option<(Dir, PathBuf)> {
         let warn = |what: &str, e: &dyn std::fmt::Display| {
@@ -218,33 +256,35 @@ impl<'a> SehashScan<'a> {
         let (pinned, st) = pin(parent, name, &logical)
             .map_err(|e| warn("open", &e))
             .ok()?;
+        let dev = dev_of(&st);
         if FileType::from_raw_mode(st.st_mode) != FileType::Directory
-            || self.skipped(&logical, &st, unlabeled)
+            || self.skipped(&logical, dev, walk)
         {
             return None;
         }
         let fd = rustix::fs::openat(&pinned, ".", DIR_FLAGS, Mode::empty())
             .map_err(|e| warn("open directory", &e))
             .ok()?;
-        self.examine(fd.as_fd(), &logical, out);
+        self.examine(fd.as_fd(), dev, walk, &logical, out);
         let dir = Dir::new(fd).map_err(|e| warn("opendir", &e)).ok()?;
         Some((dir, logical))
     }
 
-    fn skipped(
-        &self,
-        logical: &std::path::Path,
-        st: &rustix::fs::Stat,
-        unlabeled: &HashSet<u64>,
-    ) -> bool {
-        #[allow(clippy::unnecessary_cast)] // c_ulong on 32-bit targets
-        let dev = st.st_dev as u64;
-        self.excludes.iter().any(|e| logical.starts_with(e)) || unlabeled.contains(&dev)
+    fn skipped(&self, logical: &std::path::Path, dev: u64, walk: &WalkState) -> bool {
+        self.excludes.iter().any(|e| logical.starts_with(e)) || walk.unlabeled.contains(&dev)
     }
 
-    /// Report `dir`'s xattr, if it has one, and remove it if asked.
-    fn examine(&self, dir: BorrowedFd<'_>, logical: &std::path::Path, out: &mut Vec<SehashEntry>) {
-        if RootFs::of(dir) == RootFs::Memory {
+    /// Report `dir`, on device `dev`, with its xattr if it has one, and
+    /// remove the xattr if asked.
+    fn examine(
+        &self,
+        dir: BorrowedFd<'_>,
+        dev: u64,
+        walk: &mut WalkState,
+        logical: &std::path::Path,
+        out: &mut Vec<SehashEntry>,
+    ) {
+        if walk.fs_kind(dev, dir) == RootFs::Memory {
             return;
         }
         // libselinux reads into a buffer of its digest's size and
