@@ -49,7 +49,7 @@ from more than one file, with a subset, or with a dropped spec.
 For each input file, `LabelFile` first looks for `<path>.bin.ra`:
 
 1. No archive: the load goes on as without rsguard's format, with the
-   newest of `<path>`, `<path>.bin` and `<path>.rctx` (see
+   newer of `<path>` and `<path>.bin` (see
    [differences.md](differences.md#file_contexts-loading)).
 2. An archive that can be used: its specs are used for that input.
    `<path>` is read to check the stamp but not parsed, and `<path>.bin`

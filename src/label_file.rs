@@ -3822,7 +3822,7 @@ impl Inputs {
 /// the policy, so on a system that keeps its policy under
 /// `/usr/lib/selinux` they need not share the base's directory. A base
 /// or overlay root is chosen when the file or one of its compiled forms
-/// (`.bin`, and rsguard's `.rctx` and `.bin.ra`) is readable; which form
+/// (`.bin`, and rsguard's `.bin.ra`) is readable; which form
 /// is loaded is then decided within that directory, so a compiled file
 /// in a later root never stands in for the text in an earlier one.
 ///
@@ -3840,7 +3840,7 @@ fn resolve_default_paths_and_subs(
     digest: &mut Digest,
 ) -> Result<Inputs> {
     /// The compiled forms that make a root hold a `file_contexts` input.
-    const COMPILED: &[&str] = &[".bin", ".rctx", ".bin.ra"];
+    const COMPILED: &[&str] = &[".bin", ".bin.ra"];
     let mut dist_subs = SubsTable::new();
     let mut subs = SubsTable::new();
     if paths.is_empty() {
@@ -4046,29 +4046,19 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(s)
 }
 
-/// The files [`open_file`] chooses among, in order: `path`, the
-/// libselinux-compiled `path.bin`, and `path.rctx`.
-///
-/// `.rctx` is a name only rsguard looks for, kept from earlier rsguard
-/// versions, which read it instead of `.bin`. Its content may be any
-/// format the loader accepts (text, v5 or v6), told apart by magic like
-/// the other two.
-fn file_candidates(path: &Path) -> [PathBuf; 3] {
-    [
-        path.to_path_buf(),
-        with_suffix(path, "bin"),
-        with_suffix(path, "rctx"),
-    ]
+/// The files [`open_file`] chooses among, in order: `path` and the
+/// compiled `path.bin`. Either may hold any format the loader accepts
+/// (text, v5 or v6), told apart by magic.
+fn file_candidates(path: &Path) -> [PathBuf; 2] {
+    [path.to_path_buf(), with_suffix(path, "bin")]
 }
 
 /// Open one of [`file_candidates`], picking the newest (or with
 /// `open_oldest`, the oldest) by `st_mtime` in seconds, as libselinux's
-/// `open_file` does for `path` and `path.bin`. libselinux keeps the
-/// first candidate found and replaces it when
-/// `open_oldest ^ (later_mtime >= kept_mtime)`, so on equal mtimes the
-/// newest pick is the last candidate (`.rctx`, else `.bin`) and the
-/// oldest pick is the text file. Without a `.rctx` the choice is
-/// libselinux's.
+/// `open_file` does. libselinux keeps the first candidate found and
+/// replaces it when `open_oldest ^ (later_mtime >= kept_mtime)`, so on
+/// equal mtimes the newest pick is `.bin` and the oldest pick is the
+/// text file.
 ///
 /// As in libselinux 3.12 (a4509834), only candidates this process can
 /// read take part, so a newer `.bin` it may not read does not hide the

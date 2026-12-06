@@ -84,37 +84,6 @@ fn the_newer_of_text_and_bin_is_read() {
     assert_eq!(reg_of(&fc), BIN_REG);
 }
 
-/// `.rctx`, the name earlier rsguard versions read, competes by mtime
-/// with the other two and wins a tie; its content is told apart by
-/// magic like any candidate.
-#[test]
-fn rctx_is_a_third_candidate() {
-    let dir = Dir::new("rctx");
-    let fc = dir.write("file_contexts", text_reg().as_bytes(), 1_000);
-    dir.write("file_contexts.bin", TYPED_KINDS_V6_BIN, 1_000);
-    let rctx_reg = "system_u:object_r:rctx_t:s0";
-    let rctx = format!("/test/reg\t--\t{rctx_reg}\n");
-    dir.write("file_contexts.rctx", rctx.as_bytes(), 1_000);
-    assert_eq!(reg_of(&fc), rctx_reg);
-
-    dir.write("file_contexts.bin", TYPED_KINDS_V6_BIN, 2_000);
-    assert_eq!(reg_of(&fc), BIN_REG);
-
-    // Alone, and in compiled form.
-    let dir = Dir::new("rctx_only");
-    let fc = dir.0.join("file_contexts");
-    dir.write("file_contexts.rctx", TYPED_KINDS_V6_BIN, 1_000);
-    assert_eq!(reg_of(&fc), BIN_REG);
-
-    // As an overlay.
-    let dir = Dir::new("rctx_local");
-    let fc = dir.write("file_contexts", b"/x\t<<none>>\n", 1_000);
-    dir.write("file_contexts.local.rctx", rctx.as_bytes(), 1_000);
-    let label = LabelFile::builder().path(&fc).build().expect("load");
-    let reg = label.lookup("/test/reg", 0o100000).expect("lookup");
-    assert_eq!(reg.raw(), rctx_reg);
-}
-
 #[test]
 fn a_bin_alone_is_read() {
     let dir = Dir::new("bin_only");
@@ -143,6 +112,35 @@ fn a_failed_candidate_leaves_nothing_behind() {
     assert_eq!(reg.raw(), BIN_REG);
     // typed_kinds has 8 specs; the text attempt added one before failing.
     assert_eq!(label.num_specs(), 8);
+}
+
+/// On equal mtimes the retry takes the text: the `.bin` is tried first
+/// and fails to parse.
+#[test]
+fn the_retry_takes_the_text_on_a_tie() {
+    let dir = Dir::new("retry_tie");
+    let fc = dir.write("file_contexts", text_reg().as_bytes(), 1_000);
+    let mut broken = TYPED_KINDS_V6_BIN.to_vec();
+    broken.truncate(broken.len() / 2);
+    dir.write("file_contexts.bin", &broken, 1_000);
+    assert_eq!(reg_of(&fc), TEXT_REG);
+}
+
+/// A candidate's format comes from its magic, not its name: a `.bin`
+/// that holds text is read as text, as a base and as an overlay.
+#[test]
+fn a_bin_holding_text_is_read_as_text() {
+    let dir = Dir::new("bin_text");
+    let fc = dir.0.join("file_contexts");
+    dir.write("file_contexts.bin", text_reg().as_bytes(), 1_000);
+    assert_eq!(reg_of(&fc), TEXT_REG);
+
+    let dir = Dir::new("local_bin_text");
+    let fc = dir.write("file_contexts", b"/x\t<<none>>\n", 1_000);
+    dir.write("file_contexts.local.bin", text_reg().as_bytes(), 1_000);
+    let label = LabelFile::builder().path(&fc).build().expect("load");
+    let reg = label.lookup("/test/reg", 0o100000).expect("lookup");
+    assert_eq!(reg.raw(), TEXT_REG);
 }
 
 #[test]

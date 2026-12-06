@@ -21,13 +21,12 @@ item applies on every target, Android included, unless it names one.
 
 - For each input, rsguard first tries its own compiled form,
   `<path>.bin.ra`, which libselinux never reads; see
-  [bin-ra.md](bin-ra.md). Without a usable one it chooses among
-  `<path>`, `<path>.bin` and `<path>.rctx`, a name earlier rsguard
-  versions read, as libselinux chooses between the first two: the
-  newest, and the oldest if the newest fails to parse.
+  [bin-ra.md](bin-ra.md). Without a usable one it chooses between
+  `<path>` and `<path>.bin` as libselinux does: the newer, and the
+  older if the newer fails to parse.
 - Only the candidates this process can read take part in that choice,
   so an unreadable newer `.bin` does not hide the text, as in 3.12.
-- When the newest candidate fails to parse and another one loads, the
+- When the newer candidate fails to parse and the older one loads, the
   failed attempt's specs are dropped; libselinux keeps them.
 - A compiled `file_contexts.bin` whose file kind byte is above 7 fails
   to load, as in 3.11.
