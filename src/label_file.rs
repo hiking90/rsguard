@@ -2181,11 +2181,49 @@ impl LabelFile {
         if self.validating {
             self.validate_bin_node(&mut root, path)?;
         }
-        // The binary file gives us a fully-formed spec tree. Graft
-        // it into the live tree, recompiling each regex through
-        // regex_compat so lookups exercise the same DFA path as
-        // text-loaded specs.
+        self.drop_unsupported_bin_regexes(&mut root, path)?;
+        // The binary file gives us a fully-formed spec tree. Graft it
+        // into the live tree; each regex is compiled from its pattern
+        // on first lookup, as for text-loaded specs.
         self.graft_binary_root(&root, inputno)?;
+        Ok(())
+    }
+
+    /// Drop the regex specs of `node` and its descendants that use a
+    /// PCRE2-only feature, as [`insert_spec`](Self::insert_spec) does
+    /// for text: each is counted in `dropped_specs`, and a validating
+    /// load fails.
+    fn drop_unsupported_bin_regexes(
+        &mut self,
+        node: &mut crate::fcontext_bin::BinNode,
+        path: &Path,
+    ) -> Result<()> {
+        let mut rejected = None;
+        node.regex_specs.retain(|spec| {
+            match regex_compat::compat_translate(&spec.regex_str, path, spec.lineno as usize) {
+                Ok(_) => true,
+                Err(e) => {
+                    log::warn!(
+                        "process_binary: regex_compat rejected {:?} in {}: {} \
+                         (spec dropped — files matching this pattern will not be labeled)",
+                        spec.regex_str,
+                        path.display(),
+                        e,
+                    );
+                    rejected.get_or_insert(e);
+                    self.dropped_specs += 1;
+                    false
+                }
+            }
+        });
+        if rejected.is_some() && self.validating {
+            return Err(Error::invalid_data(
+                "process_binary: regex_compat rejected pattern in validating mode",
+            ));
+        }
+        for child in &mut node.children {
+            self.drop_unsupported_bin_regexes(child, path)?;
+        }
         Ok(())
     }
 
@@ -4820,6 +4858,11 @@ mod tests {
     /// Hand-crafted v6 binary buffer matching the `fcontext_bin`
     /// test fixture. Two specs: literal `/etc/passwd` and regex `/bin/.*`.
     fn synth_v6_bin() -> Vec<u8> {
+        synth_v6_bin_with_regex(b"/bin/.*\0")
+    }
+
+    /// [`synth_v6_bin`] with another NUL-terminated regex pattern.
+    fn synth_v6_bin_with_regex(rg: &[u8]) -> Vec<u8> {
         const MAGIC: u32 = 0xf97c_ff8a;
         let mut buf = Vec::new();
         buf.extend_from_slice(&MAGIC.to_be_bytes());
@@ -4857,7 +4900,6 @@ mod tests {
         buf.extend_from_slice(&1u32.to_be_bytes());
         buf.extend_from_slice(&2u32.to_be_bytes()); // ctx_id
         buf.extend_from_slice(&42u32.to_be_bytes()); // lineno
-        let rg = b"/bin/.*\0";
         buf.extend_from_slice(&(rg.len() as u16).to_be_bytes());
         buf.extend_from_slice(rg);
         buf.extend_from_slice(&5u16.to_be_bytes()); // prefix_len
@@ -4889,6 +4931,28 @@ mod tests {
         let rec = lf.lookup("/bin/bash", 0).expect("regex hit");
         assert_eq!(rec.raw(), "system_u:object_r:bin_t:s0");
         assert!(!rec.is_literal);
+    }
+
+    /// A v6 regex that uses a PCRE2-only feature is dropped and counted
+    /// as in a text load, rather than failing every lookup that reaches
+    /// it with `EINVAL`; a validating load fails.
+    #[test]
+    fn binary_drops_a_pcre2_only_regex() {
+        let bin = synth_v6_bin_with_regex(b"/bin/(?=b).*\0");
+        let mut lf = empty_label(false);
+        lf.process_binary(&bin, Path::new("<bin>"), 0)
+            .expect("process_binary");
+        assert_eq!(lf.num_specs(), 1);
+        assert_eq!(lf.stats().dropped_specs, 1);
+        let err = lf.lookup("/bin/bash", 0).expect_err("no spec left");
+        assert_eq!(err.errno(), Some(rustix::io::Errno::NOENT));
+
+        let mut root = crate::fcontext_bin::parse(&bin).expect("parse");
+        let mut lf = empty_label(false);
+        lf.validating = true;
+        assert!(lf
+            .drop_unsupported_bin_regexes(&mut root, Path::new("<bin>"))
+            .is_err());
     }
 
     #[test]
