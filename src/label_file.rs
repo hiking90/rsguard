@@ -300,6 +300,8 @@ struct RegexSpec {
     prefix_len: usize,
     inputno: usize,
     file_kind: FileKind,
+    /// See [`Self::flat_v3_7`].
+    flat_v3_7: OnceLock<FlatMeta>,
 }
 
 impl RegexSpec {
@@ -393,6 +395,12 @@ impl RegexSpec {
             .as_ref()
     }
 
+    /// [`FlatMeta`] of `regex_str`, read on first use and kept, as 3.7
+    /// keeps it from load; only the Android order reads it.
+    fn flat_v3_7(&self) -> FlatMeta {
+        *self.flat_v3_7.get_or_init(|| FlatMeta::of(&self.regex_str))
+    }
+
     /// Run an anchored fullmatch against `key`: whether the path matches
     /// this regex, or [`MatchError`] when the DFA cannot be built or
     /// gives up.
@@ -468,11 +476,19 @@ struct LiteralSpec {
     lineno: usize,
     inputno: usize,
     file_kind: FileKind,
+    /// See [`Self::flat_v3_7`].
+    flat_v3_7: OnceLock<FlatMeta>,
 }
 
 impl LiteralSpec {
     fn matches(&self, key: &[u8]) -> bool {
         self.literal_match.as_bytes() == key
+    }
+
+    /// [`FlatMeta`] of `regex_str`, read on first use and kept, as 3.7
+    /// keeps it from load; only the Android order reads it.
+    fn flat_v3_7(&self) -> FlatMeta {
+        *self.flat_v3_7.get_or_init(|| FlatMeta::of(&self.regex_str))
     }
 }
 
@@ -509,6 +525,13 @@ impl<'a> Hit<'a> {
         match self {
             Hit::Literal(s) => &s.regex_str,
             Hit::Regex(s) => &s.regex_str,
+        }
+    }
+
+    fn flat_v3_7(self) -> FlatMeta {
+        match self {
+            Hit::Literal(s) => s.flat_v3_7(),
+            Hit::Regex(s) => s.flat_v3_7(),
         }
     }
 }
@@ -1815,6 +1838,7 @@ impl LabelFile {
                     lineno: lit.lineno as usize,
                     inputno: inputno as usize,
                     file_kind: FileKind::try_from(lit.file_kind)?,
+                    flat_v3_7: OnceLock::new(),
                 });
                 self.num_specs += 1;
             }
@@ -1836,6 +1860,7 @@ impl LabelFile {
                     file_kind: FileKind::try_from(rx.file_kind)?,
                     inputno: inputno as usize,
                     lineno: rx.lineno as usize,
+                    flat_v3_7: OnceLock::new(),
                 });
                 self.num_specs += 1;
             }
@@ -1971,6 +1996,7 @@ impl LabelFile {
                 regex: OnceLock::new(),
                 dfa_bytes: None,
                 dfa_kind: BinRaEncoding::default(),
+                flat_v3_7: OnceLock::new(),
             });
 
             self.num_specs += 1;
@@ -2013,6 +2039,7 @@ impl LabelFile {
                 lineno,
                 file_kind,
                 inputno: inputno as usize,
+                flat_v3_7: OnceLock::new(),
             });
 
             self.num_specs += 1;
@@ -2266,6 +2293,7 @@ impl LabelFile {
                 lineno: 0,
                 inputno: inputno as usize,
                 file_kind: FileKind::try_from(lit.file_kind)?,
+                flat_v3_7: OnceLock::new(),
             });
             *num_specs += 1;
         }
@@ -2517,13 +2545,10 @@ impl LabelFile {
         // and the fixed prefix is the raw pattern up to the first one.
         let (prefix_len, is_literal) = match order {
             LookupOrder::Tree => (hit.prefix_len(), matches!(hit, Hit::Literal(_))),
-            LookupOrder::Array => {
-                let regex = hit.regex_str();
-                match flat_meta_prefix(regex) {
-                    Some(len) => (len, false),
-                    None => (regex.len(), true),
-                }
-            }
+            LookupOrder::Array => match hit.flat_v3_7().meta_prefix {
+                Some(len) => (len as usize, false),
+                None => (hit.regex_str().len(), true),
+            },
         };
         Ok(LookupRecord::new(
             crate::SecurityContext::from_raw(hit.ctx_raw()),
@@ -2673,11 +2698,12 @@ impl LabelFile {
     ) -> std::result::Result<Option<Hit<'a>>, MatchError> {
         /// Where a spec sits in 3.7's array: later is tried first.
         type Rank = (bool, usize, usize, usize);
-        let rank = |regex: &str, inputno: usize, lineno: usize, visited: usize| -> Rank {
-            (flat_meta_prefix(regex).is_none(), inputno, lineno, visited)
+        let rank = |flat: FlatMeta, inputno: usize, lineno: usize, visited: usize| -> Rank {
+            (flat.meta_prefix.is_none(), inputno, lineno, visited)
         };
         let key_stem = key_stem_v3_7(key);
-        let tried = |regex: &str| stem_v3_7(regex).is_none_or(|s| key_stem == Some(s));
+        let tried =
+            |flat: FlatMeta, regex: &str| flat.stem(regex).is_none_or(|s| key_stem == Some(s));
         let stemless = self.stemless_nodes_v3_7();
         let mut on_path: Vec<*const SpecNode> = Vec::new();
         let mut visited = 0usize;
@@ -2686,8 +2712,12 @@ impl LabelFile {
         let mut visit = |node: &'a SpecNode| {
             for spec in &node.literal_specs {
                 visited += 1;
-                if spec.file_kind.covers(wanted) && spec.matches(key) && tried(&spec.regex_str) {
-                    let r = rank(&spec.regex_str, spec.inputno, spec.lineno, visited);
+                if !spec.file_kind.covers(wanted) || !spec.matches(key) {
+                    continue;
+                }
+                let flat = spec.flat_v3_7();
+                if tried(flat, &spec.regex_str) {
+                    let r = rank(flat, spec.inputno, spec.lineno, visited);
                     if best.as_ref().is_none_or(|(b, _)| r > *b) {
                         best = Some((r, Hit::Literal(spec)));
                     }
@@ -2695,12 +2725,13 @@ impl LabelFile {
             }
             for spec in &node.regex_specs {
                 visited += 1;
-                if !spec.file_kind.covers(wanted) || !tried(&spec.regex_str) {
+                let flat = spec.flat_v3_7();
+                if !spec.file_kind.covers(wanted) || !tried(flat, &spec.regex_str) {
                     continue;
                 }
                 // 3.7 answers before a spec that comes earlier than the
                 // best match so far, so it need not be matched.
-                let r = rank(&spec.regex_str, spec.inputno, spec.lineno, visited);
+                let r = rank(flat, spec.inputno, spec.lineno, visited);
                 if best.as_ref().is_some_and(|(b, _)| r < *b) {
                     continue;
                 }
@@ -3017,9 +3048,9 @@ impl LabelFile {
         fn walk(node: &SpecNode, path: &mut Vec<usize>, out: &mut Vec<Vec<usize>>) {
             for (i, child) in node.children.iter().enumerate() {
                 path.push(i);
-                let literals = child.literal_specs.iter().map(|s| &*s.regex_str);
-                let regexes = child.regex_specs.iter().map(|s| &*s.regex_str);
-                if literals.chain(regexes).any(|r| stem_v3_7(r).is_none()) {
+                let literals = child.literal_specs.iter().map(LiteralSpec::flat_v3_7);
+                let regexes = child.regex_specs.iter().map(RegexSpec::flat_v3_7);
+                if literals.chain(regexes).any(|f| f.stem_len.is_none()) {
                     out.push(path.clone());
                 }
                 walk(child, path, out);
@@ -3035,7 +3066,7 @@ impl LabelFile {
 
     /// Every spec in the order of libselinux 3.7's spec array after
     /// `sort_specs`: the specs with a metacharacter
-    /// ([`flat_has_meta_chars`]) in load order, then the others in load
+    /// ([`flat_meta_prefix`]) in load order, then the others in load
     /// order. Load order is input number, then line number. Computed
     /// once; the tree does not change after loading.
     fn flat_spec_order(&self) -> &[FlatSpecRef] {
@@ -3043,7 +3074,7 @@ impl LabelFile {
             let mut keyed = Vec::with_capacity(self.num_specs);
             for (n, node) in self.nodes_preorder().into_iter().enumerate() {
                 for (i, lit) in node.literal_specs.iter().enumerate() {
-                    let exact = !flat_has_meta_chars(&lit.regex_str);
+                    let exact = lit.flat_v3_7().meta_prefix.is_none();
                     keyed.push((
                         (exact, lit.inputno, lit.lineno),
                         FlatSpecRef {
@@ -3054,7 +3085,7 @@ impl LabelFile {
                     ));
                 }
                 for (i, rx) in node.regex_specs.iter().enumerate() {
-                    let exact = !flat_has_meta_chars(&rx.regex_str);
+                    let exact = rx.flat_v3_7().meta_prefix.is_none();
                     keyed.push((
                         (exact, rx.inputno, rx.lineno),
                         FlatSpecRef {
@@ -3191,11 +3222,6 @@ fn flat_meta_prefix(regex: &str) -> Option<usize> {
     None
 }
 
-/// Whether [`flat_meta_prefix`] finds a metacharacter.
-fn flat_has_meta_chars(regex: &str) -> bool {
-    flat_meta_prefix(regex).is_some()
-}
-
 /// libselinux 3.7's stem of a spec (`get_stem_from_spec`): `regex` up to
 /// the first `/` after its first byte, if no byte before it is one of
 /// `. ^ $ ? * + | [ ( {`. Escapes are not read: `/a\.b/` has no stem
@@ -3205,6 +3231,32 @@ fn stem_v3_7(regex: &str) -> Option<&[u8]> {
     let end = 1 + bytes.get(1..)?.iter().position(|&b| b == b'/')?;
     let stem = &bytes[..end];
     (!stem.iter().any(|b| b".^$?*+|[({".contains(b))).then_some(stem)
+}
+
+/// What libselinux 3.7 reads of a spec's pattern at load and keeps in
+/// the spec (`spec_hasMetaChars`, `find_stem_from_spec`), for the
+/// lookup and order Android follows. Lengths are byte offsets into
+/// `regex_str`.
+#[derive(Clone, Copy)]
+struct FlatMeta {
+    /// [`flat_meta_prefix`] of the pattern.
+    meta_prefix: Option<u32>,
+    /// The length of [`stem_v3_7`] of the pattern.
+    stem_len: Option<u32>,
+}
+
+impl FlatMeta {
+    fn of(regex: &str) -> Self {
+        Self {
+            meta_prefix: flat_meta_prefix(regex).map(|n| n as u32),
+            stem_len: stem_v3_7(regex).map(|s| s.len() as u32),
+        }
+    }
+
+    /// The stem of `regex`, the pattern this was read from.
+    fn stem(self, regex: &str) -> Option<&[u8]> {
+        self.stem_len.map(|n| &regex.as_bytes()[..n as usize])
+    }
 }
 
 /// libselinux 3.7's stem of a key (`get_stem_from_file_name`): `key` up
@@ -5406,14 +5458,22 @@ mod tests {
 
     #[test]
     fn flat_meta_chars_follow_libselinux_3_7() {
-        assert!(flat_has_meta_chars("/a/.*"));
-        assert!(flat_has_meta_chars("/a(/b)?"));
-        assert!(!flat_has_meta_chars("/a/b"));
-        assert!(!flat_has_meta_chars("/a/b\\.c"));
-        assert!(!flat_has_meta_chars("/a]b)c}"));
-        assert!(!flat_has_meta_chars("/a\\"));
+        let meta = |regex| flat_meta_prefix(regex).is_some();
+        assert!(meta("/a/.*"));
+        assert!(meta("/a(/b)?"));
+        assert!(!meta("/a/b"));
+        assert!(!meta("/a/b\\.c"));
+        assert!(!meta("/a]b)c}"));
+        assert!(!meta("/a\\"));
         assert_eq!(flat_meta_prefix("/a\\.b.*"), Some(5));
         assert_eq!(flat_meta_prefix("(/a)?"), Some(0));
+
+        // What a spec keeps is what the functions give.
+        for regex in ["/a\\.b/c.*", "/a\\-b/c", "/ab", "/a(/b)?", "/x/y/z"] {
+            let flat = FlatMeta::of(regex);
+            assert_eq!(flat.meta_prefix, flat_meta_prefix(regex).map(|n| n as u32));
+            assert_eq!(flat.stem(regex), stem_v3_7(regex), "{regex}");
+        }
     }
 
     #[test]
