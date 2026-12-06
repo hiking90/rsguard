@@ -732,3 +732,46 @@ fn compile_output_follows_symlinks_and_refuses_non_regular_files() {
 
     std::fs::remove_dir_all(&dir).expect("clean up");
 }
+
+/// `to_bin_ra` refuses a store that is not exactly one file's specs,
+/// because the archive would stand in for that file with other specs.
+#[test]
+fn to_bin_ra_refuses_a_store_that_is_not_one_whole_file() {
+    let text = b"/a/x\tsystem_u:object_r:x_t:s0\n/b/y\tsystem_u:object_r:y_t:s0\n";
+
+    let whole = LabelFile::builder()
+        .build_from_bytes(text)
+        .expect("load whole file");
+    whole.to_bin_ra(text).expect("one whole file compiles");
+
+    let subset = LabelFile::builder()
+        .subset("/a")
+        .build_from_bytes(text)
+        .expect("load subset");
+    assert!(subset.to_bin_ra(text).is_err(), "a subset is refused");
+
+    let dropped = b"/a/x\tsystem_u:object_r:x_t:s0\n/a/(?=y).*\tsystem_u:object_r:y_t:s0\n";
+    let lossy = LabelFile::builder()
+        .build_from_bytes(dropped)
+        .expect("load with a dropped spec");
+    assert_eq!(lossy.stats().dropped_specs, 1);
+    assert!(
+        lossy.to_bin_ra(dropped).is_err(),
+        "a dropped spec is refused"
+    );
+
+    let first = tmp_path("fc-first");
+    let second = tmp_path("fc-second");
+    std::fs::write(&first, &text[..30]).expect("write first");
+    std::fs::write(&second, &text[30..]).expect("write second");
+    let two = LabelFile::builder()
+        .paths([&first, &second])
+        .base_only(true)
+        .build()
+        .expect("load two files");
+    assert_eq!(two.num_specs(), 2);
+    assert!(two.to_bin_ra(text).is_err(), "two inputs are refused");
+    for p in [first, second] {
+        std::fs::remove_file(p).expect("clean up");
+    }
+}

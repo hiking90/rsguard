@@ -584,6 +584,11 @@ pub struct LabelFile {
     /// detect silent loss of policy.
     dropped_specs: usize,
 
+    /// Whether the load kept only the specs of one subset
+    /// ([`LabelFileBuilder::subset`]), so the tree is not the whole of
+    /// its input.
+    subset: bool,
+
     validating: bool,
     /// The check of [`LabelFileBuilder::validate_with`]; `None` checks
     /// with the kernel. Dropped when `load` returns.
@@ -704,8 +709,31 @@ impl LabelFile {
     /// `source_text` is the raw `file_contexts` source whose sha256
     /// should be stamped into the archive header. Mismatch with the
     /// live text at load time triggers a fallback to text.
+    ///
+    /// The archive stands in for `source_text` alone, so the store must
+    /// hold exactly that file's specs: load it with
+    /// [`LabelFileBuilder::build_from_bytes`] or
+    /// [`build_from_bytes_named`](LabelFileBuilder::build_from_bytes_named),
+    /// as `rsfcontext_compile` does. This fails when the store holds the
+    /// specs of more than one input (a second path or an overlay), was
+    /// loaded with a [`subset`](LabelFileBuilder::subset), dropped a spec
+    /// at load ([`LabelStats::dropped_specs`]), or has a regex whose DFA
+    /// cannot be built.
     pub fn to_bin_ra_with(&self, source_text: &[u8], encoding: BinRaEncoding) -> Result<Vec<u8>> {
         use crate::fcontext_bin_ra::{ra_version, sha256_of, write, DfaKind, RaArchive};
+
+        if self.subset {
+            return Err(Error::invalid_data(
+                "to_bin_ra: the store was loaded with a subset, not the whole file",
+            ));
+        }
+        if self.dropped_specs > 0 {
+            log::error!(
+                "to_bin_ra: {} spec(s) were dropped at load, and an archive would leave them out",
+                self.dropped_specs
+            );
+            return Err(Error::invalid_data("to_bin_ra: specs were dropped at load"));
+        }
 
         // Walk the spec tree pre-order so that every child node lands
         // in the flat `nodes: Vec<_>` after its parent. A small
@@ -759,6 +787,19 @@ fn emit_node<'a>(
     encoding: BinRaEncoding,
 ) -> Result<()> {
     use crate::fcontext_bin_ra::{RaLiteralSpec, RaNode, RaRegexSpec};
+
+    // An archive has no input numbers: its specs all take the number of
+    // the input it is loaded for, so another input's specs would lose
+    // their precedence over the base.
+    let inputs = node.literal_specs.iter().map(|s| s.inputno);
+    if inputs
+        .chain(node.regex_specs.iter().map(|s| s.inputno))
+        .any(|n| n != 0)
+    {
+        return Err(Error::invalid_data(
+            "to_bin_ra: the store holds the specs of more than one input",
+        ));
+    }
 
     let mut lit_specs = Vec::with_capacity(node.literal_specs.len());
     for lit in &node.literal_specs {
@@ -1273,6 +1314,7 @@ impl LabelFile {
             root: SpecNode::default(),
             num_specs: 0,
             dropped_specs: 0,
+            subset: false,
             validating: validation.is_some(),
             validator: validation.flatten(),
             validated_contexts: HashMap::new(),
@@ -1303,6 +1345,7 @@ impl LabelFile {
         validation: Option<Option<Validator>>,
     ) -> Result<Self> {
         let mut thiz = Self::empty(Vec::new(), SubsTable::new(), SubsTable::new(), validation);
+        thiz.subset = subset.is_some();
         thiz.parse_buffer(data, subset.as_deref(), name, 0)?;
         if thiz.validating {
             thiz.check_no_duplicate_specs(true, |_| name)?;
@@ -1338,6 +1381,7 @@ impl LabelFile {
         // `paths` moves onto `thiz` at the end; nothing reads
         // `thiz.paths` while loading.
         let mut thiz = Self::empty(Vec::new(), dist_subs, subs, validation);
+        thiz.subset = prefix.is_some();
 
         // Base files, inputno 0..n in the given order, as libselinux
         // 3.12's `init` (one pass per SELABEL_OPT_PATH). Duplicates are
