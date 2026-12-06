@@ -560,7 +560,8 @@ fn mapping_lock() -> &'static RwLock<Option<MappingTable>> {
 /// each entry determines the user-side id. Names are looked up against
 /// the running policy via the selinuxfs class directory.
 ///
-/// Pass an empty slice to reset to identity mapping.
+/// An empty slice is refused; [`reset_class_mapping`] goes back to the
+/// identity mapping.
 pub fn set_class_mapping(map: &[(&str, &[&str])]) -> Result<()> {
     if map.is_empty() {
         return Err(Error::invalid_data(

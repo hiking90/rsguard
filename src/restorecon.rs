@@ -162,8 +162,8 @@ pub enum SehashInput {
     /// the flat spec array that partially matches the directory, last
     /// first, with the file kind as a 32-bit `mode_t`. The scan stops
     /// at the first `<<none>>` spec. The array order is rebuilt from
-    /// the input and line numbers of text and v5 `.bin` files; v6
-    /// `.bin` and `.bin.ra` files do not record it.
+    /// the input and line numbers of text, v5 `.bin` and `.bin.ra`
+    /// files; v6 `.bin` files do not record it.
     ///
     /// `mode_t` is 32 bits with glibc and on 64-bit Android. Android
     /// 10 hashes 32 bits on any ABI (`uint32_t`). 3.0 and 3.1 keep a

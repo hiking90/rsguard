@@ -584,6 +584,11 @@ pub struct LabelFile {
     /// detect silent loss of policy.
     dropped_specs: usize,
 
+    /// Whether the load kept only the specs of one subset
+    /// ([`LabelFileBuilder::subset`]), so the tree is not the whole of
+    /// its input.
+    subset: bool,
+
     validating: bool,
     /// The check of [`LabelFileBuilder::validate_with`]; `None` checks
     /// with the kernel. Dropped when `load` returns.
@@ -704,8 +709,31 @@ impl LabelFile {
     /// `source_text` is the raw `file_contexts` source whose sha256
     /// should be stamped into the archive header. Mismatch with the
     /// live text at load time triggers a fallback to text.
+    ///
+    /// The archive stands in for `source_text` alone, so the store must
+    /// hold exactly that file's specs: load it with
+    /// [`LabelFileBuilder::build_from_bytes`] or
+    /// [`build_from_bytes_named`](LabelFileBuilder::build_from_bytes_named),
+    /// as `rsfcontext_compile` does. This fails when the store holds the
+    /// specs of more than one input (a second path or an overlay), was
+    /// loaded with a [`subset`](LabelFileBuilder::subset), dropped a spec
+    /// at load ([`LabelStats::dropped_specs`]), or has a regex whose DFA
+    /// cannot be built.
     pub fn to_bin_ra_with(&self, source_text: &[u8], encoding: BinRaEncoding) -> Result<Vec<u8>> {
         use crate::fcontext_bin_ra::{ra_version, sha256_of, write, DfaKind, RaArchive};
+
+        if self.subset {
+            return Err(Error::invalid_data(
+                "to_bin_ra: the store was loaded with a subset, not the whole file",
+            ));
+        }
+        if self.dropped_specs > 0 {
+            log::error!(
+                "to_bin_ra: {} spec(s) were dropped at load, and an archive would leave them out",
+                self.dropped_specs
+            );
+            return Err(Error::invalid_data("to_bin_ra: specs were dropped at load"));
+        }
 
         // Walk the spec tree pre-order so that every child node lands
         // in the flat `nodes: Vec<_>` after its parent. A small
@@ -760,11 +788,25 @@ fn emit_node<'a>(
 ) -> Result<()> {
     use crate::fcontext_bin_ra::{RaLiteralSpec, RaNode, RaRegexSpec};
 
+    // An archive has no input numbers: its specs all take the number of
+    // the input it is loaded for, so another input's specs would lose
+    // their precedence over the base.
+    let inputs = node.literal_specs.iter().map(|s| s.inputno);
+    if inputs
+        .chain(node.regex_specs.iter().map(|s| s.inputno))
+        .any(|n| n != 0)
+    {
+        return Err(Error::invalid_data(
+            "to_bin_ra: the store holds the specs of more than one input",
+        ));
+    }
+
     let mut lit_specs = Vec::with_capacity(node.literal_specs.len());
     for lit in &node.literal_specs {
         intern_ctx(&lit.lookup_rec.ctx_raw, sidtab, sidtab_lookup);
         lit_specs.push(RaLiteralSpec {
             ctx_raw: lit.lookup_rec.ctx_raw.clone(),
+            lineno: lit.lineno as u32,
             regex_str: lit.regex_str.clone(),
             literal_match: lit.literal_match.clone(),
             file_kind: u8::from(lit.file_kind),
@@ -1273,6 +1315,7 @@ impl LabelFile {
             root: SpecNode::default(),
             num_specs: 0,
             dropped_specs: 0,
+            subset: false,
             validating: validation.is_some(),
             validator: validation.flatten(),
             validated_contexts: HashMap::new(),
@@ -1303,6 +1346,7 @@ impl LabelFile {
         validation: Option<Option<Validator>>,
     ) -> Result<Self> {
         let mut thiz = Self::empty(Vec::new(), SubsTable::new(), SubsTable::new(), validation);
+        thiz.subset = subset.is_some();
         thiz.parse_buffer(data, subset.as_deref(), name, 0)?;
         if thiz.validating {
             thiz.check_no_duplicate_specs(true, |_| name)?;
@@ -1338,6 +1382,7 @@ impl LabelFile {
         // `paths` moves onto `thiz` at the end; nothing reads
         // `thiz.paths` while loading.
         let mut thiz = Self::empty(Vec::new(), dist_subs, subs, validation);
+        thiz.subset = prefix.is_some();
 
         // Base files, inputno 0..n in the given order, as libselinux
         // 3.12's `init` (one pass per SELABEL_OPT_PATH). Duplicates are
@@ -1411,7 +1456,7 @@ impl LabelFile {
         // Try `.bin.ra` first — rsguard's pure-Rust compiled cache.
         // Success here lets us skip both the libselinux `.bin` reader
         // and the text parse + regex compile pass.
-        match self.try_load_bin_ra(path, digest, inputno)? {
+        match self.try_load_bin_ra(path, prefix, digest, inputno)? {
             BinRaLoad::Loaded => return Ok(()),
             BinRaLoad::Absent => { /* not present; fall through */ }
             BinRaLoad::Unusable(e) => {
@@ -1527,6 +1572,7 @@ impl LabelFile {
     fn try_load_bin_ra(
         &mut self,
         path: &Path,
+        prefix: Option<&str>,
         digest: &mut Digest,
         inputno: u8,
     ) -> Result<BinRaLoad> {
@@ -1536,6 +1582,8 @@ impl LabelFile {
         if !candidate.exists() {
             return Ok(BinRaLoad::Absent);
         }
+        // A subset the text load refuses fails the archive load too.
+        check_subset(prefix)?;
         // Compute the sibling text source's sha256 (if the text file
         // is missing, skip the stamp check — the archive might be the
         // *only* source).
@@ -1594,10 +1642,24 @@ impl LabelFile {
         // comment above for the full invariant.
         self.mmap_regions.push(mmap);
 
+        // The nodes the subset keeps, decided once for the check and the
+        // graft below.
+        let keep = match subset_keep(&archive.nodes, prefix) {
+            Ok(keep) => keep,
+            Err(e) => {
+                // Drop the archive's borrows before the mapping.
+                drop(archive);
+                self.mmap_regions.pop();
+                return Ok(BinRaLoad::Unusable(e));
+            }
+        };
+
         // Validate before grafting so a rejected archive adds no specs
-        // to the tree. The archive records no line numbers.
+        // to the tree. Each distinct context is checked once, and the
+        // message names the archive but no line. A spec the subset
+        // leaves out is not checked, as in a text load.
         if self.validating {
-            for node in &mut archive.nodes {
+            for (node, _) in archive.nodes.iter_mut().zip(&keep).filter(|(_, &k)| k) {
                 let contexts = node
                     .literal_specs
                     .iter_mut()
@@ -1618,7 +1680,7 @@ impl LabelFile {
         }
 
         let num_specs = self.num_specs;
-        match self.graft_bin_ra(archive, inputno) {
+        match self.graft_bin_ra(archive, &keep, inputno) {
             Ok(()) => {
                 // Mix the .bin.ra bytes into the load digest only once
                 // grafted, so a downstream restorecon partial-match
@@ -1651,9 +1713,12 @@ impl LabelFile {
     /// Graft an [`crate::fcontext_bin_ra::RaArchive`] into the live
     /// spec tree. Walks `archive.nodes` in pre-order (writer
     /// guarantees parent appears before child).
+    ///
+    /// Only the nodes `keep` marks ([`subset_keep`]) are grafted.
     fn graft_bin_ra(
         &mut self,
         archive: crate::fcontext_bin_ra::RaArchive,
+        keep: &[bool],
         inputno: u8,
     ) -> Result<()> {
         use crate::fcontext_bin_ra::DfaKind;
@@ -1663,7 +1728,9 @@ impl LabelFile {
             DfaKind::Sparse => DfaBytesKind::Sparse,
         };
 
-        let mut live_paths: Vec<Vec<usize>> = Vec::with_capacity(archive.nodes.len());
+        // The live path of each archive node, `None` for one the subset
+        // leaves out.
+        let mut live_paths: Vec<Option<Vec<usize>>> = Vec::with_capacity(archive.nodes.len());
 
         for (i, node) in archive.nodes.into_iter().enumerate() {
             let crate::fcontext_bin_ra::RaNode {
@@ -1673,15 +1740,22 @@ impl LabelFile {
                 regex_specs,
             } = node;
 
+            if !keep.get(i).copied().unwrap_or(false) {
+                live_paths.push(None);
+                continue;
+            }
+            // A kept node's parent is kept too (see `subset_keep`).
             let parent_path = match parent {
                 None => Vec::new(),
                 Some(p) => live_paths
                     .get(p as usize)
                     .cloned()
+                    .flatten()
                     .ok_or_else(|| Error::invalid_data("bin_ra: dangling parent"))?,
             };
+            let is_root = i == 0 && parent.is_none();
 
-            let live_path = if i == 0 && parent.is_none() {
+            let live_path = if is_root {
                 Vec::new()
             } else {
                 let mut cursor = &mut self.root;
@@ -1712,14 +1786,14 @@ impl LabelFile {
             for lit in literal_specs {
                 let lookup_rec = SelabelLookupRec {
                     ctx_raw: lit.ctx_raw,
-                    lineno: 0,
+                    lineno: lit.lineno as usize,
                     ..Default::default()
                 };
                 let prefix_len = lit.literal_match.len();
                 live.literal_specs.push(LiteralSpec {
                     regex_str: lit.regex_str,
                     literal_match: lit.literal_match,
-                    lineno: 0,
+                    lineno: lit.lineno as usize,
                     prefix_len,
                     inputno: inputno as usize,
                     file_kind: FileKind::try_from(lit.file_kind)?,
@@ -1754,7 +1828,7 @@ impl LabelFile {
                 self.num_specs += 1;
             }
 
-            live_paths.push(live_path);
+            live_paths.push(Some(live_path));
         }
         Ok(())
     }
@@ -1766,15 +1840,7 @@ impl LabelFile {
         path: &Path,
         inputno: u8,
     ) -> Result<()> {
-        if let Some(prefix) = prefix {
-            if !prefix.starts_with('/')
-                || prefix.len() < 2
-                || prefix.get(1..).unwrap_or_default().contains('/')
-            {
-                log::error!("process_text: invalid prefix: {}", prefix);
-                return Err(Error::invalid_data("process_text: invalid prefix."));
-            }
-        }
+        check_subset(prefix)?;
 
         for (idx, line) in buf.split(|&b| b == b'\n').enumerate() {
             let lineno = idx + 1; // 1-based for diagnostics
@@ -2173,6 +2239,9 @@ impl LabelFile {
     fn process_binary(&mut self, buf: &[u8], path: &Path, inputno: u8) -> Result<()> {
         log::debug!("process_binary: loading {}", path.display());
         let mut root = crate::fcontext_bin::parse(buf)?;
+        // Drop PCRE2-only regexes first, so, as in a text load, a
+        // validating load fails on them before checking their contexts.
+        self.drop_unsupported_bin_regexes(&mut root, path)?;
         // Validate before grafting so a rejected file adds no specs to
         // the tree. libselinux checks each entry of the v6 context
         // array once (`load_mmap_ctxarray`); `validate_context`
@@ -2181,11 +2250,74 @@ impl LabelFile {
         if self.validating {
             self.validate_bin_node(&mut root, path)?;
         }
-        // The binary file gives us a fully-formed spec tree. Graft
-        // it into the live tree, recompiling each regex through
-        // regex_compat so lookups exercise the same DFA path as
-        // text-loaded specs.
+        // The binary file gives us a fully-formed spec tree. Graft it
+        // into the live tree; each regex is compiled from its pattern
+        // on first lookup, as for text-loaded specs, except that a
+        // validating load compiles them all now and fails on one that
+        // does not compile, as a validating text load does.
         self.graft_binary_root(&root, inputno)?;
+        if self.validating {
+            Self::compile_input_regexes(&self.root, inputno)?;
+        }
+        Ok(())
+    }
+
+    /// Build the DFA of every regex spec of input `inputno` under
+    /// `node`, failing on the first that cannot be built.
+    fn compile_input_regexes(node: &SpecNode, inputno: u8) -> Result<()> {
+        for spec in &node.regex_specs {
+            if spec.inputno == inputno as usize {
+                spec.regex().map_err(|e| {
+                    log::error!(
+                        "process_binary: regex compilation failed for {}: {}",
+                        spec.regex_str,
+                        e
+                    );
+                    Error::invalid_data("process_binary: regex compilation failed.")
+                })?;
+            }
+        }
+        for child in &node.children {
+            Self::compile_input_regexes(child, inputno)?;
+        }
+        Ok(())
+    }
+
+    /// Drop the regex specs of `node` and its descendants that use a
+    /// PCRE2-only feature, as [`insert_spec`](Self::insert_spec) does
+    /// for text: each is counted in `dropped_specs`, and a validating
+    /// load fails.
+    fn drop_unsupported_bin_regexes(
+        &mut self,
+        node: &mut crate::fcontext_bin::BinNode,
+        path: &Path,
+    ) -> Result<()> {
+        let mut rejected = None;
+        node.regex_specs.retain(|spec| {
+            match regex_compat::compat_translate(&spec.regex_str, path, spec.lineno as usize) {
+                Ok(_) => true,
+                Err(e) => {
+                    log::warn!(
+                        "process_binary: regex_compat rejected {:?} in {}: {} \
+                         (spec dropped — files matching this pattern will not be labeled)",
+                        spec.regex_str,
+                        path.display(),
+                        e,
+                    );
+                    rejected.get_or_insert(e);
+                    self.dropped_specs += 1;
+                    false
+                }
+            }
+        });
+        if rejected.is_some() && self.validating {
+            return Err(Error::invalid_data(
+                "process_binary: regex_compat rejected pattern in validating mode",
+            ));
+        }
+        for child in &mut node.children {
+            self.drop_unsupported_bin_regexes(child, path)?;
+        }
         Ok(())
     }
 
@@ -3836,6 +3968,48 @@ fn parse_subs(buffer: &[u8], path: &Path, subs: &mut SubsTable) -> Result<()> {
     Ok(())
 }
 
+/// Which nodes of a `.bin.ra` archive a load with `prefix`
+/// ([`LabelFileBuilder::subset`]) keeps. A node below the root whose
+/// stem is not the prefix's component is left out with everything under
+/// it, as [`LabelFile::insert_spec`] leaves out a text spec whose first
+/// stem differs; the root's own specs are kept. Fails on a node whose
+/// parent does not come before it.
+fn subset_keep(
+    nodes: &[crate::fcontext_bin_ra::RaNode],
+    prefix: Option<&str>,
+) -> Result<Vec<bool>> {
+    let mut keep = Vec::with_capacity(nodes.len());
+    for (i, node) in nodes.iter().enumerate() {
+        let kept = match node.parent {
+            // The root, or a node the writer never emits (a second node
+            // without a parent), which the graft places below the root.
+            None if i == 0 => true,
+            None => prefix.is_none_or(|p| p[1..] == *node.stem),
+            Some(p) => {
+                let parent_kept = *keep
+                    .get(p as usize)
+                    .ok_or_else(|| Error::invalid_data("bin_ra: dangling parent"))?;
+                let below_root = p == 0 && nodes[0].parent.is_none();
+                parent_kept && (!below_root || prefix.is_none_or(|x| x[1..] == *node.stem))
+            }
+        };
+        keep.push(kept);
+    }
+    Ok(keep)
+}
+
+/// Refuse a [`LabelFileBuilder::subset`] that is not `/` and one path
+/// component, as a text load does.
+fn check_subset(prefix: Option<&str>) -> Result<()> {
+    if let Some(prefix) = prefix {
+        if !prefix.starts_with('/') || prefix.len() < 2 || prefix[1..].contains('/') {
+            log::error!("invalid file_contexts subset: {}", prefix);
+            return Err(Error::invalid_data("process_text: invalid prefix."));
+        }
+    }
+    Ok(())
+}
+
 /// The first three fields of a text `file_contexts` line, as
 /// libselinux 3.12's `read_spec_entries` reads them; `Ok(None)` for a
 /// blank line or a comment.
@@ -4820,6 +4994,11 @@ mod tests {
     /// Hand-crafted v6 binary buffer matching the `fcontext_bin`
     /// test fixture. Two specs: literal `/etc/passwd` and regex `/bin/.*`.
     fn synth_v6_bin() -> Vec<u8> {
+        synth_v6_bin_with_regex(b"/bin/.*\0")
+    }
+
+    /// [`synth_v6_bin`] with another NUL-terminated regex pattern.
+    fn synth_v6_bin_with_regex(rg: &[u8]) -> Vec<u8> {
         const MAGIC: u32 = 0xf97c_ff8a;
         let mut buf = Vec::new();
         buf.extend_from_slice(&MAGIC.to_be_bytes());
@@ -4857,7 +5036,6 @@ mod tests {
         buf.extend_from_slice(&1u32.to_be_bytes());
         buf.extend_from_slice(&2u32.to_be_bytes()); // ctx_id
         buf.extend_from_slice(&42u32.to_be_bytes()); // lineno
-        let rg = b"/bin/.*\0";
         buf.extend_from_slice(&(rg.len() as u16).to_be_bytes());
         buf.extend_from_slice(rg);
         buf.extend_from_slice(&5u16.to_be_bytes()); // prefix_len
@@ -4889,6 +5067,53 @@ mod tests {
         let rec = lf.lookup("/bin/bash", 0).expect("regex hit");
         assert_eq!(rec.raw(), "system_u:object_r:bin_t:s0");
         assert!(!rec.is_literal);
+    }
+
+    /// A v6 regex that uses a PCRE2-only feature is dropped and counted
+    /// as in a text load, rather than failing every lookup that reaches
+    /// it with `EINVAL`; a validating load fails.
+    #[test]
+    fn binary_drops_a_pcre2_only_regex() {
+        let bin = synth_v6_bin_with_regex(b"/bin/(?=b).*\0");
+        let mut lf = empty_label(false);
+        lf.process_binary(&bin, Path::new("<bin>"), 0)
+            .expect("process_binary");
+        assert_eq!(lf.num_specs(), 1);
+        assert_eq!(lf.stats().dropped_specs, 1);
+        let err = lf.lookup("/bin/bash", 0).expect_err("no spec left");
+        assert_eq!(err.errno(), Some(rustix::io::Errno::NOENT));
+
+        // Validating with a check that rejects every context: the load
+        // fails on the PCRE2-only regex before any context is checked,
+        // as a text load does.
+        let reject_all = || {
+            let check: Arc<ValidateFn> = Arc::new(|_| Ok(ContextValidation::Invalid));
+            LabelFile::empty(
+                Vec::new(),
+                SubsTable::new(),
+                SubsTable::new(),
+                Some(Some(Validator(check))),
+            )
+        };
+        let err = reject_all()
+            .process_binary(&bin, Path::new("<bin>"), 0)
+            .expect_err("validating load fails");
+        assert!(matches!(err, Error::InvalidData { .. }), "{err:?}");
+
+        // A regex that passes regex_compat but does not compile fails a
+        // validating load, as in a text load, instead of failing lookups.
+        let bin = synth_v6_bin_with_regex(b"/bin/\\Qx\\E.*\0");
+        let accept_all: Arc<ValidateFn> = Arc::new(|_| Ok(ContextValidation::Valid));
+        let mut lf = LabelFile::empty(
+            Vec::new(),
+            SubsTable::new(),
+            SubsTable::new(),
+            Some(Some(Validator(accept_all))),
+        );
+        let err = lf
+            .process_binary(&bin, Path::new("<bin>"), 0)
+            .expect_err("validating load compiles every regex");
+        assert!(matches!(err, Error::InvalidData { .. }), "{err:?}");
     }
 
     #[test]
