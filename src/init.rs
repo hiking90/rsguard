@@ -19,7 +19,6 @@ use crate::{avc::Avc, errors::*, AccessVector, SecurityClass, SecurityContext};
 
 pub(crate) const SELINUXMNT: &str = "/sys/fs/selinux";
 
-pub(crate) const SELINUX_TRANS_DIR: &str = "/var/run/setrans";
 pub(crate) const SETRANS_UNIX_SOCKET: &str = "/var/run/setrans/.setrans-unix";
 
 // `rustix::fs::StatFs::f_type` is `i64` on Linux but `u64` on Android, so
@@ -40,12 +39,10 @@ pub(crate) fn page_size() -> usize {
 }
 
 /// The process-wide SELinux handle: the `selinuxfs` mount, the page
-/// size, whether `mcstransd`'s socket exists, and the [`Avc`]. Get it
-/// with [`Selinux::as_self`].
+/// size and the [`Avc`]. Get it with [`Selinux::as_self`].
 pub struct Selinux {
     page_size: usize,
     path: PathBuf,
-    has_trans: bool,
     avc: Avc,
 }
 
@@ -96,8 +93,6 @@ impl Selinux {
                 let page_size = page_size();
                 match Self::init_mount() {
                     Ok(path) => {
-                        let has_trans = Path::new(SELINUX_TRANS_DIR).join(".setrans-unix").exists();
-
                         // Use `from_mount` (not `Avc::new`) so the AVC
                         // construction here does not recursively call
                         // back into `Selinux::as_self` — that path
@@ -112,7 +107,6 @@ impl Selinux {
                         Ok(Selinux {
                             page_size,
                             path,
-                            has_trans,
                             avc,
                         })
                     }
@@ -138,11 +132,12 @@ impl Selinux {
         &self.path
     }
 
+    /// Whether `mcstransd`'s socket existed when the process first asked,
+    /// as libselinux's `init_context_translations` checks it once with
+    /// `access(F_OK)`. It does not depend on selinuxfs.
     pub(crate) fn has_trans() -> bool {
-        match Self::as_self() {
-            Ok(selinux) => selinux.has_trans,
-            Err(_) => false, // If we can't get the instance, assume no translation
-        }
+        static HAS_TRANS: OnceLock<bool> = OnceLock::new();
+        *HAS_TRANS.get_or_init(|| Path::new(SETRANS_UNIX_SOCKET).exists())
     }
 
     /// Returns `true` when the running kernel exposes SELinux (a

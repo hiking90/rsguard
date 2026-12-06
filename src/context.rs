@@ -1088,10 +1088,8 @@ mod tests {
     /// when no translation is active, the answer is "no".
     #[test]
     fn is_raw_format_returns_false_without_trans_daemon() {
-        // Selinux::has_trans() is `false` on hosts where
-        // `Selinux::as_self()` succeeds without an mcstransd socket
-        // *and* on hosts without SELinux at all (Err path returns
-        // false). Both branches yield the same answer here.
+        // Selinux::has_trans() is `false` wherever the mcstransd socket
+        // is missing, with or without SELinux.
         let ctx = SecurityContext::from_raw("system_u:object_r:tmp_t:s0");
         if !crate::init::Selinux::has_trans() {
             assert!(!ctx.is_raw_format());

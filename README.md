@@ -366,6 +366,11 @@ items separated by commas).
   skipped; libselinux returns its bytes. Patterns are matched by the C
   library's `fnmatch`, as libselinux does, so they match as they do for
   libselinux on the same system.
+- A request to `mcstransd` gives up when one send or receive attempt
+  waits 500 ms, where libselinux waits without limit; the translations
+  then return their input, as on any failed request. An attempt
+  interrupted by a signal is retried with a new 500 ms, as libselinux
+  retries it.
 - The `android_contexts` and `object_contexts` handles return raw
   contexts. They neither translate them through mcstrans nor check them
   against the policy as `selabel_lookup` with `SELABEL_OPT_VALIDATE`

@@ -14,18 +14,22 @@
 //!
 //! Each direction keeps a thread-local single-slot cache (the same
 //! shape libselinux uses) because callers typically translate the
-//! same context many times in a tight loop. When `mcstransd` is not
-//! running, every function returns its input unchanged. When the
-//! daemon fails a request, the two translations still return their
-//! input and [`raw_context_to_color`] fails, as in libselinux. Connect /
-//! send / recv all have a 500 ms timeout so a stalled daemon never
-//! wedges the caller.
+//! same context many times in a tight loop.
+//!
+//! As in libselinux, whether `mcstransd`'s socket exists is checked once
+//! per process. Without it every function returns its input unchanged.
+//! With it, a failed request (a refused connection included) makes the
+//! two translations return their input and [`raw_context_to_color`]
+//! fail. Each send or receive attempt gives up after 500 ms, where
+//! libselinux waits without limit; a call interrupted by a signal is
+//! retried, as in libselinux, with a new 500 ms. `connect` has no limit
+//! in either.
 
 use std::io::Read;
 use std::vec;
 use std::{
     cell::RefCell,
-    io::{IoSlice, IoSliceMut, Write},
+    io::{IoSlice, IoSliceMut},
     mem,
     os::unix::net::UnixStream,
 };
@@ -78,16 +82,30 @@ struct CachedValues {
 fn setransd_open() -> Result<UnixStream> {
     let stream = UnixStream::connect(SETRANS_UNIX_SOCKET)
         .map_err(|err| Error::from_io_path("connect", SETRANS_UNIX_SOCKET, err))?;
-    // Bounded read + write timeouts so a stalled daemon can never wedge
-    // the caller. We set both up front (rather than only at the first
-    // read site) so the second read inside `recv_request` is also
-    // protected — a daemon that delivers the header but never the body
-    // would otherwise still hang. 500 ms is generous for a local socket
-    // and identical to libselinux's `selinux_setrans_open_timeout`.
+    // Bounded read + write timeouts so a daemon that accepted the
+    // connection and then stalls cannot block the caller. We set both up
+    // front (rather than only at the first read site) so the second read
+    // inside `recv_request` is also protected — a daemon that delivers
+    // the header but never the body would otherwise still hang. 500 ms
+    // is generous for a local socket. libselinux sets no timeout, and
+    // neither side bounds `connect`.
     let timeout = std::time::Duration::from_millis(500);
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
     Ok(stream)
+}
+
+/// Repeat `io` while it fails with `EINTR`, as libselinux loops on
+/// `readv`. With `SO_RCVTIMEO` set, the kernel does not restart the
+/// call after a handled signal even under `SA_RESTART` (signal(7)).
+/// Each retry starts a new timeout period.
+fn retry_eintr<T>(mut io: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    loop {
+        match io() {
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            other => return other,
+        }
+    }
 }
 
 fn send_request(
@@ -118,12 +136,20 @@ fn send_request(
 
     let expected_size: usize = buffers.iter().map(|buf| buf.len()).sum();
 
-    let written_size = stream
-        .write_vectored(&buffers)
-        .map_err(|err| Error::from_io_path("write_vectored", SETRANS_UNIX_SOCKET, err))?;
+    // `MSG_NOSIGNAL`, as libselinux sends: a daemon that went away gives
+    // `EPIPE`, not a `SIGPIPE` that kills a caller with the default action.
+    let written_size = rustix::io::retry_on_intr(|| {
+        rustix::net::sendmsg(
+            &*stream,
+            &buffers,
+            &mut rustix::net::SendAncillaryBuffer::default(),
+            rustix::net::SendFlags::NOSIGNAL,
+        )
+    })
+    .map_err(|err| Error::from_io_path("sendmsg", SETRANS_UNIX_SOCKET, err.into()))?;
 
     if written_size != expected_size {
-        Err(Error::operation_failed("write_vectored"))
+        Err(Error::operation_failed("sendmsg"))
     } else {
         Ok(())
     }
@@ -141,8 +167,7 @@ fn recv_request(stream: &mut UnixStream, function: TransFunction) -> Result<Stri
         IoSliceMut::new(&mut ret_val),
     ];
 
-    let count = stream
-        .read_vectored(&mut resp_hdr)
+    let count = retry_eintr(|| stream.read_vectored(&mut resp_hdr))
         .map_err(|err| Error::from_io_path("read_vectored", SETRANS_UNIX_SOCKET, err))?;
     if count != (func.len() + data_size.len() + ret_val.len()) {
         return Err(Error::operation_failed("read_vectored"));
@@ -164,8 +189,7 @@ fn recv_request(stream: &mut UnixStream, function: TransFunction) -> Result<Stri
     let mut data = vec![0u8; data_size + 1]; // +1 for null terminator
     let mut resp_data = [IoSliceMut::new(&mut data)];
 
-    let count: usize = stream
-        .read_vectored(&mut resp_data)
+    let count: usize = retry_eintr(|| stream.read_vectored(&mut resp_data))
         .map_err(|err| Error::from_io_path("read_vectored", SETRANS_UNIX_SOCKET, err))?;
 
     if count != data_size || data[data_size - 1] != 0 {
@@ -222,8 +246,8 @@ fn cached_round_trip(
 }
 
 /// The color string `mcstransd` gives a raw context; libselinux's
-/// `selinux_raw_context_to_color`. When `mcstransd` is not running,
-/// `raw` is returned unchanged; when it fails the request, so does this.
+/// `selinux_raw_context_to_color`. Without `mcstransd`'s socket `raw` is
+/// returned unchanged; a failed request fails this (see the module docs).
 pub fn raw_context_to_color(raw: &str) -> Result<String> {
     if !Selinux::has_trans() {
         return Ok(raw.to_owned());
@@ -232,8 +256,8 @@ pub fn raw_context_to_color(raw: &str) -> Result<String> {
 }
 
 /// The translated (display) form `mcstransd` gives a raw (kernel)
-/// context; libselinux's `selinux_raw_to_trans_context`. When
-/// `mcstransd` is not running or the request fails, `raw` is returned
+/// context; libselinux's `selinux_raw_to_trans_context`. Without
+/// `mcstransd`'s socket, or when the request fails, `raw` is returned
 /// unchanged.
 pub fn raw_to_trans_context(raw: &str) -> Result<String> {
     if !Selinux::has_trans() {
@@ -243,9 +267,9 @@ pub fn raw_to_trans_context(raw: &str) -> Result<String> {
 }
 
 /// The raw (kernel) form `mcstransd` gives a translated (display)
-/// context; libselinux's `selinux_trans_to_raw_context`. When
-/// `mcstransd` is not running or the request fails, `trans` is
-/// returned unchanged.
+/// context; libselinux's `selinux_trans_to_raw_context`. Without
+/// `mcstransd`'s socket, or when the request fails, `trans` is returned
+/// unchanged.
 pub fn trans_to_raw_context(trans: &str) -> Result<String> {
     if !Selinux::has_trans() {
         return Ok(trans.to_owned());
