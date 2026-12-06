@@ -763,70 +763,6 @@ fn archive_keeps_literal_line_numbers() {
     std::fs::remove_file(&path).expect("clean up");
 }
 
-/// An archive load keeps only the subset's specs, as a text load does,
-/// and refuses a subset the text load refuses.
-#[test]
-fn archive_load_applies_the_subset() {
-    let text = b"/a/x\tsystem_u:object_r:x_t:s0\n\
-                 /a/b/.*\tsystem_u:object_r:ab_t:s0\n\
-                 /b/z\tsystem_u:object_r:z_t:s0\n\
-                 /b/.*\tsystem_u:object_r:b_t:s0\n\
-                 .*\tsystem_u:object_r:default_t:s0\n";
-    let path = tmp_path("fc-subset");
-    std::fs::write(&path, text).expect("write fc");
-    let open = |subset: &str| {
-        LabelFile::builder()
-            .path(&path)
-            .base_only(true)
-            .subset(subset)
-            .build()
-    };
-    let from_text = open("/a").expect("text load");
-    let archive_path = LabelFile::bin_ra_path(&path);
-    let bytes = LabelFile::builder()
-        .build_from_bytes(text)
-        .expect("load text")
-        .to_bin_ra(text)
-        .expect("compile");
-    std::fs::write(&archive_path, bytes).expect("write archive");
-    let from_archive = open("/a").expect("archive load");
-    assert_eq!(grafted_archives(&from_archive), 1);
-
-    assert_eq!(from_archive.num_specs(), from_text.num_specs());
-    assert_eq!(from_text.num_specs(), 3);
-    for key in ["/a/x", "/a/b/c", "/b/z", "/c"] {
-        let raw = |label: &LabelFile| label.lookup(key, 0).ok().map(|r| r.raw().to_owned());
-        assert_eq!(raw(&from_archive), raw(&from_text), "{key}");
-    }
-    assert!(
-        open("nope").is_err(),
-        "an invalid subset fails the archive load"
-    );
-
-    // A validating load does not check the specs the subset leaves out:
-    // a check that rejects them passes with the archive as with the text.
-    let validated = || {
-        LabelFile::builder()
-            .path(&path)
-            .base_only(true)
-            .subset("/a")
-            .validate_with(|ctx: &str| {
-                Ok(if ctx.contains(":b_t:") || ctx.contains(":z_t:") {
-                    rsguard::label_file::ContextValidation::Invalid
-                } else {
-                    rsguard::label_file::ContextValidation::Valid
-                })
-            })
-            .build()
-    };
-    let from_archive = validated().expect("validating archive load");
-    assert_eq!(grafted_archives(&from_archive), 1);
-    std::fs::remove_file(&archive_path).expect("clean up");
-    validated().expect("validating text load");
-
-    std::fs::remove_file(&path).expect("clean up");
-}
-
 /// `to_bin_ra` refuses a store that is not exactly one file's specs,
 /// because the archive would stand in for that file with other specs.
 #[test]
@@ -837,12 +773,6 @@ fn to_bin_ra_refuses_a_store_that_is_not_one_whole_file() {
         .build_from_bytes(text)
         .expect("load whole file");
     whole.to_bin_ra(text).expect("one whole file compiles");
-
-    let subset = LabelFile::builder()
-        .subset("/a")
-        .build_from_bytes(text)
-        .expect("load subset");
-    assert!(subset.to_bin_ra(text).is_err(), "a subset is refused");
 
     let dropped = b"/a/x\tsystem_u:object_r:x_t:s0\n/a/(?=y).*\tsystem_u:object_r:y_t:s0\n";
     let lossy = LabelFile::builder()

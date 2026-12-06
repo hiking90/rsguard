@@ -42,7 +42,7 @@ compiled; they are read as text.
 bytes to a program that builds images itself, provided the store holds
 exactly one text's specs, as `rsfcontext_compile` loads it
 (`LabelFileBuilder::build_from_bytes`). They fail for a store loaded
-from more than one file, with a subset, or with a dropped spec.
+from more than one file or with a dropped spec.
 
 ## How a load uses it
 
@@ -82,8 +82,7 @@ never checked against the stamp, so an image that ships `.bin` and an
 archive but no text keeps using the archive when only the `.bin` is
 updated.
 
-A subset (`LabelFileBuilder::subset`) keeps the same specs of an
-archive as of its text. A validating load
+A validating load
 (`LabelFileBuilder::validate_with`) checks the archive's contexts as it
 checks the text's, and a context it rejects fails the load, since the
 text it stands for would fail it too. The messages name the archive but

@@ -42,23 +42,20 @@ item applies on every target, Android included, unless it names one.
 - Up to 254 paths may be loaded, besides the two overlays, as 3.12
   takes them; 3.11 and earlier failed past eight files when a digest was
   requested, and rsguard always computes the digest. 3.12 also counts
-  the validate and subset options toward its limit, which rsguard does
-  not.
+  the validate and subset options toward its limit; rsguard does not
+  count validation and has no subset option.
 - On Linux, a `*` in a `file_contexts.subs` source is one whole path
   component and stands for one component of the path; a `*` inside a
   component fails the load, as in 3.12.
 - On Linux, a `.subs` line is read whole; libselinux reads it in
   1024-byte pieces, so it splits a longer line into several.
-- A subset (`LabelFileBuilder::subset`) keeps a spec whose first path
-  component equals the subset's, for literal and regex patterns alike.
-  libselinux 3.12 compares a literal pattern's first component only for
-  that component's length (`strncmp`), so the subset `/usr` also keeps a
-  literal `/us/x`. As in libselinux, the subset does not apply to a
-  compiled v6 `.bin`; rsguard also leaves it off a v5 `.bin`, which
-  libselinux does not load, and applies it to a `.bin.ra`, which stands
-  in for the text. A malformed subset fails the load at the first text
-  or `.bin.ra` input, even an empty one; libselinux checks it on each
-  line, so an input without lines passes.
+- There is no counterpart of `SELABEL_OPT_SUBSET`
+  (`matchpathcon_init_prefix`), which libselinux has deprecated since
+  2.5: every load reads the whole file. libselinux's releases also
+  disagree on it. 3.7, and AOSP, keep every spec whose first component
+  is a prefix of the subset (`strncmp`, as matchpathcon(3) describes
+  it). 3.8 to 3.12 do so for a literal pattern but keep a regex only
+  when its first component equals the subset's.
 - The check of a validating load is given to that load alone
   (`LabelFileBuilder::validate_with`); libselinux's
   `SELINUX_CB_VALIDATE` callback applies to every handle of the
