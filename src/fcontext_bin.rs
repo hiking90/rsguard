@@ -3,11 +3,10 @@
 
 //! Reader for libselinux's compiled `file_contexts.bin` files.
 //!
-//! Only the **v6 TREE_LAYOUT** format is supported. Pre-v6 binaries
-//! (vers 2-5, flat regex array) are rejected with an explicit error so
-//! the caller's fallback chain can move on to the sibling text file.
-//! Pre-v6 has been deprecated in libselinux since 2017 and any modern
-//! distribution ships v6 or v7.
+//! This module reads the **v6 TREE_LAYOUT** format; an older version
+//! number here is an error. The loader tells the layouts apart by the
+//! byte order of the magic word and sends v5 (flat regex array, native
+//! byte order) to `fcontext_bin_v5` instead.
 //!
 //! Every multi-byte integer in the file is **big-endian** (libselinux
 //! writes them via `htobe{16,32,64}`). The PCRE2 precompiled regex
