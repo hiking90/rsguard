@@ -1034,6 +1034,24 @@ impl Validation {
     fn check(&mut self, ctx: &str, path: &Path, lineno: Option<usize>) -> Result<Option<String>> {
         validate_context(&mut self.seen, self.validator.as_ref(), ctx, path, lineno)
     }
+
+    /// [`Self::check`] each of the binary input's `contexts`, which
+    /// record no line, replacing those the check replaces.
+    fn check_all<'c, T>(
+        &mut self,
+        contexts: impl Iterator<Item = &'c mut T>,
+        path: &Path,
+    ) -> Result<()>
+    where
+        T: std::ops::Deref<Target = str> + From<String> + 'c,
+    {
+        for ctx in contexts {
+            if let Some(replaced) = self.check(ctx, path, None)? {
+                *ctx = T::from(replaced);
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Run [`Validation::check`] on every spec context in a parsed v6 `.bin`
@@ -1043,16 +1061,9 @@ fn validate_bin_node(
     node: &mut crate::fcontext_bin::BinNode,
     path: &Path,
 ) -> Result<()> {
-    let contexts = node
-        .literal_specs
-        .iter_mut()
-        .map(|s| &mut s.ctx_raw)
-        .chain(node.regex_specs.iter_mut().map(|s| &mut s.ctx_raw));
-    for ctx in contexts {
-        if let Some(replaced) = validation.check(ctx, path, None)? {
-            *ctx = replaced;
-        }
-    }
+    let literals = node.literal_specs.iter_mut().map(|s| &mut s.ctx_raw);
+    let regexes = node.regex_specs.iter_mut().map(|s| &mut s.ctx_raw);
+    validation.check_all(literals.chain(regexes), path)?;
     for child in &mut node.children {
         validate_bin_node(validation, child, path)?;
     }
@@ -1647,18 +1658,11 @@ impl LabelFile {
         // to the tree. Each distinct context is checked once, and the
         // message names the archive but no line.
         if let Some(validation) = self.validation.as_mut() {
-            for node in &mut archive.nodes {
-                let contexts = node
-                    .literal_specs
-                    .iter_mut()
-                    .map(|s| &mut s.ctx_raw)
-                    .chain(node.regex_specs.iter_mut().map(|s| &mut s.ctx_raw));
-                for ctx in contexts {
-                    if let Some(replaced) = validation.check(ctx, &candidate, None)? {
-                        *ctx = Cow::Owned(replaced);
-                    }
-                }
-            }
+            let contexts = archive.nodes.iter_mut().flat_map(|node| {
+                let literals = node.literal_specs.iter_mut().map(|s| &mut s.ctx_raw);
+                literals.chain(node.regex_specs.iter_mut().map(|s| &mut s.ctx_raw))
+            });
+            validation.check_all(contexts, &candidate)?;
         }
 
         self.graft_bin_ra(archive, inputno);
