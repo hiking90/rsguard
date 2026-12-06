@@ -1,0 +1,284 @@
+# Differences from libselinux
+
+rsguard follows libselinux 3.12. On Android it keeps the behavior of
+AOSP's libselinux, which is based on 3.7, where an item below says so.
+This page lists every place where rsguard deliberately behaves
+differently from libselinux. It also lists the libselinux 3.11 and 3.12
+changes rsguard follows, which a system with an older libselinux lacks.
+These apply on every target, Android included, unless an item says
+otherwise.
+
+- [`file_contexts` loading](#file_contexts-loading)
+- [`file_contexts` lookups](#file_contexts-lookups)
+- [`security.sehash`](#securitysehash)
+- [restorecon](#restorecon)
+- [Policy root and configuration files](#policy-root-and-configuration-files)
+- [SELinux state and policy loading](#selinux-state-and-policy-loading)
+- [AVC and access checks](#avc-and-access-checks)
+- [Translation and other context handles](#translation-and-other-context-handles)
+
+## `file_contexts` loading
+
+- Of `file_contexts` and `file_contexts.bin`, only one this process can
+  read is chosen, so an unreadable newer `.bin` does not hide the text,
+  as in 3.12.
+- When the newest of `file_contexts` / `file_contexts.bin` fails to parse
+  and the other one loads, the failed attempt's specs are dropped;
+  libselinux keeps them.
+- `file_contexts.rctx`, a name earlier rsguard versions read, is a third
+  candidate beside `file_contexts` and `file_contexts.bin`.
+- A compiled `file_contexts.bin` whose file kind byte is above 7 fails
+  to load, as in 3.11.
+- The first three fields of a `file_contexts` line may hold UTF-8, as in
+  3.12 (3.11 and earlier accepted only ASCII); a comment or a later field
+  may hold any bytes, and fields are split on C `isspace` bytes, so a
+  Unicode space stays inside a field.
+- On Linux, with several `file_contexts` paths, only the first one's
+  subs files are read, and a validating load rejects a spec repeated
+  within one file but not one a later file restates, as in 3.12. Android
+  keeps AOSP's behavior, which rejects both.
+- Up to 254 input files may be loaded, as 3.12 takes them (3.11 and
+  earlier failed past eight when a digest was requested; rsguard always
+  keeps one).
+- A `*` in a `file_contexts.subs` source is one whole path component and
+  stands for one component of the path; a `*` inside a component fails
+  the load, as in 3.12.
+- A `.subs` line is read whole; libselinux reads it in 1024-byte pieces,
+  so it splits a longer line into several.
+- A validating load's check is given to one load
+  (`LabelFileBuilder::validate_with`); libselinux's `SELINUX_CB_VALIDATE`
+  callback applies to every handle of the process. It is asked once per
+  distinct context of the load, where libselinux's text path asks once
+  per spec line.
+- A `file_contexts` regex that uses a feature only PCRE2 has
+  (lookaround, a backreference, a possessive quantifier, a conditional
+  group) is dropped at load with a warning and counted in
+  `LabelFile::stats`; libselinux compiles it and matches it. Lookups it
+  would answer go to another spec, and since the substitution digest of
+  `SehashInput::V3_12` hashes every spec, that digest differs from
+  libselinux's whenever a spec is dropped.
+- `LabelFile`'s `PartialOrd` (`selabel_cmp`) compares the sets of specs,
+  each its pattern, file kind and context, the fields libselinux 3.7 and
+  earlier compare. libselinux takes regex specs in file order, so two
+  stores that list them in another order are incomparable there and
+  equal here. From 3.8 libselinux leaves the context out, so stores that
+  differ only in contexts are equal there and incomparable here.
+
+## `file_contexts` lookups
+
+- A lookup answers as one libselinux does: on Linux 3.12, which tries a
+  literal equal to the key and then the regex specs from the key's
+  deepest node up; on Android AOSP's 3.7, which tries the specs without
+  a metacharacter and then the others, each from the last one loaded,
+  among those whose stem (first component) is none or the key's. The two
+  differ in a few cases, such as a `<<none>>` spec in a deeper node under
+  a later spec in an ancestor (no label in 3.12, the ancestor's in 3.7),
+  so a Linux answer can differ from that of a system with libselinux 3.7
+  or earlier. libselinux 3.8 alone also ranks literals of one key by
+  file kind instead of input.
+- On Android a lookup tries the specs of the key's stem only in the
+  nodes on the key's path; libselinux 3.7 tries every one. A spec
+  elsewhere begins with a fixed prefix the key does not have, so it
+  answers only through a regex that leaves that prefix (an alternation
+  such as `/a/b/x|/a/c`), or fails the lookup in 3.7 if it does not
+  compile and comes later.
+- A `.bin.ra` archive keeps no line number for literal specs. An Android
+  lookup in one therefore puts a literal below a regex of the same input
+  that 3.7 counts as having no metacharacter (`/a/x\d`), where 3.7 orders
+  the two by line.
+- Of two literal specs of the same pattern and input, a Linux lookup
+  takes the first loaded whose file kind fits, and the substitution
+  digest of `SehashInput::V3_12` hashes them in load order. libselinux
+  sorts them with `qsort`. glibc's is a merge sort that keeps that order,
+  falling back to an unstable sort only when it cannot allocate its
+  buffer (2.38 and earlier also for an array over a quarter of physical
+  memory); musl's smoothsort need not keep it.
+- A regex matches the whole path as `^(?:re)$`, as in 3.12 (3.11 and
+  earlier compiled `^re$`, so `/a|/b` also matched `/abc` and `/x/b`).
+- A lookup that reaches a regex spec whose pattern does not compile
+  fails with `EINVAL`, as 3.12's `compile_regex` leaves it (3.12 fails
+  with `EIO` on a match error, where Android, as 3.7, finds no match),
+  and on Linux `lookup_best_match` with it; a partial match is assumed,
+  and the `security.sehash` digest is what each release gives. Earlier
+  rsguard took the spec as matching nothing.
+- libselinux 3.12 fails a lookup with `EIO` when PCRE2 hits its match
+  limit on a pathological pattern and path. rsguard's DFAs do not
+  backtrack and give the answer PCRE2 would give with no limit.
+
+## `security.sehash`
+
+- `security.sehash` is read whether it holds a SHA-1 (upstream
+  libselinux, 20 bytes) or a SHA-256 (Fedora's libselinux, 32 bytes);
+  each libselinux build reads only its own length. The hashed input
+  differs between libselinux releases (3.0 to 3.7, 3.8, 3.9 and 3.10,
+  3.11, 3.12), so a value matches only the digest of the release that
+  wrote it. restorecon computes and writes the input of one release
+  (`SehashFormat`, `rsrestorecon --sehash-libselinux X.Y`): 3.12 on
+  Linux, and on Android the one the device's init uses (AOSP's 3.7).
+  Whether Fedora's SHA-256 patch also covers the substitution digest
+  that 3.12 added is not yet known; rsguard hashes it with the algorithm
+  it uses for the others.
+- `security.sehash` for a directory a subs entry could rewrite, one
+  below it or an ancestor of it (so `/` whenever an entry is loaded), and
+  any path with `//`, is one digest of the whole policy and the subs
+  entries (`SehashInput::V3_12`), and `partial_match` is true there, as
+  in 3.12.
+
+## restorecon
+
+- restorecon walks by file descriptor (`O_PATH | O_NOFOLLOW` relative to
+  the parent) and never follows symlinks. A starting path is opened one
+  component at a time, so a symlink among its directories fails it
+  (since libselinux 3.11; earlier releases let the kernel follow it),
+  with `ELOOP` as in 3.12 where 3.11 gives `ENOTDIR`.
+  `RestoreconRun::realpath`, which `rsrestorecon` turns on as
+  restorecon(8) does, resolves such a path first.
+- A directory met again below itself (a bind mount of an ancestor) is
+  left alone with a warning, as in 3.12; 3.11 and earlier stop the whole
+  walk with `ELOOP`.
+- A parallel restorecon writes a directory's `security.sehash` only after
+  every entry under it has been relabeled; libselinux writes it when
+  `readdir` ends.
+- A filesystem without `seclabel` is recognised by the `st_dev` of each
+  entry, against `/proc/self/mountinfo` read on every run. libselinux
+  excludes mount point paths read once per process, so it also skips a
+  labeled filesystem mounted below an unlabeled one.
+- Hard-link tracking keys inodes by `(st_dev, st_ino)` over all the
+  paths of one run; libselinux uses `st_ino` per starting path.
+- A file on a read-only filesystem is skipped with an info line, as in
+  libselinux 3.11.
+- Log lines name the path the policy is asked about; with
+  `alternative_root`, libselinux names the path with the root in front.
+- On Android, restorecon writes the whole spec context to a file whose
+  label differs (`RestoreconRun::set_specfile_ctx` defaults to on), as
+  `selinux_android_restorecon` does; libselinux elsewhere resets only
+  the type.
+- On Android, restorecon leaves app data to `installd`
+  (`RestoreconRun::skip_app_data` defaults to on), with the paths of the
+  device's release. `selinux_android_restorecon` labels a package path
+  (`/data/data/<pkg>`, `/data/user/<N>/<pkg>`, …) from `seapp_contexts`;
+  rsguard reads neither `seapp_contexts` nor `packages.list`, so it does
+  not read or write such a path, counts it as skipped where AOSP counts
+  a package missing from `packages.list` as an error, and has no
+  counterpart to toybox `restorecon -D`. A directory of package
+  directories (`/data/user/0`) gets its `file_contexts` label without
+  the `security.sehash` AOSP writes on it.
+
+## Policy root and configuration files
+
+- On Linux, the configuration roots `/etc/selinux` and then
+  `/usr/lib/selinux` are searched, as in 3.12: the config, every policy
+  file a `PolicyRoot` lookup reads (`PolicyRoot::open`, the counterpart
+  of `selinux_policy_open`), the binary policy (for each version, every
+  root before the next lower version), and each default `file_contexts`
+  input, base, overlays and subs files, on its own. A missing or
+  unreadable (`EACCES`) file passes to the next root. `PolicyRoot::at`,
+  like `selinux_set_policy_root`, searches nothing else. Android keeps
+  one root, as AOSP's libselinux does.
+- A policy root other than the system's is a value (`PolicyRoot::at`,
+  `PolicyRoot::under`) passed to `LabelFileBuilder::policy_root`,
+  `RestoreconRun::policy_root` and `XContexts`/`DbContexts::open_in`, or
+  asked directly: `PolicyRoot` has the context list, seusers,
+  `customizable_types`, `securetty_types`, media, default type and
+  boolean subs lookups, reading its own files. libselinux's
+  `selinux_set_policy_root` and `selinux_reset_config` change the root
+  of the whole process, and are not provided. `PolicyRoot::at` takes the
+  type from the last component as libselinux does, but reads no config,
+  so `REQUIRESEUSERS` is off; libselinux keeps the value of the config
+  it read before. `selinux_*_path` and the default `file_contexts` do
+  not need SELinux to be enabled, as in libselinux.
+- `REQUIRESEUSERS=true` turns the setting on and `false` turns it off,
+  as in 3.11 (3.10 and earlier read the two words the other way round;
+  `0` and `1` read the same everywhere).
+- The other policy text files (`seusers`, `logins/`, `default_type`,
+  `media`, `customizable_types`, `securetty_types`, the context lists,
+  `booleans.subs_dist`) are read as bytes split on C `isspace`, as
+  libselinux reads them, with two differences:
+  - a field a lookup returns (a seuser, level, type or context) that is
+    not UTF-8 is an error, where libselinux returns its bytes;
+    `boolean_sub`, which cannot fail, gives the name back;
+  - a line is read whole. libselinux reads `customizable_types`,
+    `default_type` and `media` lines into fixed buffers (a page, 250
+    bytes, `PATH_MAX`), splitting a longer line, and its `matchmediacon`
+    drops the last character of a last line without a newline.
+- `getseuser` skips the `logins/` file for a user name that starts with
+  `.` or contains `/`, as in 3.12. `ordered_contexts_for_se_user` also
+  skips the per-user file for such a name, which libselinux does not.
+- With a requested level, `default_for_se_user_with_role_level`,
+  `default_for_se_user_with_level` and
+  `ordered_contexts_for_se_user_with_level` apply it to the failsafe
+  context too, as in 3.12.
+- `XContexts::open` and `DbContexts::open` read the path given and do
+  not search the configuration roots. libselinux 3.12 also searches for
+  a `SELABEL_OPT_PATH` below the policy root; these take no
+  `PolicyRoot`, and searching the system's would read a file the caller
+  did not name. `open_in` and `open_default` search.
+
+## SELinux state and policy loading
+
+- selinuxfs is looked for, and mounted by `init_load_policy`, at
+  `/sys/fs/selinux` only, as in 3.12.
+- `Selinux::is_enabled` means that `Selinux::as_self` succeeds, which
+  also needs the status page; libselinux's `is_selinux_enabled` looks
+  only at the selinuxfs mount and `/etc/selinux/config`.
+- `Selinux::load_policy_file` and `init_load_policy` (not on Android,
+  which libselinux also leaves them out of) never convert a policy to an
+  older version. libselinux does, through libsepol, when the installed
+  `policy.<N>` is newer than the kernel takes, as on a system whose
+  libsepol is newer than its kernel; rsguard instead loads the newest
+  file at or below the kernel's version, and fails, naming the newer
+  file, when there is none. `policy-version` in `semanage.conf` has
+  semanage write a version the kernel takes.
+- `init_load_policy` leaves what `PolicyRoot::system` and
+  `Selinux::as_self` have already cached as it is; libselinux's
+  `selinux_init_load_policy` rereads the config and sets the selinuxfs
+  mount point for the whole process. An init calls `init_load_policy`
+  before either.
+
+## AVC and access checks
+
+- `check_access` fails when selinuxfs is mounted but the AVC cannot be
+  set up, instead of allowing, as in 3.12.
+- A thread answers `check_access` cache hits from its own copies of the
+  AVC's decisions and SIDs (up to 512 decisions and 1024 SIDs per
+  thread) and of the class names, reading only a shared generation
+  number, so threads do not wait on each other. libselinux has one
+  shared cache behind the caller's lock. A permissive denial still
+  updates the shared entry, so it is reported once per process.
+- `Avc::set_mode` fixes the AVC's decisions as enforcing or permissive,
+  as `avc_open`'s `AVC_OPT_SETENFORCE` does, and can be changed at any
+  time. While the mode is fixed, a kernel `setenforce` is reported once
+  as `AvcEvent::SetEnforcing`; libselinux reports it again on every
+  later status page change. libselinux's `selinux_check_access` calls
+  `avc_open` without options the first time it runs, which clears the
+  option; `check_access` leaves the mode as it is.
+- `Avc::compute_create` keeps its answer in the AVC entry, as
+  `avc_compute_create` does, but not an answer computed under a policy
+  that a load has replaced since; libselinux keeps that one too.
+- The audit data given to `check_access_with_audit` or
+  `has_perm_with_audit` is a `Display` value rendered into the AVC line,
+  where libselinux takes a pointer that its `SELINUX_CB_AUDIT` callback
+  renders. The line is not cut at libselinux's 1024-byte buffer.
+- `set_class_mapping` fails for a class with more than 32 permissions;
+  libselinux 3.12 drops the extra ones, and earlier releases write past
+  the end of their table.
+
+## Translation and other context handles
+
+- A request to `mcstransd` gives up when one send or receive attempt
+  waits 500 ms, where libselinux waits without limit; the translations
+  then return their input, as on any failed request. An attempt
+  interrupted by a signal is retried with a new 500 ms, as libselinux
+  retries it.
+- The `android_contexts` and `object_contexts` handles return raw
+  contexts. They neither translate them through mcstrans nor check them
+  against the policy as `selabel_lookup` with `SELABEL_OPT_VALIDATE`
+  does; use `raw_to_trans_context` and `check_context_raw` on the
+  result.
+- An `XContexts` or `DbContexts` line whose context is not UTF-8 is
+  skipped; libselinux returns its bytes. Patterns are matched by the C
+  library's `fnmatch`, as libselinux does, so they match as they do for
+  libselinux on the same system.
+- `PropertyContexts` follows `init`'s property_info rules (`exact`
+  entries match whole names only) rather than libselinux's prefix-only
+  property backend.
