@@ -332,7 +332,9 @@ fn discover_class(name: &str) -> Result<Arc<DiscoverClassNode>> {
     let perms_entries = read_dir(&perms_dir)
         .map_err(|err| Error::from_io_path("read_dir", &perms_dir, err))?
         .filter_map(|entry| entry.ok())
-        .filter(|entry| entry.metadata().is_ok_and(|m| m.is_file()));
+        // `d_type` from readdir; no `statx` per entry unless the
+        // filesystem leaves it unknown.
+        .filter(|entry| entry.file_type().is_ok_and(|t| t.is_file()));
 
     for entry in perms_entries {
         let file_name = entry
