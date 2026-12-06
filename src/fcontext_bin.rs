@@ -62,6 +62,7 @@ use crate::errors::*;
 use crate::fcontext_bin_common::{
     lookup_sid, read_nul_terminated_field, SELINUX_MAGIC_COMPILED_FCONTEXT as MAGIC,
 };
+use crate::text;
 
 /// Minimum version we accept. v1-v5 used a flat layout that rsguard
 /// doesn't decode.
@@ -150,10 +151,7 @@ fn read_sidtab(r: &mut Bytes<'_>) -> Result<Vec<String>> {
             return Err(Error::invalid_data("fcontext_bin: bad ctx_len"));
         }
         let bytes = r.read_bytes(ctx_len as usize)?;
-        let ctx = std::str::from_utf8(bytes)
-            .map_err(|e| Error::not_utf8("fcontext_bin: ctx table entry", e))?
-            .to_owned();
-        table.push(ctx);
+        table.push(text::utf8(bytes, "fcontext_bin: ctx table entry")?.to_owned());
     }
     Ok(table)
 }
@@ -188,9 +186,8 @@ fn read_spec_node(
         if stem_bytes[0] == 0 {
             return Err(Error::invalid_data("fcontext_bin: empty stem for child"));
         }
-        node.stem = std::str::from_utf8(&stem_bytes[..stem_bytes.len() - 1])
-            .map_err(|e| Error::not_utf8("fcontext_bin: stem", e))?
-            .to_owned();
+        node.stem =
+            text::utf8(&stem_bytes[..stem_bytes.len() - 1], "fcontext_bin: stem")?.to_owned();
     }
 
     // literal specs

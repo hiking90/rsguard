@@ -43,6 +43,13 @@ pub(crate) fn fields(s: &[u8]) -> impl Iterator<Item = &[u8]> {
     s.split(|&b| is_c_space(b)).filter(|f| !f.is_empty())
 }
 
+/// `s` without its trailing NUL bytes: a context the kernel hands back
+/// from selinuxfs, an xattr or `SO_PEERSEC` ends in one.
+pub(crate) fn trim_trailing_nuls(s: &[u8]) -> &[u8] {
+    let end = s.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
+    &s[..end]
+}
+
 /// `bytes` as UTF-8, or an invalid-data error naming `what`. For a field
 /// that a reader returns: libselinux hands back any bytes, a `String`
 /// cannot hold them.
@@ -66,5 +73,7 @@ mod tests {
         assert_eq!(split_token(b"ab"), (&b"ab"[..], &b""[..]));
         let f: Vec<&[u8]> = fields(b" a\x0bb  c\r").collect();
         assert_eq!(f, [&b"a"[..], b"b", b"c"]);
+        assert_eq!(trim_trailing_nuls(b"a\0b\0\0"), b"a\0b");
+        assert_eq!(trim_trailing_nuls(b"\0\0"), b"");
     }
 }

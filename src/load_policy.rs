@@ -296,7 +296,8 @@ fn cmdline_enforcing(cmdline: &[u8], page_size: usize) -> Option<bool> {
 /// value when a number was read with `errno` left 0, `None` when no
 /// digit was read or the value is out of `long`'s range (`ERANGE`).
 fn strtol(s: &[u8]) -> Option<libc::c_long> {
-    let mut i = s.iter().take_while(|&&b| is_c_space(b)).count();
+    let s = crate::text::trim_start(s);
+    let mut i = 0;
     let negative = match s.get(i) {
         Some(b'-') => {
             i += 1;

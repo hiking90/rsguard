@@ -183,11 +183,7 @@ impl Rules {
         // overflow, and give at most 1000. A minus sign negates the value
         // as an unsigned number, so only `-0` stays in range. A value
         // that wraps back into range is not reproduced.
-        let space = rest
-            .iter()
-            .take_while(|&&b| matches!(b, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r'))
-            .count();
-        let s = &rest[space..];
+        let s = crate::text::trim_start(rest);
         let (negative, s) = match s.first() {
             Some(b'-') => (true, &s[1..]),
             Some(b'+') => (false, &s[1..]),

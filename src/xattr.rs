@@ -99,8 +99,8 @@ where
 /// unmaterialized; the first caller that asks for it via
 /// `SecurityContext::trans()` triggers the setrans round-trip.
 fn finalize(bytes: Vec<u8>) -> Result<SecurityContext> {
-    let trimmed_end = bytes.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
-    if trimmed_end == 0 {
+    let trimmed = crate::text::trim_trailing_nuls(&bytes);
+    if trimmed.is_empty() {
         // A zero-length `security.selinux` value is not a valid context.
         // libselinux's `getfilecon_raw`/`fgetfilecon_raw` explicitly
         // remap this case (`ret == 0`) to `ENOTSUP` rather than handing
@@ -108,8 +108,7 @@ fn finalize(bytes: Vec<u8>) -> Result<SecurityContext> {
         // policy checks.
         return Err(Error::from_errno("getxattr", rustix::io::Errno::NOTSUP));
     }
-    let raw = std::str::from_utf8(&bytes[..trimmed_end])
-        .map_err(|e| Error::not_utf8("xattr::finalize", e))?;
+    let raw = crate::text::utf8(trimmed, "xattr::finalize")?;
     Ok(SecurityContext::from_raw(raw))
 }
 
