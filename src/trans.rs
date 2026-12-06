@@ -15,9 +15,11 @@
 //! Each direction keeps a thread-local single-slot cache (the same
 //! shape libselinux uses) because callers typically translate the
 //! same context many times in a tight loop. When `mcstransd` is not
-//! running, every function returns identity — non-MLS hosts work
-//! transparently. Connect / send / recv all have a 500 ms timeout so
-//! a stalled daemon never wedges the caller.
+//! running, every function returns its input unchanged. When the
+//! daemon fails a request, the two translations still return their
+//! input and [`raw_context_to_color`] fails, as in libselinux. Connect /
+//! send / recv all have a 500 ms timeout so a stalled daemon never
+//! wedges the caller.
 
 use std::io::Read;
 use std::vec;
@@ -151,9 +153,9 @@ fn recv_request(stream: &mut UnixStream, function: TransFunction) -> Result<Stri
     let ret_val = i32::from_ne_bytes(ret_val);
 
     // libselinux's setrans clients propagate `ret_val`: a negative value
-    // means the daemon failed the translation, and the caller then falls
+    // means the daemon failed the request, and the translations then fall
     // back to the identity string. Treat it as an error here so
-    // `cached_round_trip` performs that fallback instead of surfacing
+    // `cached_round_trip` falls back or fails instead of surfacing
     // whatever buffer the daemon shipped alongside the failure.
     if func != function as u32 || ret_val < 0 || data_size == 0 || data_size > MAX_DATA_BUF {
         return Err(Error::operation_failed("validate_response"));
@@ -189,33 +191,44 @@ fn round_trip(function: TransFunction, input: &str) -> Result<String> {
 }
 
 /// Common cache-hit / round-trip / cache-refresh dance the three
-/// directions share. On daemon-failure we fall back to identity —
-/// matches libselinux on hosts without mcstransd reachable.
-fn cached_round_trip(function: TransFunction, input: &str) -> String {
+/// directions share. A failed request gives `input` back when
+/// `identity_on_failure` is set, as libselinux's two translations do,
+/// and caches it; otherwise, as its color lookup does, it fails and
+/// leaves the slot empty.
+fn cached_round_trip(
+    function: TransFunction,
+    input: &str,
+    identity_on_failure: bool,
+) -> Result<String> {
     CACHED_VALUES.with(|cache| {
         let slot = function.slot();
         {
             let cache = cache.borrow();
             if let Some((prev_in, prev_out)) = cache.slots[slot].as_ref() {
                 if prev_in == input {
-                    return prev_out.clone();
+                    return Ok(prev_out.clone());
                 }
             }
         }
-        let out = round_trip(function, input).unwrap_or_else(|_| input.to_owned());
+        cache.borrow_mut().slots[slot] = None;
+        let out = match round_trip(function, input) {
+            Ok(out) => out,
+            Err(_) if identity_on_failure => input.to_owned(),
+            Err(err) => return Err(err),
+        };
         cache.borrow_mut().slots[slot] = Some((input.to_owned(), out.clone()));
-        out
+        Ok(out)
     })
 }
 
 /// The color string `mcstransd` gives a raw context; libselinux's
-/// `selinux_raw_context_to_color`. When `mcstransd` is not running or
-/// the request fails, `raw` is returned unchanged.
+/// `selinux_raw_context_to_color`. When `mcstransd` is not running,
+/// `raw` is returned unchanged; when it fails the request, so does this.
 pub fn raw_context_to_color(raw: &str) -> Result<String> {
     if !Selinux::has_trans() {
         return Ok(raw.to_owned());
     }
-    Ok(cached_round_trip(TransFunction::RawToColor, raw))
+    cached_round_trip(TransFunction::RawToColor, raw, false)
 }
 
 /// The translated (display) form `mcstransd` gives a raw (kernel)
@@ -226,7 +239,7 @@ pub fn raw_to_trans_context(raw: &str) -> Result<String> {
     if !Selinux::has_trans() {
         return Ok(raw.to_owned());
     }
-    Ok(cached_round_trip(TransFunction::RawToTrans, raw))
+    cached_round_trip(TransFunction::RawToTrans, raw, true)
 }
 
 /// The raw (kernel) form `mcstransd` gives a translated (display)
@@ -237,7 +250,7 @@ pub fn trans_to_raw_context(trans: &str) -> Result<String> {
     if !Selinux::has_trans() {
         return Ok(trans.to_owned());
     }
-    Ok(cached_round_trip(TransFunction::TransToRaw, trans))
+    cached_round_trip(TransFunction::TransToRaw, trans, true)
 }
 
 #[cfg(test)]
@@ -261,8 +274,10 @@ mod tests {
         let t2 = trans_to_raw_context("u:r:t:s0").unwrap();
         assert_eq!(t1, t2);
 
-        let c1 = raw_context_to_color("u:r:t:s0").unwrap();
-        let c2 = raw_context_to_color("u:r:t:s0").unwrap();
+        // A running mcstransd may fail a color request (no color rule),
+        // and then both calls fail.
+        let c1 = raw_context_to_color("u:r:t:s0").ok();
+        let c2 = raw_context_to_color("u:r:t:s0").ok();
         assert_eq!(c1, c2);
     }
 
