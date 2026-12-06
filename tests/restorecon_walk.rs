@@ -571,6 +571,33 @@ fn excludes_and_non_recursive_runs() {
     assert_eq!(stats.examined, 1, "{stats:?}");
 }
 
+/// A lookup that fails for another reason than "no spec" is the entry's
+/// error, as in libselinux's `restorecon_sb`: here a regex spec that
+/// cannot be compiled (`EINVAL`), which the lookups reach before `/.*`.
+/// The scratch path is deeper than the spec tree's three levels, so the
+/// spec sits in a node above `root` and both entries meet it.
+#[test]
+fn a_failed_lookup_is_an_error_not_a_skip() {
+    let scratch = Scratch::new("lookup-error");
+    let root = scratch.0.join("root");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("f"), b"").unwrap();
+    let fc = scratch.0.join("file_contexts");
+    let text = format!(
+        "/.*\tsystem_u:object_r:etc_t:s0\n{}/.*)|(/q\tsystem_u:object_r:bin_t:s0\n",
+        root.display()
+    );
+    std::fs::write(&fc, text).unwrap();
+    let label = LabelFile::open(&fc).unwrap();
+    let err = label.lookup(root.join("f"), 0).err().expect("lookup fails");
+    assert_eq!(err.errno(), Some(rustix::io::Errno::INVAL), "{err}");
+
+    let stats = dry_run(&label, &root);
+    assert_eq!(stats.examined, 2, "{stats:?}");
+    assert_eq!(stats.errors, 2, "{stats:?}");
+    assert_eq!(stats.changed + stats.skipped, 0, "{stats:?}");
+}
+
 /// Two inodes with two links each. The links of `x` get different
 /// contexts, so exactly one of them conflicts, whichever `readdir`
 /// returns first; the links of `y` agree.

@@ -1900,9 +1900,16 @@ impl Shared<'_> {
             stats.skipped += 1;
             return Ok(());
         }
-        let Ok(want) = self.label.lookup(logical, st.st_mode) else {
-            stats.skipped += 1;
-            return Ok(());
+        // As `restorecon_sb`: no spec (ENOENT) leaves the file alone, and
+        // any other lookup failure, such as a regex spec that cannot be
+        // matched, is the entry's error.
+        let want = match self.label.lookup(logical, st.st_mode) {
+            Ok(want) => want,
+            Err(e) if e.errno() == Some(rustix::io::Errno::NOENT) => {
+                stats.skipped += 1;
+                return Ok(());
+            }
+            Err(e) => return Err(e),
         };
         self.run.count_match();
 
