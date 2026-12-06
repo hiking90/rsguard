@@ -520,11 +520,6 @@ struct StatStripe {
     entry_lookups: AtomicU32,
     entry_hits: AtomicU32,
     entry_misses: AtomicU32,
-    entry_disabled: AtomicU32,
-    cav_lookups: AtomicU32,
-    cav_hits: AtomicU32,
-    cav_probes: AtomicU32,
-    cav_misses: AtomicU32,
 }
 
 const STAT_STRIPES: usize = 16;
@@ -563,26 +558,12 @@ impl AvcCacheStats {
             entry_lookups: sum(|s| &s.entry_lookups),
             entry_hits: sum(|s| &s.entry_hits),
             entry_misses: sum(|s| &s.entry_misses),
-            entry_disabled: sum(|s| &s.entry_disabled),
-            cav_lookups: sum(|s| &s.cav_lookups),
-            cav_hits: sum(|s| &s.cav_hits),
-            cav_probes: sum(|s| &s.cav_probes),
-            cav_misses: sum(|s| &s.cav_misses),
         }
     }
 
     fn reset(&self) {
         for s in &self.stripes {
-            for c in [
-                &s.entry_lookups,
-                &s.entry_hits,
-                &s.entry_misses,
-                &s.entry_disabled,
-                &s.cav_lookups,
-                &s.cav_hits,
-                &s.cav_probes,
-                &s.cav_misses,
-            ] {
+            for c in [&s.entry_lookups, &s.entry_hits, &s.entry_misses] {
                 c.store(0, Ordering::Relaxed);
             }
         }
@@ -646,6 +627,7 @@ static NEXT_TABLE: AtomicU64 = AtomicU64::new(1);
 /// one. The fields are read one after another while other threads
 /// count, so they need not add up exactly.
 #[derive(Debug, Clone, Copy, Default)]
+#[non_exhaustive]
 pub struct AvcStats {
     /// Lookups in the decision cache. Each is counted as a hit or a
     /// miss, unless the cache's lock was poisoned.
@@ -656,17 +638,6 @@ pub struct AvcStats {
     /// Lookups that found no entry, or an entry that had not decided
     /// every requested bit.
     pub entry_misses: u32,
-    /// Never counted; always 0. Kept beside the other counters of
-    /// libselinux's `struct avc_cache_stats`.
-    pub entry_disabled: u32,
-    /// libselinux's `cav_lookups`. Never counted; always 0.
-    pub cav_lookups: u32,
-    /// libselinux's `cav_hits`. Never counted; always 0.
-    pub cav_hits: u32,
-    /// libselinux's `cav_probes`. Never counted; always 0.
-    pub cav_probes: u32,
-    /// libselinux's `cav_misses`. Never counted; always 0.
-    pub cav_misses: u32,
 }
 
 impl AvcStats {
