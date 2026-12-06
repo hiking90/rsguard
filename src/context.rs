@@ -234,8 +234,13 @@ impl SecurityContext {
     pub fn trans(&self) -> &str {
         self.trans
             .get_or_init(|| {
+                // Without mcstransd the trans form is the raw one: share
+                // it instead of copying it twice.
+                if !Selinux::has_trans() {
+                    return self.raw.clone();
+                }
                 crate::trans::raw_to_trans_context(&self.raw)
-                    .map(|s| Arc::<str>::from(s.as_str()))
+                    .map(Arc::<str>::from)
                     .unwrap_or_else(|_| self.raw.clone())
             })
             .as_ref()

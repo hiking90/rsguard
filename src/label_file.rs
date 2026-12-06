@@ -2340,11 +2340,14 @@ impl LabelFile {
     }
 
     fn lookup_as(&self, key: &[u8], mode: u32, order: LookupOrder) -> Result<LookupRecord> {
+        // An errno, not an io::Error: restorecon meets a miss for each
+        // file of a `<<none>>` subtree and drops it, and an io::Error
+        // would be one more allocation each time.
         let not_found = |path_key: &[u8]| {
-            Error::from_io_path(
+            Error::from_errno_path(
                 "lookup",
                 Path::new(OsStr::from_bytes(path_key)),
-                std::io::Error::from(std::io::ErrorKind::NotFound),
+                rustix::io::Errno::NOENT,
             )
         };
         if key.is_empty() {
