@@ -1,0 +1,36 @@
+# Changelog
+
+Changes that a user of a previous release can observe are listed here:
+the public API, results that differ from before, input that is newly
+refused, and defaults. Each release says what to change when upgrading.
+
+## 0.1.0
+
+The first release on crates.io.
+
+rsguard is a pure-Rust SELinux user-space library for Linux and
+Android that needs neither libselinux nor PCRE2. It follows libselinux
+3.12; on Android it keeps the behavior of AOSP's libselinux (based on
+3.7) in the places the README names. The README lists the libselinux
+counterpart of each part and every deliberate difference.
+
+- Security contexts, access checks, the AVC with the kernel's netlink
+  notifications and status page, booleans, enforcing mode and policy
+  loading (on Linux also `selinux_mkload_policy` and
+  `selinux_init_load_policy`).
+- `file_contexts` labeling from text, compiled `file_contexts.bin` (v5
+  and v6) and rsguard's own `.bin.ra` archive: lookups, best match,
+  partial match and `security.sehash` digests for every released
+  libselinux input (`SehashInput`).
+- `restorecon`, single-threaded or parallel, and `restorecon_xattr`.
+- Android's per-partition context files: property, service, hwservice,
+  vndservice, tee_service and keystore2_key contexts.
+- `x_contexts`, `sepgsql_contexts`, seusers, `mcstransd` translation,
+  and the policy configuration files under one or more configuration
+  roots.
+- The `rsrestorecon`, `rsrestorecon_xattr` and `rsfcontext_compile`
+  binaries.
+
+The minimum supported Rust version is 1.85. `rustix` 1 is part of the
+public API: `IoSource::Errno` and `Error::errno` carry its `Errno`, so
+a rustix major release would be a breaking rsguard release.
