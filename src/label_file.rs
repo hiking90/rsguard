@@ -646,7 +646,7 @@ impl LabelFile {
     /// (vs. patterns that `regex_compat` rejected — those are
     /// excluded from lookup at runtime anyway).
     #[doc(hidden)]
-    pub fn force_compile_all_regex(&self) -> usize {
+    pub fn __force_compile_all_regex(&self) -> usize {
         let mut ok = 0usize;
         fn walk(node: &SpecNode, ok: &mut usize) {
             for rx in &node.regex_specs {
@@ -2474,7 +2474,7 @@ impl LabelFile {
     /// it: the order Android's lookups follow, for comparing with such a
     /// libselinux on Linux. Not part of the public API.
     #[doc(hidden)]
-    pub fn lookup_v3_7(&self, key: impl AsRef<OsStr>, mode: u32) -> Result<LookupRecord> {
+    pub fn __lookup_v3_7(&self, key: impl AsRef<OsStr>, mode: u32) -> Result<LookupRecord> {
         self.lookup_as(key.as_ref().as_bytes(), mode, LookupOrder::Array)
     }
 
@@ -5478,16 +5478,16 @@ mod tests {
         let lf = label("/a/x\\d\tu:r:x_t:s0\n/a/.*\tu:r:a_t:s0\n");
         assert_eq!(array(&lf, "/a/x1").as_deref(), Some("u:r:x_t:s0"));
         assert_eq!(tree(&lf, "/a/x1").as_deref(), Some("u:r:a_t:s0"));
-        let rec = lf.lookup_v3_7("/a/x1", 0).unwrap();
+        let rec = lf.__lookup_v3_7("/a/x1", 0).unwrap();
         assert!(rec.is_literal);
         assert_eq!(rec.prefix_len, 6);
         // A regex's fixed prefix ends at its first metacharacter, escapes
         // counted.
-        let rec = lf.lookup_v3_7("/a/y", 0).unwrap();
+        let rec = lf.__lookup_v3_7("/a/y", 0).unwrap();
         assert!(!rec.is_literal);
         assert_eq!(rec.prefix_len, 3);
         let lf = label("/a\\.b.*\tu:r:ab_t:s0\n");
-        assert_eq!(lf.lookup_v3_7("/a.bc", 0).unwrap().prefix_len, 5);
+        assert_eq!(lf.__lookup_v3_7("/a.bc", 0).unwrap().prefix_len, 5);
         assert_eq!(
             lf.lookup_as(b"/a.bc", 0, LookupOrder::Tree)
                 .unwrap()

@@ -1862,7 +1862,7 @@ fn libselinux_version() -> Option<(u32, u32)> {
 }
 
 /// rsguard's lookup in the order of the loaded libselinux: 3.7 and
-/// earlier try the specs as one array (`lookup_v3_7`, Android's order),
+/// earlier try the specs as one array (`__lookup_v3_7`, Android's order),
 /// later releases walk the tree (`lookup` on Linux).
 fn lookup_as_loaded(
     label: &rsguard::LabelFile,
@@ -1870,7 +1870,7 @@ fn lookup_as_loaded(
     mode: u32,
 ) -> rsguard::Result<rsguard::LookupRecord> {
     if loaded_libselinux_release().is_some_and(|r| r < (3, 8)) {
-        label.lookup_v3_7(key, mode)
+        label.__lookup_v3_7(key, mode)
     } else {
         label.lookup(key, mode)
     }
@@ -2389,7 +2389,7 @@ fn lookups_follow_the_tree_of_libselinux() {
     }
 }
 
-/// rsguard's `lookup_v3_7`, the order of Android's lookups, against
+/// rsguard's `__lookup_v3_7`, the order of Android's lookups, against
 /// libselinux 3.7 and earlier, whose specs are one array tried from the
 /// end: the tree cases above, a spec that 3.7 counts as exact where
 /// rsguard's literals do not take it, the stem a one-component key
@@ -2473,7 +2473,7 @@ fn lookups_follow_the_array_of_libselinux_3_7() {
             let their = libselinux_lookup(&theirs, key, &[]);
             // A regex that does not compile is EINVAL in both
             // (`compile_regex`); a `<<none>>` or no match is ENOENT.
-            let our = lookup_result(ours.lookup_v3_7(key, 0));
+            let our = lookup_result(ours.__lookup_v3_7(key, 0));
             assert_eq!(our, their, "{name}: {key}");
         }
     }
@@ -2486,7 +2486,7 @@ fn lookups_follow_the_array_of_libselinux_3_7() {
     let ours = rsguard_with("array-off-path", fc, &[]);
     assert!(libselinux_lookup(&theirs, "/d/x", &[]).is_err());
     assert_eq!(
-        lookup_result(ours.lookup_v3_7("/d/x", 0)).as_deref(),
+        lookup_result(ours.__lookup_v3_7("/d/x", 0)).as_deref(),
         Ok("system_u:object_r:default_t:s0")
     );
 }

@@ -50,6 +50,10 @@
 //! form, and parallel restorecon walks
 //! ([`RestoreconRun::threads`](restorecon::RestoreconRun::threads)), are
 //! built in; the crate has no Cargo features.
+//!
+//! Items whose name starts with `__`, and items hidden from these docs,
+//! exist for rsguard's own tests, benches and examples. They are not
+//! part of the API, and any release may change or remove them.
 
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
 compile_error!("This crate only supports Linux and Android operating systems");

@@ -84,7 +84,7 @@ fn run_child(fc: &std::path::Path, baseline: bool) {
             .base_only(true)
             .build()
             .expect("child LabelFile::builder failed");
-        label.force_compile_all_regex()
+        label.__force_compile_all_regex()
     };
 
     let mut stdout = std::io::stdout().lock();
@@ -130,7 +130,7 @@ fn run_parent(fc: &PathBuf, n: usize) {
         }
     }
 
-    // Wait until every child has finished `Label::new + force_compile_all_regex`.
+    // Wait until every child has finished `Label::new + __force_compile_all_regex`.
     for (i, (_, ref mut out)) in children.iter_mut().enumerate() {
         let mut reader = BufReader::new(out);
         let mut line = String::new();
