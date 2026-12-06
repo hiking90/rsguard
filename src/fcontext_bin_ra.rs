@@ -254,8 +254,11 @@ pub(crate) fn write(archive: &RaArchive) -> Result<Vec<u8>> {
         return Err(Error::invalid_data("fcontext_bin_ra: sidtab too large"));
     }
     out.extend_from_slice(&(nel as u32).to_le_bytes());
-    for ctx in &archive.sidtab {
+    // Each context's 1-based id, its first position in the table.
+    let mut ids: std::collections::HashMap<&str, u32> = std::collections::HashMap::new();
+    for (i, ctx) in archive.sidtab.iter().enumerate() {
         write_short_string(&mut out, ctx)?;
+        ids.entry(ctx).or_insert(i as u32 + 1);
     }
 
     // Nodes
@@ -270,7 +273,7 @@ pub(crate) fn write(archive: &RaArchive) -> Result<Vec<u8>> {
         // literal specs
         out.extend_from_slice(&(node.literal_specs.len() as u32).to_le_bytes());
         for lit in &node.literal_specs {
-            let ctx_id = sid_lookup(&archive.sidtab, &lit.ctx_raw)?;
+            let ctx_id = sid_lookup(&ids, &lit.ctx_raw)?;
             out.extend_from_slice(&ctx_id.to_le_bytes());
             out.extend_from_slice(&lit.lineno.to_le_bytes());
             write_short_string(&mut out, &lit.regex_str)?;
@@ -280,7 +283,7 @@ pub(crate) fn write(archive: &RaArchive) -> Result<Vec<u8>> {
         // regex specs
         out.extend_from_slice(&(node.regex_specs.len() as u32).to_le_bytes());
         for rx in &node.regex_specs {
-            let ctx_id = sid_lookup(&archive.sidtab, &rx.ctx_raw)?;
+            let ctx_id = sid_lookup(&ids, &rx.ctx_raw)?;
             out.extend_from_slice(&ctx_id.to_le_bytes());
             out.extend_from_slice(&rx.lineno.to_le_bytes());
             write_short_string(&mut out, &rx.regex_str)?;
@@ -315,12 +318,10 @@ fn write_short_string(out: &mut Vec<u8>, s: &str) -> Result<()> {
     Ok(())
 }
 
-fn sid_lookup(sidtab: &[Cow<'static, str>], ctx: &str) -> Result<u32> {
-    let pos = sidtab
-        .iter()
-        .position(|c| c.as_ref() == ctx)
-        .ok_or_else(|| Error::invalid_data("fcontext_bin_ra: ctx not in sidtab"))?;
-    Ok((pos + 1) as u32)
+fn sid_lookup(ids: &std::collections::HashMap<&str, u32>, ctx: &str) -> Result<u32> {
+    ids.get(ctx)
+        .copied()
+        .ok_or_else(|| Error::invalid_data("fcontext_bin_ra: ctx not in sidtab"))
 }
 
 // ============================================================================
@@ -539,9 +540,7 @@ fn ra_version_self() -> String {
 
 fn read_string(r: &mut Bytes<'_>, len: usize) -> Result<String> {
     let bytes = r.read_bytes(len)?;
-    std::str::from_utf8(bytes)
-        .map(str::to_owned)
-        .map_err(|e| Error::not_utf8("fcontext_bin_ra: read_string", e))
+    crate::text::utf8(bytes, "fcontext_bin_ra: read_string").map(str::to_owned)
 }
 
 /// Deserialize a regex-automata dense DFA from its byte slice (the
