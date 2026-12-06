@@ -81,6 +81,7 @@ use crate::fcontext_bin_common::lookup_sid;
 /// Encoding of every regex spec's `dfa_bytes` in an archive: the writer
 /// picks one and stamps it in the header.
 pub(crate) use crate::label_file::BinRaEncoding as DfaKind;
+use crate::label_file::FileKind;
 
 /// Magic at the head of every .bin.ra. "CBAR" in little-endian read order.
 pub const MAGIC: u32 = 0x5241_4243;
@@ -181,7 +182,7 @@ pub(crate) struct RaLiteralSpec {
     pub lineno: u32,
     pub regex_str: Cow<'static, str>,
     pub literal_match: Cow<'static, str>,
-    pub file_kind: u8,
+    pub file_kind: FileKind,
 }
 
 #[derive(Debug)]
@@ -190,7 +191,7 @@ pub(crate) struct RaRegexSpec {
     pub lineno: u32,
     pub regex_str: Cow<'static, str>,
     pub prefix_len: u16,
-    pub file_kind: u8,
+    pub file_kind: FileKind,
     /// Serialized DFA bytes for `from_bytes`.
     ///
     /// - [`Cow::Owned`] when the archive was parsed from a heap buffer
@@ -278,7 +279,7 @@ pub(crate) fn write(archive: &RaArchive) -> Result<Vec<u8>> {
             out.extend_from_slice(&lit.lineno.to_le_bytes());
             write_short_string(&mut out, &lit.regex_str)?;
             write_short_string(&mut out, &lit.literal_match)?;
-            out.push(lit.file_kind);
+            out.push(u8::from(lit.file_kind));
         }
         // regex specs
         out.extend_from_slice(&(node.regex_specs.len() as u32).to_le_bytes());
@@ -288,7 +289,7 @@ pub(crate) fn write(archive: &RaArchive) -> Result<Vec<u8>> {
             out.extend_from_slice(&rx.lineno.to_le_bytes());
             write_short_string(&mut out, &rx.regex_str)?;
             out.extend_from_slice(&rx.prefix_len.to_le_bytes());
-            out.push(rx.file_kind);
+            out.push(u8::from(rx.file_kind));
             if rx.dfa_bytes.len() > u32::MAX as usize {
                 return Err(Error::invalid_data("fcontext_bin_ra: dfa blob too large"));
             }
@@ -477,7 +478,9 @@ where
             let lineno = r.read_u32_le()?;
             let regex_str = take_str(&mut r, &mut take_blob)?;
             let literal_match = take_str(&mut r, &mut take_blob)?;
-            let file_kind = r.read_u8()?;
+            // A kind above the last one fails the read, as libselinux's
+            // v6 reader fails it, so a graft cannot stop partway.
+            let file_kind = FileKind::try_from(r.read_u8()?)?;
             literal_specs.push(RaLiteralSpec {
                 ctx_raw,
                 lineno,
@@ -495,7 +498,7 @@ where
             let lineno = r.read_u32_le()?;
             let regex_str = take_str(&mut r, &mut take_blob)?;
             let prefix_len = r.read_u16()?;
-            let file_kind = r.read_u8()?;
+            let file_kind = FileKind::try_from(r.read_u8()?)?;
             let dfa_len = r.read_u32_le()? as usize;
             // Skip padding bytes inserted by the writer to align the
             // DFA blob's archive-relative offset to DFA_ALIGNMENT.
@@ -645,14 +648,14 @@ mod tests {
                     lineno: 7,
                     regex_str: Cow::Owned("/etc/passwd".to_owned()),
                     literal_match: Cow::Owned("/etc/passwd".to_owned()),
-                    file_kind: 0,
+                    file_kind: FileKind::All,
                 }],
                 regex_specs: vec![RaRegexSpec {
                     ctx_raw: Cow::Owned("system_u:object_r:bin_t:s0".to_owned()),
                     lineno: 42,
                     regex_str: Cow::Owned("/bin/.*".to_owned()),
                     prefix_len: 5,
-                    file_kind: 0,
+                    file_kind: FileKind::All,
                     dfa_bytes: Cow::Owned(dfa_bytes),
                 }],
             }],

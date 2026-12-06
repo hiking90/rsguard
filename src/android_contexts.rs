@@ -24,6 +24,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use crate::errors::{Error, Result};
+use crate::text;
 
 /// One kind of Android context file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -327,15 +328,16 @@ impl ServiceContexts {
     }
 
     fn add(&mut self, data: &[u8], path: &Path) -> Result<()> {
-        for (idx, line) in data.split(|&b| b == b'\n').enumerate() {
+        // libselinux reads each line with `getline` and splits it on C
+        // `isspace` (`read_spec_entries`); a line ends at its first NUL,
+        // since the reader measures it with `strlen`.
+        for (idx, line) in text::c_lines(data).enumerate() {
             let malformed = |reason| Error::MalformedLine {
                 path: path.to_owned(),
                 lineno: idx + 1,
                 reason,
             };
-            let mut fields = line
-                .split(u8::is_ascii_whitespace)
-                .filter(|f| !f.is_empty());
+            let mut fields = text::fields(line);
             let Some(key) = fields.next() else { continue };
             if key[0] == b'#' {
                 continue;
@@ -452,9 +454,14 @@ impl PropertyContexts {
     }
 
     fn add(&mut self, data: &[u8], path: &Path) -> Result<()> {
+        // `init` splits the file on `\n`, trims each line and splits it
+        // into fields on C `isspace` (`Trim`, `SpaceTokenizer`). It keeps
+        // a NUL as an ordinary byte; a line that is not UTF-8 cannot be
+        // held here and is skipped.
+        let is_space = |c: char| u8::try_from(c).is_ok_and(text::is_c_space);
         for (idx, line) in data.split(|&b| b == b'\n').enumerate() {
-            let line = match std::str::from_utf8(line) {
-                Ok(l) => l.trim(),
+            let line = match std::str::from_utf8(text::trim(line)) {
+                Ok(l) => l,
                 Err(_) => {
                     self.skip(path, idx + 1, "not valid UTF-8");
                     continue;
@@ -463,7 +470,7 @@ impl PropertyContexts {
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
-            let mut fields = line.split_ascii_whitespace();
+            let mut fields = line.split(is_space).filter(|f| !f.is_empty());
             let name = fields.next().expect("trimmed line is non-empty");
             let Some(ctx) = fields.next() else {
                 self.skip(path, idx + 1, "no context");

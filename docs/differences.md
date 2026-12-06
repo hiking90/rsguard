@@ -49,6 +49,16 @@ item applies on every target, Android included, unless it names one.
   component fails the load, as in 3.12.
 - On Linux, a `.subs` line is read whole; libselinux reads it in
   1024-byte pieces, so it splits a longer line into several.
+- A subset (`LabelFileBuilder::subset`) keeps a spec whose first path
+  component equals the subset's, for literal and regex patterns alike.
+  libselinux 3.12 compares a literal pattern's first component only for
+  that component's length (`strncmp`), so the subset `/usr` also keeps a
+  literal `/us/x`. As in libselinux, the subset does not apply to a
+  compiled v6 `.bin`; rsguard also leaves it off a v5 `.bin`, which
+  libselinux does not load, and applies it to a `.bin.ra`, which stands
+  in for the text. A malformed subset fails the load at the first text
+  or `.bin.ra` input, even an empty one; libselinux checks it on each
+  line, so an input without lines passes.
 - The check of a validating load is given to that load alone
   (`LabelFileBuilder::validate_with`); libselinux's
   `SELINUX_CB_VALIDATE` callback applies to every handle of the
@@ -302,4 +312,5 @@ item applies on every target, Android included, unless it names one.
   libselinux on the same system.
 - `PropertyContexts` follows `init`'s property_info rules (`exact`
   entries match whole names only) rather than libselinux's prefix-only
-  property backend.
+  property backend. A line that is not UTF-8 is logged and skipped,
+  where `init` reads its bytes.

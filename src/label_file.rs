@@ -842,7 +842,7 @@ fn emit_node<'a>(
             lineno: lit.lineno as u32,
             regex_str: lit.regex_str.clone(),
             literal_match: lit.literal_match.clone(),
-            file_kind: u8::from(lit.file_kind),
+            file_kind: lit.file_kind,
         });
     }
 
@@ -887,7 +887,7 @@ fn emit_node<'a>(
             lineno: rx.lineno as u32,
             regex_str: rx.regex_str.clone(),
             prefix_len: rx.prefix_len as u16,
-            file_kind: u8::from(rx.file_kind),
+            file_kind: rx.file_kind,
             dfa_bytes: std::borrow::Cow::Owned(dfa_bytes),
         });
     }
@@ -1688,12 +1688,10 @@ impl LabelFile {
             // lives on `self.mmap_regions`. `LabelFile::root` is
             // declared above `mmap_regions`, so field-drop order
             // guarantees every borrow expires before the mapping is
-            // torn down at LabelFile drop time. A graft that fails
-            // partway pops the mapping early; that relies on the graft
-            // leaving borrows only in this input's specs and in the
-            // stems of nodes it created, all of which `remove_input`
-            // deletes first (see the `Err` arm after `graft_bin_ra`).
-            // See the `read_mmap` safety contract.
+            // torn down at LabelFile drop time. The graft cannot fail
+            // once started (`read_mmap` checks every field it reads), so
+            // no partly grafted input is ever unmapped. See the
+            // `read_mmap` safety contract.
             let archive =
                 unsafe { crate::fcontext_bin_ra::read_mmap(mmap.as_slice(), want_sha.as_ref())? };
             Ok((archive, mmap, len))
@@ -1718,15 +1716,7 @@ impl LabelFile {
 
         // The nodes the subset keeps, decided once for the check and the
         // graft below.
-        let keep = match subset_keep(&archive.nodes, prefix) {
-            Ok(keep) => keep,
-            Err(e) => {
-                // Drop the archive's borrows before the mapping.
-                drop(archive);
-                self.mmap_regions.pop();
-                return Ok(BinRaLoad::Unusable(e));
-            }
-        };
+        let keep = subset_keep(&archive.nodes, prefix);
 
         // Validate before grafting so a rejected archive adds no specs
         // to the tree. Each distinct context is checked once, and the
@@ -1747,35 +1737,15 @@ impl LabelFile {
             }
         }
 
-        let num_specs = self.num_specs;
-        match self.graft_bin_ra(archive, &keep, inputno) {
-            Ok(()) => {
-                // Mix the .bin.ra bytes into the load digest only once
-                // grafted, so a downstream restorecon partial-match
-                // digest lists the source the specs came from and not
-                // an archive the load fell back from.
-                let mapped = self.mmap_regions.last().expect("pushed above");
-                digest.add_specific(mapped.as_slice(), &candidate);
-                self.grafted_archives += 1;
-                Ok(BinRaLoad::Loaded)
-            }
-            Err(e) => {
-                // The graft can fail after it inserted the specs of
-                // earlier nodes (a later spec's file kind is out of
-                // range; `read_mmap` does not check it). Take them out
-                // before the caller parses the text with the same input
-                // number, or both sets would be in the tree. With them
-                // gone nothing borrows from the mapping, so it is
-                // unmapped too: the archive was dropped in
-                // `graft_bin_ra`, and every node the graft created (its
-                // stem borrowed from the mapping) held only this input's
-                // specs or such nodes, so `remove_input` pruned it.
-                self.remove_input(inputno);
-                self.num_specs = num_specs;
-                self.mmap_regions.pop();
-                Ok(BinRaLoad::Unusable(e))
-            }
-        }
+        self.graft_bin_ra(archive, &keep, inputno);
+        // Mix the .bin.ra bytes into the load digest only once grafted,
+        // so a downstream restorecon partial-match digest lists the
+        // source the specs came from and not an archive the load fell
+        // back from.
+        let mapped = self.mmap_regions.last().expect("pushed above");
+        digest.add_specific(mapped.as_slice(), &candidate);
+        self.grafted_archives += 1;
+        Ok(BinRaLoad::Loaded)
     }
 
     /// Graft an [`crate::fcontext_bin_ra::RaArchive`] into the live
@@ -1788,7 +1758,7 @@ impl LabelFile {
         archive: crate::fcontext_bin_ra::RaArchive,
         keep: &[bool],
         inputno: u8,
-    ) -> Result<()> {
+    ) {
         let dfa_kind = archive.dfa_kind;
 
         // The live path of each archive node, `None` for one the subset
@@ -1807,14 +1777,14 @@ impl LabelFile {
                 live_paths.push(None);
                 continue;
             }
-            // A kept node's parent is kept too (see `subset_keep`).
+            // A parent comes before its child (`read_mmap` refuses
+            // another order), and a kept node's parent is kept too
+            // (`subset_keep`).
             let parent_path = match parent {
                 None => Vec::new(),
-                Some(p) => live_paths
-                    .get(p as usize)
-                    .cloned()
-                    .flatten()
-                    .ok_or_else(|| Error::invalid_data("bin_ra: dangling parent"))?,
+                Some(p) => live_paths[p as usize]
+                    .clone()
+                    .expect("a kept node's parent is kept"),
             };
             let is_root = i == 0 && parent.is_none();
 
@@ -1837,7 +1807,7 @@ impl LabelFile {
                     literal_match: lit.literal_match,
                     lineno: lit.lineno as usize,
                     inputno: inputno as usize,
-                    file_kind: FileKind::try_from(lit.file_kind)?,
+                    file_kind: lit.file_kind,
                     flat_v3_7: OnceLock::new(),
                 });
                 self.num_specs += 1;
@@ -1857,7 +1827,7 @@ impl LabelFile {
                     dfa_bytes: Some(rx.dfa_bytes),
                     dfa_kind,
                     prefix_len: rx.prefix_len as usize,
-                    file_kind: FileKind::try_from(rx.file_kind)?,
+                    file_kind: rx.file_kind,
                     inputno: inputno as usize,
                     lineno: rx.lineno as usize,
                     flat_v3_7: OnceLock::new(),
@@ -1867,7 +1837,6 @@ impl LabelFile {
 
             live_paths.push(Some(live_path));
         }
-        Ok(())
     }
 
     fn process_text(
@@ -2176,7 +2145,7 @@ impl LabelFile {
         // on first lookup, as for text-loaded specs, except that a
         // validating load compiles them all now and fails on one that
         // does not compile, as a validating text load does.
-        Self::graft_into(&mut self.root, root, inputno, &mut self.num_specs)?;
+        Self::graft_into(&mut self.root, root, inputno, &mut self.num_specs);
         if self.validation.is_some() {
             Self::compile_input_regexes(&self.root, inputno)?;
         }
@@ -2284,7 +2253,7 @@ impl LabelFile {
         bin: crate::fcontext_bin::BinNode,
         inputno: u8,
         num_specs: &mut usize,
-    ) -> Result<()> {
+    ) {
         for lit in bin.literal_specs {
             node.literal_specs.push(LiteralSpec {
                 ctx_raw: Cow::Owned(lit.ctx_raw),
@@ -2292,7 +2261,7 @@ impl LabelFile {
                 literal_match: Cow::Owned(lit.literal_match),
                 lineno: 0,
                 inputno: inputno as usize,
-                file_kind: FileKind::try_from(lit.file_kind)?,
+                file_kind: lit.file_kind,
                 flat_v3_7: OnceLock::new(),
             });
             *num_specs += 1;
@@ -2302,7 +2271,7 @@ impl LabelFile {
                 ctx_raw: Cow::Owned(rspec.ctx_raw),
                 regex_str: Cow::Owned(rspec.regex_str),
                 prefix_len: rspec.prefix_len as usize,
-                file_kind: FileKind::try_from(rspec.file_kind)?,
+                file_kind: rspec.file_kind,
                 inputno: inputno as usize,
                 lineno: rspec.lineno as usize,
                 ..Default::default()
@@ -2311,9 +2280,8 @@ impl LabelFile {
         }
         for child in bin.children {
             let idx = node.child_index(&child.stem, || Cow::Owned(child.stem.clone()));
-            Self::graft_into(&mut node.children[idx], child, inputno, num_specs)?;
+            Self::graft_into(&mut node.children[idx], child, inputno, num_specs);
         }
-        Ok(())
     }
 }
 
@@ -3851,12 +3819,9 @@ fn parse_subs(buffer: &[u8], path: &Path, subs: &mut SubsTable) -> Result<()> {
 /// ([`LabelFileBuilder::subset`]) keeps. A node below the root whose
 /// stem is not the prefix's component is left out with everything under
 /// it, as [`LabelFile::insert_spec`] leaves out a text spec whose first
-/// stem differs; the root's own specs are kept. Fails on a node whose
-/// parent does not come before it.
-fn subset_keep(
-    nodes: &[crate::fcontext_bin_ra::RaNode],
-    prefix: Option<&str>,
-) -> Result<Vec<bool>> {
+/// stem differs; the root's own specs are kept. A parent comes before
+/// its child, as `read_mmap` checks.
+fn subset_keep(nodes: &[crate::fcontext_bin_ra::RaNode], prefix: Option<&str>) -> Vec<bool> {
     let mut keep = Vec::with_capacity(nodes.len());
     for (i, node) in nodes.iter().enumerate() {
         let kept = match node.parent {
@@ -3865,16 +3830,14 @@ fn subset_keep(
             None if i == 0 => true,
             None => prefix.is_none_or(|p| p[1..] == *node.stem),
             Some(p) => {
-                let parent_kept = *keep
-                    .get(p as usize)
-                    .ok_or_else(|| Error::invalid_data("bin_ra: dangling parent"))?;
+                let parent_kept = keep[p as usize];
                 let below_root = p == 0 && nodes[0].parent.is_none();
                 parent_kept && (!below_root || prefix.is_none_or(|x| x[1..] == *node.stem))
             }
         };
         keep.push(kept);
     }
-    Ok(keep)
+    keep
 }
 
 /// Refuse a [`LabelFileBuilder::subset`] that is not `/` and one path
@@ -6237,13 +6200,13 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// A graft that fails partway (a later spec's file kind is out of
-    /// range, which `read_mmap` does not check) leaves none of the
-    /// archive's specs behind: the load falls back to the text alone,
-    /// and a validating load does not take the archive's specs for
-    /// duplicates of the text's.
+    /// An archive whose last spec has a file kind out of range passes
+    /// the stamp check, but the reader refuses it, as libselinux's v6
+    /// reader refuses such a byte, so nothing of it is grafted: the load
+    /// falls back to the text alone, and a validating load does not take
+    /// the archive's specs for duplicates of the text's.
     #[test]
-    fn failed_graft_leaves_only_the_text() {
+    fn damaged_archive_leaves_only_the_text() {
         let dir =
             std::env::temp_dir().join(format!("rsguard-partial-graft-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -6268,29 +6231,20 @@ mod tests {
         assert_eq!(grafted.grafted_archives(), 1);
         assert!(grafted.digest_specfile_list().contains(&ra));
 
-        let mut archive = crate::fcontext_bin_ra::read(&bytes, None).unwrap();
-        let with_specs = |n: &crate::fcontext_bin_ra::RaNode| {
-            !n.literal_specs.is_empty() || !n.regex_specs.is_empty()
-        };
-        assert!(
-            archive.nodes.iter().filter(|n| with_specs(n)).count() >= 2,
-            "specs before the damaged one"
-        );
-        let last = archive
-            .nodes
-            .iter_mut()
-            .rev()
-            .find(|n| with_specs(n))
-            .unwrap();
-        match last.regex_specs.last_mut() {
-            Some(rx) => rx.file_kind = u8::MAX,
-            None => last.literal_specs.last_mut().unwrap().file_kind = u8::MAX,
-        }
-        let written = crate::fcontext_bin_ra::write(&archive).unwrap();
-        // The damage passes the reader and the stamp check, so it is the
-        // graft that fails.
+        // A regex spec's kind byte follows its pattern and its u16
+        // prefix length; `/c/z(/.*)?` is the last spec written.
+        let pattern = b"/c/z(/.*)?";
+        let at = bytes
+            .windows(pattern.len())
+            .position(|w| w == pattern)
+            .expect("pattern in the archive")
+            + pattern.len()
+            + 2;
+        let mut written = bytes.clone();
+        assert_eq!(written[at], u8::from(FileKind::All));
+        written[at] = u8::MAX;
         let stamp = crate::fcontext_bin_ra::sha256_of(text.as_bytes());
-        crate::fcontext_bin_ra::read(&written, Some(&stamp)).expect("reader accepts it");
+        crate::fcontext_bin_ra::read(&written, Some(&stamp)).expect_err("reader refuses it");
         std::fs::write(&ra, written).unwrap();
 
         for validate in [false, true] {

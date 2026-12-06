@@ -147,6 +147,31 @@ fn service_errors_fail_the_load_like_libselinux() {
     assert!(ServiceContexts::open(Vec::<PathBuf>::new()).is_err());
 }
 
+/// Fields split on C `isspace`, which includes `\v`, in both readers.
+/// libselinux's service reader ends a line at a NUL (`strlen`); `init`'s
+/// property reader keeps it as a byte of the field. Neither trims a
+/// non-ASCII space such as U+00A0.
+#[test]
+fn readers_split_lines_as_their_c_readers_do() {
+    let s = ServiceContexts::from_bytes(b"a\x0bu:object_r:x:s0\n").unwrap();
+    assert_eq!(s.lookup("a"), Some("u:object_r:x:s0"));
+    match ServiceContexts::from_bytes(b"a\0b u:object_r:x:s0\n") {
+        Err(Error::MalformedLine { reason, .. }) => assert!(reason.contains("missing")),
+        other => panic!("expected MalformedLine, got {other:?}"),
+    }
+    let s = ServiceContexts::from_bytes(b"a u:object_r:x:s0\0 junk\n").unwrap();
+    assert_eq!(s.lookup("a"), Some("u:object_r:x:s0"));
+
+    let p = PropertyContexts::from_bytes(b"\x0ba.\x0bu:object_r:x:s0\x0bexact\x0b\n").unwrap();
+    assert_eq!(p.skipped_lines(), 0);
+    assert_eq!(p.lookup("a."), Some("u:object_r:x:s0"));
+    assert_eq!(p.lookup("a.b"), None, "an exact entry");
+    let p = PropertyContexts::from_bytes(b"b\0c. u:object_r:y:s0\n").unwrap();
+    assert_eq!(p.lookup("b\0c.d"), Some("u:object_r:y:s0"));
+    let p = PropertyContexts::from_bytes("c. u:object_r:z:s0\u{a0}\n".as_bytes()).unwrap();
+    assert_eq!(p.lookup("c.d"), Some("u:object_r:z:s0\u{a0}"));
+}
+
 #[test]
 fn default_paths_resolve_under_a_root() {
     let root =

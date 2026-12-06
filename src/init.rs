@@ -46,6 +46,14 @@ pub struct Selinux {
     avc: Avc,
 }
 
+/// What the one-time init decided, kept for the life of the process.
+struct Instance {
+    handle: Result<Selinux>,
+    /// The selinuxfs mount was found, so a failed `handle` means the AVC
+    /// could not be built rather than that SELinux is off.
+    selinuxfs_found: bool,
+}
+
 impl std::fmt::Debug for Selinux {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Selinux")
@@ -96,41 +104,49 @@ impl Selinux {
     /// call's result, success or error, is returned for the rest of
     /// the process.
     pub fn as_self() -> Result<&'static Self> {
-        static INSTANCE: OnceLock<Result<Selinux>> = OnceLock::new();
-        let result = INSTANCE
-            .get_or_init(|| {
-                let page_size = page_size();
-                match Self::init_mount() {
-                    Ok(path) => {
-                        // Use `from_mount` (not `Avc::new`) so the AVC
-                        // construction here does not recursively call
-                        // back into `Selinux::as_self` — that path
-                        // goes through `Status::new → Selinux::as_self`
-                        // and deadlocks the `OnceLock` from the same
-                        // thread.
-                        let avc = Avc::from_mount(&path, page_size).map_err(|err| {
-                            log::error!("Failed to initialize AVC: {}", err);
-                            err
-                        })?;
-
-                        Ok(Selinux {
-                            page_size,
-                            path,
-                            avc,
-                        })
-                    }
-                    Err(err) => {
-                        log::error!("Failed to initialize SELinux mount: {}", err);
-                        Err(err)
-                    }
-                }
-            })
-            .as_ref();
-
         // No netlink listener is started here: a library-spawned thread
         // would make every later `setcon` subject to the kernel's
         // bounded-transition rule. See `NetlinkListener`.
-        result.map_err(Clone::clone)
+        Self::instance().handle.as_ref().map_err(Clone::clone)
+    }
+
+    /// The one-time init behind [`as_self`](Self::as_self) and
+    /// [`selinuxfs_found`](Self::selinuxfs_found).
+    fn instance() -> &'static Instance {
+        static INSTANCE: OnceLock<Instance> = OnceLock::new();
+        INSTANCE.get_or_init(|| {
+            let page_size = page_size();
+            match Self::init_mount() {
+                Ok(path) => {
+                    // Use `from_mount` (not `Avc::new`) so the AVC
+                    // construction here does not recursively call back
+                    // into `Selinux::as_self` — that path goes through
+                    // `Status::new → Selinux::as_self` and deadlocks the
+                    // `OnceLock` from the same thread.
+                    let handle = Avc::from_mount(&path, page_size)
+                        .map_err(|err| {
+                            log::error!("Failed to initialize AVC: {}", err);
+                            err
+                        })
+                        .map(|avc| Selinux {
+                            page_size,
+                            path,
+                            avc,
+                        });
+                    Instance {
+                        handle,
+                        selinuxfs_found: true,
+                    }
+                }
+                Err(err) => {
+                    log::error!("Failed to initialize SELinux mount: {}", err);
+                    Instance {
+                        handle: Err(err),
+                        selinuxfs_found: false,
+                    }
+                }
+            }
+        })
     }
 
     /// [`as_self`](Self::as_self) with any failure reported as
@@ -165,11 +181,13 @@ impl Selinux {
         Self::as_self().is_ok()
     }
 
-    /// `true` when a selinuxfs mount is found, whether or not
-    /// [`as_self`](Self::as_self) could build its handle on it (the AVC
-    /// also needs the status page). Probes the mount again on every call.
+    /// `true` when the one-time init found a selinuxfs mount, whether or
+    /// not [`as_self`](Self::as_self) could build its handle on it (the
+    /// AVC also needs the status page). Decided once with the handle, as
+    /// libselinux 3.12's `avc_init_once` latches `selinux_enabled` and
+    /// `avc_ok` (1845375b): a mount that appears later is not seen.
     pub(crate) fn selinuxfs_found() -> bool {
-        Self::init_mount().is_ok()
+        Self::instance().selinuxfs_found
     }
 
     /// Returns `true` when SELinux is enabled **and** the configured

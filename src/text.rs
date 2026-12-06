@@ -31,6 +31,13 @@ pub(crate) fn trim_start(s: &[u8]) -> &[u8] {
     &s[n..]
 }
 
+/// `s` without its leading and trailing [`is_c_space`] bytes.
+pub(crate) fn trim(s: &[u8]) -> &[u8] {
+    let s = trim_start(s);
+    let n = s.iter().rev().take_while(|&&b| is_c_space(b)).count();
+    &s[..s.len() - n]
+}
+
 /// `s` split at its first [`is_c_space`] byte: the token before it and
 /// the rest from it on (empty when there is none).
 pub(crate) fn split_token(s: &[u8]) -> (&[u8], &[u8]) {
@@ -69,6 +76,9 @@ mod tests {
         assert_eq!(trim_start(b" \t\x0b\x0cx y"), b"x y");
         // U+3000 is not C whitespace.
         assert_eq!(trim_start("\u{3000}x".as_bytes()), "\u{3000}x".as_bytes());
+        assert_eq!(trim(b"\x0b a b\r\n\x0c"), b"a b");
+        assert_eq!(trim(b" \t "), b"");
+        assert_eq!(trim("x\u{a0}".as_bytes()), "x\u{a0}".as_bytes());
         assert_eq!(split_token(b"ab\tc d"), (&b"ab"[..], &b"\tc d"[..]));
         assert_eq!(split_token(b"ab"), (&b"ab"[..], &b""[..]));
         let f: Vec<&[u8]> = fields(b" a\x0bb  c\r").collect();
