@@ -106,34 +106,27 @@ fn parse_securetty(data: &[u8]) -> Vec<String> {
         .collect()
 }
 
-fn customizable_list(root: &PolicyRoot) -> Result<Arc<Vec<String>>> {
-    if let Ok(g) = caches().customizable.read() {
-        if let Some(list) = g.as_ref() {
-            return Ok(Arc::clone(list));
+/// The type list in file `idx` of `root`, parsed with `parse`; empty
+/// when the file is missing. The system root's list is read once into
+/// `slot` and kept until a policy load, as libselinux keeps its own;
+/// another root's is read on every call.
+fn type_list(
+    root: &PolicyRoot,
+    slot: &RwLock<Option<Arc<Vec<String>>>>,
+    idx: FilePathIndex,
+    parse: fn(&[u8]) -> Vec<String>,
+) -> Result<Arc<Vec<String>>> {
+    let cached = std::ptr::eq(root, PolicyRoot::system());
+    if cached {
+        if let Some(list) = slot.read().ok().and_then(|g| g.clone()) {
+            return Ok(list);
         }
     }
-    let list = Arc::new(
-        read_optional(root, FilePathIndex::CustomizableTypes)?
-            .map_or_else(Vec::new, |d| parse_customizable(&d)),
-    );
-    if let Ok(mut g) = caches().customizable.write() {
-        *g = Some(Arc::clone(&list));
-    }
-    Ok(list)
-}
-
-fn securetty_list(root: &PolicyRoot) -> Result<Arc<Vec<String>>> {
-    if let Ok(g) = caches().securetty.read() {
-        if let Some(list) = g.as_ref() {
-            return Ok(Arc::clone(list));
+    let list = Arc::new(read_optional(root, idx)?.map_or_else(Vec::new, |d| parse(&d)));
+    if cached {
+        if let Ok(mut g) = slot.write() {
+            *g = Some(Arc::clone(&list));
         }
-    }
-    let list = Arc::new(
-        read_optional(root, FilePathIndex::SecurettyTypes)?
-            .map_or_else(Vec::new, |d| parse_securetty(&d)),
-    );
-    if let Ok(mut g) = caches().securetty.write() {
-        *g = Some(Arc::clone(&list));
     }
     Ok(list)
 }
@@ -149,17 +142,14 @@ pub(crate) fn is_customizable_type(type_name: &str) -> Result<bool> {
     Ok(list.iter().any(|t| t == type_name))
 }
 
-/// The `customizable_types` of `root`. The system root's list is read
-/// once and kept until a policy load, as libselinux keeps its own;
-/// another root's is read on every call.
+/// The `customizable_types` of `root`, kept as [`type_list`] describes.
 pub(crate) fn customizable_types(root: &PolicyRoot) -> Result<Arc<Vec<String>>> {
-    if std::ptr::eq(root, PolicyRoot::system()) {
-        return customizable_list(root);
-    }
-    Ok(Arc::new(
-        read_optional(root, FilePathIndex::CustomizableTypes)?
-            .map_or_else(Vec::new, |d| parse_customizable(&d)),
-    ))
+    type_list(
+        root,
+        &caches().customizable,
+        FilePathIndex::CustomizableTypes,
+        parse_customizable,
+    )
 }
 
 /// `true` iff `type_name` appears in `securetty_types`. Missing file
@@ -173,13 +163,12 @@ pub(crate) fn is_securetty_type(type_name: &str) -> Result<bool> {
 
 /// The `securetty_types` of `root`, kept like [`customizable_types`].
 pub(crate) fn securetty_types(root: &PolicyRoot) -> Result<Arc<Vec<String>>> {
-    if std::ptr::eq(root, PolicyRoot::system()) {
-        return securetty_list(root);
-    }
-    Ok(Arc::new(
-        read_optional(root, FilePathIndex::SecurettyTypes)?
-            .map_or_else(Vec::new, |d| parse_securetty(&d)),
-    ))
+    type_list(
+        root,
+        &caches().securetty,
+        FilePathIndex::SecurettyTypes,
+        parse_securetty,
+    )
 }
 
 /// Resolve a default type for `role` from the policy's `default_type`
