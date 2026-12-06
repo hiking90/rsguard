@@ -64,7 +64,7 @@
 //! exist for rsguard's own tests, benches and examples. They are not
 //! part of the API, and any release may change or remove them.
 
-#![warn(missing_docs, unnameable_types)]
+#![warn(missing_docs, missing_debug_implementations, unnameable_types)]
 
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
 compile_error!("This crate only supports Linux and Android operating systems");
@@ -94,6 +94,7 @@ mod fcontext_bin_v5;
 /// measure each parsing stage in isolation. Not part of the public
 /// API; semver does not apply.
 #[doc(hidden)]
+#[allow(missing_debug_implementations)]
 pub mod __bench {
     use crate::errors::Result;
     use crate::fcontext_bin_ra::SHA256_LEN as INNER_SHA256_LEN;

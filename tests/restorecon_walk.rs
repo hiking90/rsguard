@@ -589,7 +589,9 @@ fn a_failed_lookup_is_an_error_not_a_skip() {
     );
     std::fs::write(&fc, text).unwrap();
     let label = LabelFile::open(&fc).unwrap();
-    let err = label.lookup(root.join("f"), 0).err().expect("lookup fails");
+    let err = label
+        .lookup(root.join("f"), 0)
+        .expect_err("the lookup fails");
     assert_eq!(err.errno(), Some(rustix::io::Errno::INVAL), "{err}");
 
     let stats = dry_run(&label, &root);

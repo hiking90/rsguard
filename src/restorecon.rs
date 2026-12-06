@@ -512,6 +512,15 @@ pub struct RestoreconRun<'a, I> {
     progress: Option<Progress<'a>>,
 }
 
+impl<I> std::fmt::Debug for RestoreconRun<'_, I> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RestoreconRun")
+            .field("opts", &self.opts)
+            .field("progress_every", &self.progress.map(|p| p.every))
+            .finish_non_exhaustive()
+    }
+}
+
 /// Where and how often [`RestoreconRun::progress`] reports.
 #[derive(Clone, Copy)]
 struct Progress<'a> {

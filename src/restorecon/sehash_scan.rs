@@ -86,6 +86,7 @@ impl SehashEntry {
 ///
 /// Unlike libselinux, each [`run`](Self::run) returns only its own
 /// entries; libselinux appends them to a list kept across calls.
+#[derive(Debug)]
 pub struct SehashScan<'a> {
     label: &'a LabelFile,
     path: PathBuf,

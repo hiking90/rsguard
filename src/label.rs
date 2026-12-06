@@ -26,7 +26,7 @@ use crate::SecurityContext;
 /// fields used by [`LabelFile::lookup_best_match`] to choose between
 /// aliases are kept private — they are sorting state, not part of the
 /// match's external semantics.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct LookupRecord {
     context: SecurityContext,
     is_valid: bool,

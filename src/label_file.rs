@@ -621,6 +621,15 @@ pub struct LabelFile {
     mmap_regions: Vec<std::sync::Arc<Mmap>>,
 }
 
+impl std::fmt::Debug for LabelFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LabelFile")
+            .field("paths", &self.paths)
+            .field("num_specs", &self.num_specs)
+            .finish_non_exhaustive()
+    }
+}
+
 impl LabelFile {
     /// The base `file_contexts` files, in load order; empty when the
     /// specs came from [`LabelFile::from_bytes`]. Overlays are not
@@ -5029,7 +5038,7 @@ mod tests {
              /p)|(/q\tsystem_u:object_r:bad_t:s0\n",
         );
         for key in ["/p", "/q", "/p)|(/q"] {
-            let err = lf.lookup(key, 0).err().expect("the lookup fails");
+            let err = lf.lookup(key, 0).expect_err("the lookup fails");
             assert_eq!(err.errno(), Some(rustix::io::Errno::INVAL), "{key}");
         }
     }
@@ -5439,7 +5448,7 @@ mod tests {
         const INVAL: Option<rustix::io::Errno> = Some(rustix::io::Errno::INVAL);
         let tree = |lf: &LabelFile, key: &str| lf.lookup_as(key.as_bytes(), 0, LookupOrder::Tree);
         let array = |lf: &LabelFile, key: &str| lf.lookup_as(key.as_bytes(), 0, LookupOrder::Array);
-        let errno = |r: Result<LookupRecord>| r.err().expect("the lookup fails").errno();
+        let errno = |r: Result<LookupRecord>| r.expect_err("the lookup fails").errno();
 
         // `/.*` (root, line 2) outranks the broken spec (node `d`, line
         // 1): 3.12 tries node `d` first, 3.7 the later line.

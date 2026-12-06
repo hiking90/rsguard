@@ -46,6 +46,15 @@ pub struct Selinux {
     avc: Avc,
 }
 
+impl std::fmt::Debug for Selinux {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Selinux")
+            .field("path", &self.path)
+            .field("page_size", &self.page_size)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Selinux {
     /// libselinux 3.12's `init_selinuxmnt`: selinuxfs at
     /// `/sys/fs/selinux`, or none. Up to 3.11 it also tried `/selinux`
