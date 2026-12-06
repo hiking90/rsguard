@@ -265,6 +265,7 @@ impl PolicyRoot {
 
     /// `SELINUXTYPE` from the config, or `"targeted"` when it names
     /// none. For [`at`](Self::at), the directory's last component.
+    /// libselinux's `selinux_getpolicytype`.
     pub fn policy_type(&self) -> &str {
         &self.policy_type
     }

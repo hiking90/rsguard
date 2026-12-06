@@ -182,6 +182,7 @@ impl Selinux {
 
     /// `SELINUXTYPE` from `/etc/selinux/config`, or `"targeted"` when
     /// the config file is absent. [`PolicyRoot::system`]'s, read once.
+    /// libselinux's `selinux_getpolicytype`.
     ///
     /// [`PolicyRoot::system`]: crate::PolicyRoot::system
     pub fn policy_type(&self) -> &'static str {
@@ -211,6 +212,7 @@ impl Selinux {
     /// enforcing, `Ok(false)` if permissive, `Err` on I/O failure or
     /// malformed payload. Previously this folded all error cases to
     /// `false`, conflating "permissive" with "couldn't read".
+    /// libselinux's `security_getenforce`.
     ///
     /// This is the kernel's mode. The AVC may decide otherwise under an
     /// [`AvcMode`](crate::AvcMode); see [`Avc::is_enforcing`](crate::Avc::is_enforcing).
