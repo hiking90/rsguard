@@ -5393,13 +5393,16 @@ mod tests {
             .err()
             .unwrap();
         if cfg!(target_os = "android") {
-            assert_eq!(err.errno(), None, "{err}");
+            assert_eq!(err.errno(), Some(rustix::io::Errno::NOENT), "{err}");
         } else {
             assert_eq!(err.errno(), Some(rustix::io::Errno::INVAL), "{err}");
         }
         // An empty key: ENOENT without specs, EINVAL with them.
         let empty = LabelFile::from_bytes(b"").unwrap();
-        assert_eq!(empty.lookup("", 0).err().unwrap().errno(), None);
+        assert_eq!(
+            empty.lookup("", 0).err().unwrap().errno(),
+            Some(rustix::io::Errno::NOENT)
+        );
         assert!(!empty.partial_match("").unwrap());
         let err = lf.lookup("", 0).err().unwrap();
         assert_eq!(err.errno(), Some(rustix::io::Errno::INVAL), "{err}");
@@ -5454,10 +5457,9 @@ mod tests {
         assert_eq!(errno(array(&lf, "/d/b/x")), INVAL);
 
         // A `<<none>>` match ends the 3.12 walk before the ancestor's
-        // broken spec: no match (ENOENT, which a lookup reports by kind).
-        // 3.7 tries the later line first.
+        // broken spec: no match (ENOENT). 3.7 tries the later line first.
         let lf = label_with_broken_regex("/d/x.*\t<<none>>\n/.*\tu:r:default_t:s0\n", "/.*");
-        assert_eq!(errno(tree(&lf, "/d/xy")), None);
+        assert_eq!(errno(tree(&lf, "/d/xy")), Some(rustix::io::Errno::NOENT));
         assert_eq!(errno(array(&lf, "/d/xy")), INVAL);
     }
 

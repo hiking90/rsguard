@@ -35,8 +35,11 @@ use crate::{FileKind, SecurityClass, SecurityId};
 /// Result of a fallible function.
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// Underlying cause of an [`Error::Io`].
+/// Underlying cause of an [`Error::Io`]. It displays as the inner error
+/// and passes on that error's own source, so an error chain does not
+/// print the inner error twice.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub enum IoSource {
     /// `std::io::Error` (from `std::fs`, `BufReader`, sockets, …).
     /// Wrapped in `Arc` so `Error: Clone` stays cheap.
@@ -58,8 +61,8 @@ impl std::fmt::Display for IoSource {
 impl std::error::Error for IoSource {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            IoSource::Io(e) => Some(e.as_ref()),
-            IoSource::Errno(e) => Some(e),
+            IoSource::Io(e) => e.source(),
+            IoSource::Errno(_) => None,
         }
     }
 }
@@ -68,8 +71,11 @@ impl std::error::Error for IoSource {
 /// "no extra context" form (used by raw `read`/`write` on already-open
 /// file descriptors); `Path` adds the path the call was made on.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub enum IoContext {
+    /// No path: the call was made on an open file descriptor or socket.
     None,
+    /// The path the call was made on.
     Path(PathBuf),
 }
 
@@ -249,15 +255,15 @@ pub enum Error {
     /// An OS-level operation failed.
     ///
     /// Carries two independent axes — source (`std::io::Error` vs a
-    /// `rustix` errno) and context (none / path / named target) — so a
-    /// single variant covers every OS failure rsguard reports.
+    /// `rustix` errno) and context (none or a path) — so a single
+    /// variant covers every OS failure rsguard reports.
     #[error("{operation} failed{context} - {source}")]
     Io {
         /// Underlying cause: either `std::io::Error` or a `rustix` errno.
         source: IoSource,
         /// Short operation name (`"open"`, `"read"`, `"setxattr"`, …).
         operation: &'static str,
-        /// Optional filesystem/named-object target for richer diagnostics.
+        /// The path the call was made on, if any.
         context: IoContext,
         /// Where the error was built: the call site of the
         /// `#[track_caller]` helper that built it.
@@ -407,18 +413,45 @@ impl Error {
         }
     }
 
-    /// Best-effort recovery of the underlying `errno` for an `Io` error,
-    /// whether it originated from a `rustix` syscall or a `std::io::Error`.
-    /// Returns `None` for non-`Io` variants. Used to mirror libselinux's
-    /// `errno`-conditional control flow (e.g. permissive `EINVAL`
-    /// fallback in the AVC).
-    pub(crate) fn errno(&self) -> Option<rustix::io::Errno> {
+    /// The `errno` of an [`Error::Io`]: a `rustix` errno, or the OS error
+    /// code of a `std::io::Error`. An `io::Error` that rsguard built
+    /// without a code, such as a lookup that found no spec, counts as
+    /// `ENOENT` when its kind is `NotFound`. `None` for any other error.
+    pub fn errno(&self) -> Option<rustix::io::Errno> {
         match self {
             Error::Io { source, .. } => match source {
                 IoSource::Errno(e) => Some(*e),
-                IoSource::Io(e) => e.raw_os_error().map(rustix::io::Errno::from_raw_os_error),
+                IoSource::Io(e) => match (e.raw_os_error(), e.kind()) {
+                    (Some(n), _) => Some(rustix::io::Errno::from_raw_os_error(n)),
+                    (None, io::ErrorKind::NotFound) => Some(rustix::io::Errno::NOENT),
+                    (None, _) => None,
+                },
             },
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::error::Error as _;
+
+    /// `Error::Io` shows its cause in its own message, and the chain
+    /// below it holds the cause once: `IoSource` passes on only the
+    /// inner error's source. A chain printer shows the OS message twice
+    /// at most, not three times.
+    #[test]
+    fn an_io_error_chain_holds_its_cause_once() {
+        let errno = Error::from_errno("open", rustix::io::Errno::NOENT);
+        let io = Error::from_io_path("open", "/x", io::Error::from_raw_os_error(libc::ENOENT));
+        for err in [errno, io] {
+            let source = err.source().expect("Error::Io has a source");
+            assert!(source.source().is_none(), "{err}");
+            assert_eq!(err.errno(), Some(rustix::io::Errno::NOENT), "{err}");
+        }
+        let kind = Error::from_io_path("lookup", "/x", io::ErrorKind::NotFound.into());
+        assert_eq!(kind.errno(), Some(rustix::io::Errno::NOENT));
+        assert_eq!(Error::invalid_data("x").errno(), None);
     }
 }

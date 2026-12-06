@@ -64,7 +64,7 @@
 //! exist for rsguard's own tests, benches and examples. They are not
 //! part of the API, and any release may change or remove them.
 
-#![warn(missing_docs)]
+#![warn(missing_docs, unnameable_types)]
 
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
 compile_error!("This crate only supports Linux and Android operating systems");
@@ -254,7 +254,7 @@ pub use avc::{
 pub use avc_netlink::NetlinkListener;
 pub use check::{canonicalize_context, canonicalize_context_raw, check_context, check_context_raw};
 pub use context::SecurityContext;
-pub use errors::{Error, Result};
+pub use errors::{Error, IoContext, IoSource, Result};
 pub use init::Selinux;
 pub use label::{LabelDigest, LookupRecord, VerifyResult};
 pub use label_file::{

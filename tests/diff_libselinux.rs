@@ -2269,23 +2269,12 @@ fn rsguard_lookup(label: &rsguard::LabelFile, key: &str, aliases: &[&str]) -> Re
 
 /// A lookup's result in the shape of [`libselinux_lookup`].
 fn lookup_result(result: rsguard::Result<rsguard::LookupRecord>) -> Result<String, i32> {
-    result.map(|r| r.raw().to_owned()).map_err(|e| {
-        let mut source = std::error::Error::source(&e);
-        while let Some(s) = source {
-            if let Some(io) = s.downcast_ref::<std::io::Error>() {
-                match (io.raw_os_error(), io.kind()) {
-                    (Some(n), _) => return n,
-                    (None, std::io::ErrorKind::NotFound) => return libc::ENOENT,
-                    _ => {}
-                }
-            }
-            if let Some(errno) = s.downcast_ref::<rustix::io::Errno>() {
-                return errno.raw_os_error();
-            }
-            source = s.source();
-        }
-        panic!("rsguard error without an errno: {e}")
-    })
+    result
+        .map(|r| r.raw().to_owned())
+        .map_err(|e| match e.errno() {
+            Some(errno) => errno.raw_os_error(),
+            None => panic!("rsguard error without an errno: {e}"),
+        })
 }
 
 /// A `<<none>>` match ends the lookup (`ENOENT`) before a regex in an
