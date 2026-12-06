@@ -724,6 +724,7 @@ version = "0.1.0"
 dependencies = [
  "criterion",
  "env_logger",
+ "foldhash",
  "libc",
  "log",
  "lru",

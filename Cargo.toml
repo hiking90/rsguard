@@ -39,6 +39,9 @@ regex-automata = { version = "0.4", features = ["std", "dfa-build", "dfa-onepass
 regex-syntax = "0.8"
 libc = "0.2"
 lru = "0.18"
+# The hasher of lru's own map (through hashbrown), for the AVC's
+# per-thread copies and the class cache.
+foldhash = "0.2"
 sha1 = "0.10"
 sha2 = "0.10"
 

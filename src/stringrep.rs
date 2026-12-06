@@ -243,10 +243,14 @@ impl DiscoverClassNode {
 /// added once, when first named, and the cache is emptied on a policy
 /// load, so every access check reads it and almost none change it:
 /// readers go through a per-thread snapshot (`Published`).
+///
+/// An access check by name hashes the class name here, so the maps use
+/// foldhash, as the AVC's per-thread copies do. They hold only the
+/// policy's classes.
 #[derive(Default, Clone)]
 struct ClassCache {
-    by_name: HashMap<String, Arc<DiscoverClassNode>>,
-    by_value: HashMap<SecurityClass, Arc<DiscoverClassNode>>,
+    by_name: HashMap<String, Arc<DiscoverClassNode>, foldhash::fast::RandomState>,
+    by_value: HashMap<SecurityClass, Arc<DiscoverClassNode>, foldhash::fast::RandomState>,
 }
 
 static DISCOVER_CLASS_CACHE: OnceLock<Published<ClassCache>> = OnceLock::new();

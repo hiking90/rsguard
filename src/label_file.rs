@@ -559,9 +559,54 @@ pub(crate) struct SpecNode {
     /// is input, then line order; a compiled `.bin` keeps its own order.
     regex_specs: Vec<RegexSpec>,
     children: Vec<SpecNode>,
+    /// See [`Self::literals_by_key`].
+    literal_order: OnceLock<Vec<u32>>,
 }
 
 impl SpecNode {
+    /// Indices of `literal_specs` in the order of libselinux's sorted
+    /// literal array from 3.9 on (`compare_literal_spec`): by literal,
+    /// then later input first; ties keep the order they were added, as
+    /// glibc's `qsort` leaves them. Computed on first use, like
+    /// [`LabelFile::flat_spec_order`]: the tree does not change after
+    /// loading.
+    ///
+    /// libselinux finds a key's literal in this array by binary search
+    /// (`search_literal_spec`). A node can hold many literals (Fedora's
+    /// `/usr/bin` has 1190), and comparing every one took about 10% of
+    /// restorecon's time per file there.
+    fn literals_by_key(&self) -> &[u32] {
+        let order = self.literal_order.get_or_init(|| {
+            let mut order: Vec<u32> = (0..self.literal_specs.len() as u32).collect();
+            order.sort_by(|&a, &b| {
+                let (a, b) = (
+                    &self.literal_specs[a as usize],
+                    &self.literal_specs[b as usize],
+                );
+                a.literal_match
+                    .cmp(&b.literal_match)
+                    .then(b.inputno.cmp(&a.inputno))
+            });
+            order
+        });
+        debug_assert_eq!(order.len(), self.literal_specs.len(), "changed after use");
+        order
+    }
+
+    /// The first literal spec equal to `key`, in [`Self::literals_by_key`]
+    /// order, that `wanted` accepts: the scan `lookup_check_node` makes
+    /// from where `search_literal_spec` lands.
+    fn literal_equal_to(&self, key: &[u8], wanted: FileKind) -> Option<&LiteralSpec> {
+        let order = self.literals_by_key();
+        let lit = |i: &u32| &self.literal_specs[*i as usize];
+        let start = order.partition_point(|i| lit(i).literal_match.as_bytes() < key);
+        order[start..]
+            .iter()
+            .map(lit)
+            .take_while(|s| s.literal_match.as_bytes() == key)
+            .find(|s| s.file_kind.covers(wanted))
+    }
+
     /// The index of the child whose stem is `stem`, appending one with
     /// the stem `new_stem` gives when there is none.
     fn child_index(&mut self, stem: &str, new_stem: impl FnOnce() -> Cow<'static, str>) -> usize {
@@ -2534,7 +2579,8 @@ impl LabelFile {
     ///    literal equal to `key`. Of those whose file kind fits, the one
     ///    of the latest input answers; within one input, the first
     ///    loaded, which is where glibc's `qsort` leaves it in
-    ///    `compare_literal_spec` order.
+    ///    `compare_literal_spec` order. It is found by binary search
+    ///    ([`SpecNode::literal_equal_to`]), as libselinux finds it.
     /// 2. Otherwise the regex specs of the deepest node and then of each
     ///    ancestor, last added first: in each node until one matches,
     ///    and no further than the match so far outranks, by input and
@@ -2603,16 +2649,7 @@ impl LabelFile {
                 }
             }
             None => {
-                let mut literal: Option<&LiteralSpec> = None;
-                for spec in &node.literal_specs {
-                    if spec.matches(key)
-                        && spec.file_kind.covers(wanted)
-                        && literal.is_none_or(|l| spec.inputno > l.inputno)
-                    {
-                        literal = Some(spec);
-                    }
-                }
-                if let Some(spec) = literal {
+                if let Some(spec) = node.literal_equal_to(key, wanted) {
                     let answer = (spec.ctx_raw != NONE_CONTEXT).then_some(Hit::Literal(spec));
                     return Ok(ControlFlow::Break(answer));
                 }
@@ -3237,21 +3274,30 @@ fn key_stem_v3_7(key: &[u8]) -> Option<&[u8]> {
 /// `node`'s literal specs in the array order of `input`'s release
 /// (`compare_literal_spec`): by literal, then later input first (3.9
 /// and later, 98110193) or higher file kind first (3.8). Ties keep the
-/// order they were added. Only the specs `keep` takes are sorted; the
-/// sort is stable, so this is the order of the whole array filtered.
+/// order they were added. Only the specs `keep` takes are returned, in
+/// the order of the whole array.
+///
+/// The order other than 3.8's is [`SpecNode::literals_by_key`], kept
+/// with the node; 3.8's is sorted on each call (the sort is stable, so
+/// sorting only the kept specs gives the same order).
 fn sorted_literals(
     node: &SpecNode,
     input: SehashInput,
     keep: impl Fn(&LiteralSpec) -> bool,
 ) -> Vec<&LiteralSpec> {
+    if input != SehashInput::V3_8 {
+        return node
+            .literals_by_key()
+            .iter()
+            .map(|&i| &node.literal_specs[i as usize])
+            .filter(|s| keep(s))
+            .collect();
+    }
     let mut v: Vec<&LiteralSpec> = node.literal_specs.iter().filter(|s| keep(s)).collect();
     v.sort_by(|a, b| {
-        let tie = if input == SehashInput::V3_8 {
-            u8::from(b.file_kind).cmp(&u8::from(a.file_kind))
-        } else {
-            b.inputno.cmp(&a.inputno)
-        };
-        a.literal_match.cmp(&b.literal_match).then(tie)
+        a.literal_match
+            .cmp(&b.literal_match)
+            .then(u8::from(b.file_kind).cmp(&u8::from(a.file_kind)))
     });
     v
 }

@@ -593,12 +593,20 @@ const LOCAL_SIDS: usize = 1024;
 /// (reset, clear, policy load). A copied SID stays valid for the life of
 /// the table, whose sidtab never evicts. The SIDs hold this thread's own
 /// `Arc<str>` of the context, so cloning one writes no shared refcount.
+///
+/// Both maps hash with foldhash, as the shared cache's `lru` map does:
+/// every cache hit hashes both contexts and the key, and SipHash took
+/// about 40% of a hit in `benches/avc_hit_path.rs`. foldhash is seeded
+/// per process but not built to resist chosen collisions; these maps are
+/// emptied at [`LOCAL_DECISIONS`] and [`LOCAL_SIDS`] entries, which
+/// bounds what colliding keys can cost. The shared [`Sidtab`], which has
+/// no bound, keeps SipHash.
 #[derive(Default)]
 struct LocalAvc {
     owner: u64,
     generation: u64,
-    decisions: HashMap<AvcKey, AvDecision>,
-    sids: HashMap<Arc<str>, SecurityId>,
+    decisions: HashMap<AvcKey, AvDecision, foldhash::fast::RandomState>,
+    sids: HashMap<Arc<str>, SecurityId, foldhash::fast::RandomState>,
 }
 
 impl LocalAvc {
