@@ -1749,7 +1749,7 @@ impl LabelFile {
     }
 
     fn process_text(&mut self, buf: &[u8], path: &Path, inputno: u8) -> Result<()> {
-        for (idx, line) in buf.split(|&b| b == b'\n').enumerate() {
+        for (idx, line) in crate::text::c_lines(buf).enumerate() {
             let lineno = idx + 1; // 1-based for diagnostics
             let Some(entries) = spec_fields(line).map_err(|e| {
                 log::error!("{}: line {lineno} error due to: {e}", path.display());
@@ -3668,13 +3668,12 @@ fn parse_subs(buffer: &[u8], path: &Path, subs: &mut SubsTable) -> Result<()> {
 /// libselinux 3.12's `read_spec_entries` reads them; `Ok(None)` for a
 /// blank line or a comment.
 ///
-/// The line ends at its first NUL byte, since libselinux handles it as
-/// a C string. Fields are split on C `isspace` bytes. A comment or
-/// blank line is skipped before any field is checked, and only the
-/// three fields read must be UTF-8 (bc9969fc): a comment, or a fourth
-/// field, may hold any bytes.
+/// `line` comes from [`crate::text::c_lines`], so it ends at its first
+/// NUL byte, as libselinux handles it as a C string. Fields are split
+/// on C `isspace` bytes. A comment or blank line is skipped before any
+/// field is checked, and only the three fields read must be UTF-8
+/// (bc9969fc): a comment, or a fourth field, may hold any bytes.
 fn spec_fields(line: &[u8]) -> std::result::Result<Option<Vec<&str>>, std::str::Utf8Error> {
-    let line = line.split(|&b| b == 0).next().unwrap_or_default();
     let mut fields = crate::text::fields(line);
     let Some(first) = fields.next() else {
         return Ok(None);

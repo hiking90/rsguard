@@ -821,17 +821,11 @@ mod require_seusers_tests {
 mod tests {
     use super::*;
 
-    /// True when `/etc/selinux/config` carries a `SELINUXTYPE=` line,
-    /// using the same tag match as `Settings::parse`.
+    /// True when `Settings::parse` finds a policy type in
+    /// `/etc/selinux/config`.
     fn config_file_sets_policy_type() -> bool {
-        let Ok(content) = std::fs::read_to_string("/etc/selinux/config") else {
-            return false;
-        };
-        content.lines().any(|line| {
-            line.trim()
-                .split_once('=')
-                .is_some_and(|(key, _)| key.eq_ignore_ascii_case("SELINUXTYPE"))
-        })
+        std::fs::read("/etc/selinux/config")
+            .is_ok_and(|data| !Settings::parse(&data).policy_type.is_empty())
     }
 
     #[test]
