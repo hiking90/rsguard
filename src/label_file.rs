@@ -806,6 +806,7 @@ fn emit_node<'a>(
         intern_ctx(&lit.lookup_rec.ctx_raw, sidtab, sidtab_lookup);
         lit_specs.push(RaLiteralSpec {
             ctx_raw: lit.lookup_rec.ctx_raw.clone(),
+            lineno: lit.lineno as u32,
             regex_str: lit.regex_str.clone(),
             literal_match: lit.literal_match.clone(),
             file_kind: u8::from(lit.file_kind),
@@ -1639,7 +1640,8 @@ impl LabelFile {
         self.mmap_regions.push(mmap);
 
         // Validate before grafting so a rejected archive adds no specs
-        // to the tree. The archive records no line numbers.
+        // to the tree. Each distinct context is checked once, and the
+        // message names the archive but no line.
         if self.validating {
             for node in &mut archive.nodes {
                 let contexts = node
@@ -1756,14 +1758,14 @@ impl LabelFile {
             for lit in literal_specs {
                 let lookup_rec = SelabelLookupRec {
                     ctx_raw: lit.ctx_raw,
-                    lineno: 0,
+                    lineno: lit.lineno as usize,
                     ..Default::default()
                 };
                 let prefix_len = lit.literal_match.len();
                 live.literal_specs.push(LiteralSpec {
                     regex_str: lit.regex_str,
                     literal_match: lit.literal_match,
-                    lineno: 0,
+                    lineno: lit.lineno as usize,
                     prefix_len,
                     inputno: inputno as usize,
                     file_kind: FileKind::try_from(lit.file_kind)?,

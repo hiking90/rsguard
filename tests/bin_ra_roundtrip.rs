@@ -733,6 +733,57 @@ fn compile_output_follows_symlinks_and_refuses_non_regular_files() {
     std::fs::remove_dir_all(&dir).expect("clean up");
 }
 
+/// An archive keeps each literal's line number, so the 3.0–3.7
+/// `security.sehash` input (Android's), which orders specs by line, and
+/// `LookupRecord::lineno` are the text's.
+#[test]
+fn archive_keeps_literal_line_numbers() {
+    use rsguard::restorecon::{SehashAlgorithm, SehashFormat, SehashInput};
+
+    let text = b"/a/x\tsystem_u:object_r:x_t:s0\n\
+                 /a/b/c\tsystem_u:object_r:c_t:s0\n\
+                 /a/y\tsystem_u:object_r:y_t:s0\n";
+    let path = tmp_path("fc-lineno");
+    std::fs::write(&path, text).expect("write fc");
+    let open = || {
+        LabelFile::builder()
+            .path(&path)
+            .base_only(true)
+            .build()
+            .expect("load")
+    };
+    let from_text = open();
+    let mut archive_path = path.clone().into_os_string();
+    archive_path.push(".bin.ra");
+    let bytes = LabelFile::builder()
+        .build_from_bytes(text)
+        .expect("load text")
+        .to_bin_ra(text)
+        .expect("compile");
+    std::fs::write(&archive_path, bytes).expect("write archive");
+    let from_archive = open();
+    assert_eq!(grafted_archives(&from_archive), 1);
+
+    for input in [SehashInput::V3_0, SehashInput::V3_0Mode16] {
+        let format = SehashFormat::new(input, SehashAlgorithm::Sha1);
+        assert_eq!(
+            from_archive
+                .partial_match_digest("/a", format)
+                .expect("archive digest"),
+            from_text
+                .partial_match_digest("/a", format)
+                .expect("text digest"),
+            "{input:?}"
+        );
+    }
+    let lineno = |label: &LabelFile| label.lookup("/a/y", 0).expect("hit").lineno();
+    assert_eq!(lineno(&from_text), 3);
+    assert_eq!(lineno(&from_archive), 3);
+
+    std::fs::remove_file(&archive_path).expect("clean up");
+    std::fs::remove_file(&path).expect("clean up");
+}
+
 /// `to_bin_ra` refuses a store that is not exactly one file's specs,
 /// because the archive would stand in for that file with other specs.
 #[test]

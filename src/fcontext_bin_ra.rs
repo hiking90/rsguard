@@ -24,10 +24,10 @@
 //!
 //! ```text
 //! [u32 magic           = 0x5241_4243 ("CBAR" — RA Binary Compiled, LE)]
-//! [u16 format_vers     = 4]
+//! [u16 format_vers     = 5]
 //! [u8  endianness      = 0:little, 1:big]
 //! [u8  dfa_kind        = 0:dense, 1:sparse]     ← archive-wide encoding
-//! [u32 ra_ver_len][ra_ver_bytes]              ← regex-automata semver
+//! [u32 ra_ver_len][ra_ver_bytes]              ← regex-automata release line
 //! [u8 src_sha256[32]]                          ← sha256 of original text
 //! [u32 sidtab_n][u16 ctx_len][ctx bytes]...    ← string interning table
 //! [u32 node_count]
@@ -35,7 +35,7 @@
 //!     [u32 parent_idx | 0xFFFFFFFF for root]
 //!     [u16 stem_len][stem bytes]
 //!     [u32 lit_n]
-//!       per lit: [u32 ctx_id][u16 rs_len][rs][u16 lm_len][lm][u8 fk]
+//!       per lit: [u32 ctx_id][u32 lineno][u16 rs_len][rs][u16 lm_len][lm][u8 fk]
 //!     [u32 rx_n]
 //!       per rx:
 //!         [u32 ctx_id]
@@ -100,7 +100,12 @@ pub const MAGIC: u32 = 0x5241_4243;
 ///   (libselinux 3.12's anchoring). A version 3 DFA was built from
 ///   `^re$`, which anchors only the outer branches of a top-level `|`,
 ///   so those archives are refused and the text source is read.
-pub const FORMAT_VERS: u16 = 4;
+/// - 5: each literal spec records its line number, as each regex spec
+///   already did. A version 4 archive gave every literal line 0, so the
+///   spec order of the 3.0–3.7 `security.sehash` digest (Android's) and
+///   of an Android lookup differed from the text's; those archives are
+///   refused and the text source is read.
+pub const FORMAT_VERS: u16 = 5;
 
 /// Alignment, in bytes, that every regex spec's `dfa_bytes` blob is
 /// padded to from the archive base.
@@ -153,7 +158,7 @@ pub(crate) struct RaArchive {
     /// SHA-256 of the original text `file_contexts` that produced this
     /// archive. Mismatch with the live text triggers a text reload.
     pub src_sha256: [u8; SHA256_LEN],
-    /// `regex-automata` crate version string. Mismatch with the
+    /// `regex-automata` release line ([`ra_version`]). Mismatch with the
     /// loader's version triggers a text reload.
     pub ra_version: String,
     /// Encoding shared by every regex spec's `dfa_bytes` in this
@@ -183,6 +188,7 @@ pub(crate) struct RaNode {
 #[derive(Debug)]
 pub(crate) struct RaLiteralSpec {
     pub ctx_raw: Cow<'static, str>,
+    pub lineno: u32,
     pub regex_str: Cow<'static, str>,
     pub literal_match: Cow<'static, str>,
     pub file_kind: u8,
@@ -221,10 +227,10 @@ pub fn sha256_of(text: &[u8]) -> [u8; SHA256_LEN] {
     buf
 }
 
-/// regex-automata version string baked into the binary's header. This
-/// must match across writer and reader; mismatch invalidates the
-/// archive (deserialization formats are not version-stable across
-/// `regex-automata` upgrades).
+/// The `regex-automata` release line baked into the archive header.
+/// Writer and reader must agree; a mismatch invalidates the archive,
+/// because regex-automata guarantees that serialized DFAs deserialize
+/// only within semver-compatible releases.
 pub fn ra_version() -> &'static str {
     // The crate doesn't expose its own version at runtime, so we
     // hard-code the line that goes into Cargo.toml. Bump here when
@@ -276,6 +282,7 @@ pub(crate) fn write(archive: &RaArchive) -> Result<Vec<u8>> {
         for lit in &node.literal_specs {
             let ctx_id = sid_lookup(&archive.sidtab, &lit.ctx_raw)?;
             out.extend_from_slice(&ctx_id.to_le_bytes());
+            out.extend_from_slice(&lit.lineno.to_le_bytes());
             write_short_string(&mut out, &lit.regex_str)?;
             write_short_string(&mut out, &lit.literal_match)?;
             out.push(lit.file_kind);
@@ -476,11 +483,13 @@ where
         for _ in 0..lit_n {
             let ctx_id = r.read_u32_le()?;
             let ctx_raw = lookup_sid(&sidtab, ctx_id, "fcontext_bin_ra: bad sid_id")?;
+            let lineno = r.read_u32_le()?;
             let regex_str = take_str(&mut r, &mut take_blob)?;
             let literal_match = take_str(&mut r, &mut take_blob)?;
             let file_kind = r.read_u8()?;
             literal_specs.push(RaLiteralSpec {
                 ctx_raw,
+                lineno,
                 regex_str,
                 literal_match,
                 file_kind,
@@ -647,6 +656,7 @@ mod tests {
                 stem: Cow::Owned(String::new()),
                 literal_specs: vec![RaLiteralSpec {
                     ctx_raw: Cow::Owned("system_u:object_r:passwd_file_t:s0".to_owned()),
+                    lineno: 7,
                     regex_str: Cow::Owned("/etc/passwd".to_owned()),
                     literal_match: Cow::Owned("/etc/passwd".to_owned()),
                     file_kind: 0,
