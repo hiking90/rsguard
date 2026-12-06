@@ -293,10 +293,10 @@ struct RegexSpec {
     /// who hand us a buffer they don't keep alive). The borrowed
     /// variant's `'static` lifetime is laundered — see
     /// [`crate::fcontext_bin_ra::read_mmap`] for the invariant.
-    dfa_bytes: Option<std::borrow::Cow<'static, [u8]>>,
-    /// How to interpret [`Self::dfa_bytes`]. Ignored when `dfa_bytes`
-    /// is `None` (text path always builds dense).
-    dfa_kind: BinRaEncoding,
+    ///
+    /// The encoding is the archive's; a text spec has no bytes and
+    /// builds a dense DFA.
+    dfa_bytes: Option<(BinRaEncoding, std::borrow::Cow<'static, [u8]>)>,
     lineno: usize,
     prefix_len: usize,
     inputno: usize,
@@ -339,7 +339,7 @@ impl RegexSpec {
         // mmap base is page-aligned, which covers the 4-byte
         // `StateID` a dense DFA needs; a misaligned blob is an
         // error here, not UB.
-        if let Some(bytes) = self.dfa_bytes.as_ref() {
+        if let Some((encoding, bytes)) = self.dfa_bytes.as_ref() {
             // Lifetime laundering: the `Cow::Borrowed` variant
             // already pretends `'static`; relaunder through the
             // central helper so the `unsafe` lives in exactly
@@ -353,36 +353,21 @@ impl RegexSpec {
             // SAFETY: see [`crate::mmap::launder_static`].
             let static_bytes: &'static [u8] =
                 unsafe { crate::mmap::launder_static(bytes.as_ref()) };
-            match self.dfa_kind {
+            let decoded = match encoding {
                 BinRaEncoding::Dense => {
-                    let view = DFA::from_bytes(static_bytes);
-                    match view {
-                        Ok((dfa, _)) => return Ok(CompiledDfa::DenseBorrowed(dfa)),
-                        Err(e) => {
-                            log::warn!(
-                                "fcontext_bin_ra: lazy dense dfa decode failed for {:?}: {}; \
-                                         falling back to text compile",
-                                self.regex_str,
-                                e
-                            );
-                        }
-                    }
+                    DFA::from_bytes(static_bytes).map(|(dfa, _)| CompiledDfa::DenseBorrowed(dfa))
                 }
-                BinRaEncoding::Sparse => {
-                    // Sparse DFAs have alignment 1.
-                    let view = SparseDFA::from_bytes(static_bytes);
-                    match view {
-                        Ok((dfa, _)) => return Ok(CompiledDfa::SparseBorrowed(dfa)),
-                        Err(e) => {
-                            log::warn!(
-                                "fcontext_bin_ra: lazy sparse dfa decode failed for {:?}: {}; \
-                                         falling back to text compile",
-                                self.regex_str,
-                                e
-                            );
-                        }
-                    }
-                }
+                // Sparse DFAs have alignment 1.
+                BinRaEncoding::Sparse => SparseDFA::from_bytes(static_bytes)
+                    .map(|(dfa, _)| CompiledDfa::SparseBorrowed(dfa)),
+            };
+            match decoded {
+                Ok(dfa) => return Ok(dfa),
+                Err(e) => log::warn!(
+                    "fcontext_bin_ra: lazy {encoding:?} dfa decode failed for {:?}: {e}; \
+                     falling back to text compile",
+                    self.regex_str,
+                ),
             }
         }
         let translated = match regex_compat::compat_translate(
@@ -1762,8 +1747,7 @@ impl LabelFile {
                     ctx_raw: rx.ctx_raw,
                     regex_str: rx.regex_str,
                     regex: OnceLock::new(),
-                    dfa_bytes: Some(rx.dfa_bytes),
-                    dfa_kind,
+                    dfa_bytes: Some((dfa_kind, rx.dfa_bytes)),
                     prefix_len: rx.prefix_len as usize,
                     file_kind: rx.file_kind,
                     inputno: inputno as usize,
@@ -1890,7 +1874,6 @@ impl LabelFile {
                 lineno,
                 regex: OnceLock::new(),
                 dfa_bytes: None,
-                dfa_kind: BinRaEncoding::default(),
                 flat_v3_7: OnceLock::new(),
             });
 
