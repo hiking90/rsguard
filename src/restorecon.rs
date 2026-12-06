@@ -1532,24 +1532,21 @@ impl<'s> Shared<'_> {
                 continue;
             }
             let child = top.logical.join(OsStr::from_bytes(name.to_bytes()));
+            if self.excluded(&child, stats) {
+                continue;
+            }
             // With several workers, only an entry that may be a directory
             // is pinned here, since a directory must be pushed in walk
             // order. The rest is pinned by the worker outside the lock.
             if self.pin_outside_lock
                 && !matches!(entry.file_type(), FileType::Directory | FileType::Unknown)
             {
-                if self.excluded(&child, stats) {
-                    continue;
-                }
                 return Some(Work::Named {
                     parent: top,
                     entry,
                     logical: child,
                     root_dev: st.root_dev,
                 });
-            }
-            if self.excluded(&child, stats) {
-                continue;
             }
             match pin(top.fd(), name, &child) {
                 Ok((pinned, stat)) => {

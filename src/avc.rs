@@ -506,17 +506,16 @@ pub struct CallbackHandle(u64);
 #[derive(Debug, Default)]
 pub(crate) struct Sidtab {
     pub(crate) htable: HashMap<Arc<str>, SecurityId>,
-    pub(crate) nel: u32,
 }
 
 impl Sidtab {
+    /// The SID of `context`, numbered by insertion order when new.
+    /// Past `u32::MAX` contexts every new one gets `u32::MAX`.
     pub(crate) fn get_or_insert(&mut self, context: Arc<str>) -> &SecurityId {
-        let nel = &mut self.nel;
-        self.htable.entry(context.clone()).or_insert_with(|| {
-            let new_sid = SecurityId { id: *nel, context };
-            *nel = nel.saturating_add(1);
-            new_sid
-        })
+        let id = u32::try_from(self.htable.len()).unwrap_or(u32::MAX);
+        self.htable
+            .entry(context.clone())
+            .or_insert_with(|| SecurityId { id, context })
     }
 }
 
