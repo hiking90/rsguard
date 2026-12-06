@@ -127,10 +127,11 @@ fuzz targets.
 
 ## License
 
-Apache-2.0. See `LICENSE-APACHE`.
+Apache-2.0. See [LICENSE-APACHE](LICENSE-APACHE).
 
-Parts of `src/errors.rs` come from the
+Parts of [`src/errors.rs`](src/errors.rs) come from the
 [`selinux`](https://crates.io/crates/selinux) crate (Koutheir Attouchi,
 MIT); the file carries that notice and is `Apache-2.0 AND MIT`. The
 behavior reimplemented here follows libselinux, which is public domain.
-`tests/corpus/README.md` lists where the test fixtures come from.
+[`tests/corpus/README.md`](tests/corpus/README.md) lists where the test
+fixtures come from.
