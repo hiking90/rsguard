@@ -19,7 +19,6 @@ use crate::{avc::Avc, errors::*, AccessVector, SecurityClass, SecurityContext};
 
 pub(crate) const SELINUXMNT: &str = "/sys/fs/selinux";
 
-pub(crate) const SELINUX_TRANS_DIR: &str = "/var/run/setrans";
 pub(crate) const SETRANS_UNIX_SOCKET: &str = "/var/run/setrans/.setrans-unix";
 
 // `rustix::fs::StatFs::f_type` is `i64` on Linux but `u64` on Android, so
@@ -39,11 +38,21 @@ pub(crate) fn page_size() -> usize {
     }
 }
 
+/// The process-wide SELinux handle: the `selinuxfs` mount, the page
+/// size and the [`Avc`]. Get it with [`Selinux::as_self`].
 pub struct Selinux {
     page_size: usize,
     path: PathBuf,
-    has_trans: bool,
     avc: Avc,
+}
+
+impl std::fmt::Debug for Selinux {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Selinux")
+            .field("path", &self.path)
+            .field("page_size", &self.page_size)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Selinux {
@@ -80,6 +89,12 @@ impl Selinux {
         Err(Error::PathIsInvalid(path.to_path_buf()))
     }
 
+    /// The process-wide handle, built on the first call. Fails when
+    /// `/sys/fs/selinux` is not a writable `selinuxfs` mount
+    /// ([`Error::PathIsInvalid`], or [`Error::Io`] when `statfs` fails)
+    /// or when the AVC cannot open or map `/sys/fs/selinux/status`. The first
+    /// call's result, success or error, is returned for the rest of
+    /// the process.
     pub fn as_self() -> Result<&'static Self> {
         static INSTANCE: OnceLock<Result<Selinux>> = OnceLock::new();
         let result = INSTANCE
@@ -87,8 +102,6 @@ impl Selinux {
                 let page_size = page_size();
                 match Self::init_mount() {
                     Ok(path) => {
-                        let has_trans = Path::new(SELINUX_TRANS_DIR).join(".setrans-unix").exists();
-
                         // Use `from_mount` (not `Avc::new`) so the AVC
                         // construction here does not recursively call
                         // back into `Selinux::as_self` — that path
@@ -103,7 +116,6 @@ impl Selinux {
                         Ok(Selinux {
                             page_size,
                             path,
-                            has_trans,
                             avc,
                         })
                     }
@@ -129,11 +141,12 @@ impl Selinux {
         &self.path
     }
 
+    /// Whether `mcstransd`'s socket existed when the process first asked,
+    /// as libselinux's `init_context_translations` checks it once with
+    /// `access(F_OK)`. It does not depend on selinuxfs.
     pub(crate) fn has_trans() -> bool {
-        match Self::as_self() {
-            Ok(selinux) => selinux.has_trans,
-            Err(_) => false, // If we can't get the instance, assume no translation
-        }
+        static HAS_TRANS: OnceLock<bool> = OnceLock::new();
+        *HAS_TRANS.get_or_init(|| Path::new(SETRANS_UNIX_SOCKET).exists())
     }
 
     /// Returns `true` when the running kernel exposes SELinux (a
@@ -169,6 +182,7 @@ impl Selinux {
 
     /// `SELINUXTYPE` from `/etc/selinux/config`, or `"targeted"` when
     /// the config file is absent. [`PolicyRoot::system`]'s, read once.
+    /// libselinux's `selinux_getpolicytype`.
     ///
     /// [`PolicyRoot::system`]: crate::PolicyRoot::system
     pub fn policy_type(&self) -> &'static str {
@@ -198,6 +212,7 @@ impl Selinux {
     /// enforcing, `Ok(false)` if permissive, `Err` on I/O failure or
     /// malformed payload. Previously this folded all error cases to
     /// `false`, conflating "permissive" with "couldn't read".
+    /// libselinux's `security_getenforce`.
     ///
     /// This is the kernel's mode. The AVC may decide otherwise under an
     /// [`AvcMode`](crate::AvcMode); see [`Avc::is_enforcing`](crate::Avc::is_enforcing).
@@ -227,8 +242,8 @@ impl Selinux {
     /// `security_load_policy`; the kernel checks `security:load_policy`
     /// and either takes the whole image or fails.
     ///
-    /// This loads the bytes as given; [`load_policy_file`](Self::load_policy_file)
-    /// finds the installed policy file. The kernel carries the current
+    /// This loads the bytes as given; on Linux, `load_policy_file` finds
+    /// the installed policy file. The kernel carries the current
     /// boolean values over to the new policy. As with
     /// [`set_enforcing`](Self::set_enforcing), the AVC sees the new
     /// policy on its next status page check.

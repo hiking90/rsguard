@@ -231,9 +231,13 @@ impl Default for AvcCache {
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct AvcAccess {
+    /// The SID of the source (subject) context.
     pub ssid: SecurityId,
+    /// The SID of the target (object) context.
     pub tsid: SecurityId,
+    /// The target's object class.
     pub tclass: SecurityClass,
+    /// The permission bits the caller asked for.
     pub requested: AccessVector,
     /// The bits this event reports, never 0: for a grant, the requested
     /// bits in the policy's `auditallow`; for a denial, the denied bits
@@ -266,18 +270,22 @@ pub struct AvcCheck<'a> {
 }
 
 impl<'a> AvcCheck<'a> {
+    /// The SID of the source (subject) context of the request.
     pub fn ssid(&self) -> &'a SecurityId {
         self.ssid
     }
 
+    /// The SID of the target (object) context of the request.
     pub fn tsid(&self) -> &'a SecurityId {
         self.tsid
     }
 
+    /// The target's object class.
     pub fn tclass(&self) -> SecurityClass {
         self.tclass
     }
 
+    /// The permission bits the request asked for.
     pub fn requested(&self) -> AccessVector {
         self.requested
     }
@@ -353,8 +361,12 @@ pub enum AvcEvent {
     /// so the request was still allowed to proceed.
     #[non_exhaustive]
     Deny {
+        /// The request and the bits this event reports.
         access: AvcAccess,
+        /// Every requested bit the policy does not grant.
         denied: AccessVector,
+        /// `true` when the denial was permissive and the request was
+        /// allowed.
         permissive: bool,
     },
 }
@@ -508,11 +520,6 @@ struct StatStripe {
     entry_lookups: AtomicU32,
     entry_hits: AtomicU32,
     entry_misses: AtomicU32,
-    entry_disabled: AtomicU32,
-    cav_lookups: AtomicU32,
-    cav_hits: AtomicU32,
-    cav_probes: AtomicU32,
-    cav_misses: AtomicU32,
 }
 
 const STAT_STRIPES: usize = 16;
@@ -551,26 +558,12 @@ impl AvcCacheStats {
             entry_lookups: sum(|s| &s.entry_lookups),
             entry_hits: sum(|s| &s.entry_hits),
             entry_misses: sum(|s| &s.entry_misses),
-            entry_disabled: sum(|s| &s.entry_disabled),
-            cav_lookups: sum(|s| &s.cav_lookups),
-            cav_hits: sum(|s| &s.cav_hits),
-            cav_probes: sum(|s| &s.cav_probes),
-            cav_misses: sum(|s| &s.cav_misses),
         }
     }
 
     fn reset(&self) {
         for s in &self.stripes {
-            for c in [
-                &s.entry_lookups,
-                &s.entry_hits,
-                &s.entry_misses,
-                &s.entry_disabled,
-                &s.cav_lookups,
-                &s.cav_hits,
-                &s.cav_probes,
-                &s.cav_misses,
-            ] {
+            for c in [&s.entry_lookups, &s.entry_hits, &s.entry_misses] {
                 c.store(0, Ordering::Relaxed);
             }
         }
@@ -626,26 +619,36 @@ static NEXT_TABLE: AtomicU64 = AtomicU64::new(1);
 
 /// Immutable snapshot of an [`Avc`]'s cache counters at a point in time.
 /// Returned by [`Avc::stats`].
+///
+/// The counters start at 0 and go back to 0 on [`Avc::reset`], when the
+/// AVC sees a policy load, and when it switches from permissive to
+/// enforcing; [`Avc::clear`] keeps them. They are `u32` and wrap. A
+/// later snapshot can therefore hold smaller values than an earlier
+/// one. The fields are read one after another while other threads
+/// count, so they need not add up exactly.
 #[derive(Debug, Clone, Copy, Default)]
+#[non_exhaustive]
 pub struct AvcStats {
+    /// Lookups in the decision cache. Each is counted as a hit or a
+    /// miss, unless the cache's lock was poisoned.
     pub entry_lookups: u32,
+    /// Lookups that found a cached decision covering every requested
+    /// bit.
     pub entry_hits: u32,
+    /// Lookups that found no entry, or an entry that had not decided
+    /// every requested bit.
     pub entry_misses: u32,
-    pub entry_disabled: u32,
-    pub cav_lookups: u32,
-    pub cav_hits: u32,
-    pub cav_probes: u32,
-    pub cav_misses: u32,
 }
 
 impl AvcStats {
-    /// Hit rate against the per-entry cache (0.0–1.0). Returns 0.0
-    /// when no lookups have happened yet.
+    /// `entry_hits / entry_lookups`, at most 1.0 (a snapshot taken
+    /// while other threads count can hold more hits than lookups).
+    /// Returns 0.0 when no lookups have happened yet.
     pub fn entry_hit_rate(&self) -> f64 {
         if self.entry_lookups == 0 {
             0.0
         } else {
-            self.entry_hits as f64 / self.entry_lookups as f64
+            (self.entry_hits as f64 / self.entry_lookups as f64).min(1.0)
         }
     }
 }
@@ -725,6 +728,11 @@ impl AvcMode {
     }
 }
 
+/// The access vector cache: kernel access decisions cached per
+/// source SID, target SID and class, with the SID table, the kernel
+/// status page and the registered [`AvcEvent`] callbacks; libselinux's
+/// `avc.c` state. There is one per process, reached with
+/// [`Selinux::avc`].
 pub struct Avc {
     pub(crate) table: AvcTable,
     pub(crate) status: Status,
@@ -737,6 +745,14 @@ pub struct Avc {
     callbacks: Mutex<Vec<(u64, AvcCallback)>>,
     /// Monotonic generator for `CallbackHandle` ids.
     next_callback_id: std::sync::atomic::AtomicU64,
+}
+
+impl std::fmt::Debug for Avc {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Avc")
+            .field("stats", &self.stats())
+            .finish_non_exhaustive()
+    }
 }
 
 /// The status page state an [`Avc`] has applied.
@@ -882,8 +898,8 @@ impl Avc {
         self.table.clear();
     }
 
-    /// Capture an immutable snapshot of the cache counters. Cheap
-    /// (one atomic load per field) — call as often as you like.
+    /// Capture an immutable snapshot of the cache counters: a relaxed
+    /// atomic load per field and per stripe (16 stripes), with no lock.
     pub fn stats(&self) -> AvcStats {
         self.table.stats()
     }
@@ -894,6 +910,9 @@ impl Avc {
         self.dispatch(AvcEvent::Reset);
     }
 
+    /// The SID of `context`'s raw string in this AVC's SID table, added
+    /// on first use; libselinux's `avc_context_to_sid`. The kernel is
+    /// not asked, so the context is not checked against the policy.
     pub fn context_to_sid(&self, context: &SecurityContext) -> Result<SecurityId> {
         self.table.context_to_sid(context)
     }

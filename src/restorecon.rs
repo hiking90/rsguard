@@ -267,11 +267,14 @@ impl SehashInput {
 /// [`SehashAlgorithm`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SehashFormat {
+    /// Which libselinux release's spec input is hashed.
     pub input: SehashInput,
+    /// The hash function applied to that input.
     pub algorithm: SehashAlgorithm,
 }
 
 impl SehashFormat {
+    /// The format that hashes `input` with `algorithm`.
     pub fn new(input: SehashInput, algorithm: SehashAlgorithm) -> Self {
         SehashFormat { input, algorithm }
     }
@@ -427,12 +430,30 @@ impl Default for RestoreconOptions {
     }
 }
 
+/// The counters of one [`RestoreconRun::run`], summed over every
+/// starting path and walking thread.
 #[derive(Debug, Default, Clone)]
 #[non_exhaustive]
 pub struct RestoreconStats {
+    /// Entries the walk took in, starting paths included. An entry it
+    /// drops before that is not counted here, but in `skipped` (for
+    /// example excluded, or on another device under
+    /// [`RestoreconRun::xdev`]), `errors`, `skipped_no_entry`, or, for
+    /// a directory whose `security.sehash` matches, in
+    /// `digest_skipped_trees`.
     pub examined: u64,
+    /// Entries whose label was written, or would have been in a
+    /// [`dry_run`](RestoreconRun::dry_run).
     pub changed: u64,
+    /// Entries left as they are without an error: already labeled as
+    /// the spec says, matched by no spec, of a customizable type,
+    /// excluded, on another device, taken in only to be walked through,
+    /// or dropped by another of the walk's checks.
     pub skipped: u64,
+    /// Per-entry failures that were logged and counted; the walk goes
+    /// on unless [`RestoreconRun::abort_on_error`] is set. An `ENOENT`
+    /// under [`RestoreconRun::ignore_no_entry`] goes to
+    /// `skipped_no_entry` instead.
     pub errors: u64,
     /// Number of subtrees skipped because their `security.sehash` xattr
     /// matched the policy digest. Each entry here represents an entire
@@ -491,6 +512,15 @@ pub struct RestoreconRun<'a, I> {
     progress: Option<Progress<'a>>,
 }
 
+impl<I> std::fmt::Debug for RestoreconRun<'_, I> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RestoreconRun")
+            .field("opts", &self.opts)
+            .field("progress_every", &self.progress.map(|p| p.every))
+            .finish_non_exhaustive()
+    }
+}
+
 /// Where and how often [`RestoreconRun::progress`] reports.
 #[derive(Clone, Copy)]
 struct Progress<'a> {
@@ -503,6 +533,9 @@ where
     I: IntoIterator<Item = P>,
     P: AsRef<Path>,
 {
+    /// Walk the directories below each starting path. Default on. Off,
+    /// only the starting paths themselves are relabeled. libselinux's
+    /// `RECURSE` (restorecon(8) `-R`).
     pub fn recursive(mut self, v: bool) -> Self {
         self.opts.recursive = v;
         self
@@ -579,23 +612,32 @@ where
     /// Check customizable types against `root`'s `customizable_types`
     /// instead of [`PolicyRoot::system`](crate::PolicyRoot::system)'s,
     /// reading it once when the run starts. Pair it with a
-    /// [`LabelFile`] built with
-    /// [`LabelFileBuilder::policy_root`](crate::LabelFileBuilder::policy_root)
-    /// and with [`alternative_root`](Self::alternative_root) to relabel
+    /// [`LabelFile`] built with `LabelFileBuilder::policy_root` (Linux
+    /// only) and with [`alternative_root`](Self::alternative_root) to relabel
     /// an image with its own policy. libselinux's restorecon reads the
     /// process-wide root, as without this option.
     pub fn policy_root(mut self, root: &crate::PolicyRoot) -> Self {
         self.opts.policy_root = Some(root.clone());
         self
     }
+    /// Log each relabel (`Relabeled <path> from <old> to <new>`, or
+    /// `Would relabel …` in a dry run) at `info`, along with skipped
+    /// customizable types, sehash subtree skips and sehash writes.
+    /// Default off. libselinux's `VERBOSE` (restorecon(8) `-v`).
     pub fn verbose(mut self, v: bool) -> Self {
         self.opts.verbose = v;
         self
     }
+    /// Stay on each starting path's device: an entry below it on
+    /// another device is skipped and counted in `skipped`. Default off.
+    /// libselinux's `XDEV` (restorecon(8) `-x`).
     pub fn xdev(mut self, v: bool) -> Self {
         self.opts.xdev = v;
         self
     }
+    /// Decide and count every relabel without writing any label or
+    /// `security.sehash`. Default off. libselinux's `NOCHANGE`
+    /// (restorecon(8) `-n`).
     pub fn dry_run(mut self, v: bool) -> Self {
         self.opts.dry_run = v;
         self
@@ -608,6 +650,12 @@ where
         self.opts.use_digest = v;
         self
     }
+    /// After a directory's subtree is walked without a counted error,
+    /// write the digest of the specs that can apply below it to the
+    /// directory's `security.sehash`, so a later run with
+    /// [`use_digest`](Self::use_digest) can skip it. Default on. Nothing
+    /// is written in a [`dry_run`](Self::dry_run), or when the walk
+    /// started on ramfs, tmpfs or sysfs.
     pub fn write_digest(mut self, v: bool) -> Self {
         self.opts.write_digest = v;
         self
@@ -1861,9 +1909,16 @@ impl Shared<'_> {
             stats.skipped += 1;
             return Ok(());
         }
-        let Ok(want) = self.label.lookup(logical, st.st_mode) else {
-            stats.skipped += 1;
-            return Ok(());
+        // As `restorecon_sb`: no spec (ENOENT) leaves the file alone, and
+        // any other lookup failure, such as a regex spec that cannot be
+        // matched, is the entry's error.
+        let want = match self.label.lookup(logical, st.st_mode) {
+            Ok(want) => want,
+            Err(e) if e.errno() == Some(rustix::io::Errno::NOENT) => {
+                stats.skipped += 1;
+                return Ok(());
+            }
+            Err(e) => return Err(e),
         };
         self.run.count_match();
 

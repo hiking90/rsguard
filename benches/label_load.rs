@@ -114,7 +114,7 @@ fn bench_libselinux_cold_load(_: &mut Criterion) {}
 /// unfair to the archive because the text path defers regex
 /// compile to first lookup, while the archive eagerly stages
 /// each DFA's serialized bytes. Forcing both sides through
-/// `force_compile_all_regex` exposes the genuine "fully usable"
+/// `__force_compile_all_regex` exposes the genuine "fully usable"
 /// time and is the apples-to-apples comparison.
 fn bench_cold_load_eager_compile(c: &mut Criterion) {
     let text = match fixture("aosp_private.fc") {
@@ -142,7 +142,7 @@ fn bench_cold_load_eager_compile(c: &mut Criterion) {
         group.bench_function("aosp_private_text_eager", |b| {
             b.iter(|| {
                 let label = LabelFile::open(scratch_fc.clone()).expect("text load");
-                let _ = label.force_compile_all_regex();
+                let _ = label.__force_compile_all_regex();
             });
         });
     }
@@ -152,7 +152,7 @@ fn bench_cold_load_eager_compile(c: &mut Criterion) {
         group.bench_function("aosp_private_bin_ra_eager", |b| {
             b.iter(|| {
                 let label = LabelFile::open(text.clone()).expect("archive load");
-                let _ = label.force_compile_all_regex();
+                let _ = label.__force_compile_all_regex();
             });
         });
     } else {

@@ -37,7 +37,10 @@ pub enum SehashDelete {
 /// What happened to an entry's xattr.
 #[derive(Debug, Clone)]
 pub enum SehashRemoval {
+    /// The xattr was left in place: the [`SehashDelete`] setting did
+    /// not select it.
     Kept,
+    /// `fremovexattr` removed the xattr.
     Deleted,
     /// `fremovexattr` failed; libselinux reports this as `ERROR`.
     Failed(Error),
@@ -47,12 +50,15 @@ pub enum SehashRemoval {
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct SehashEntry {
+    /// The directory's path: the scanned path, joined with the names
+    /// walked below it.
     pub path: PathBuf,
     /// The stored value: 20 bytes (SHA-1) or 32 (SHA-256).
     pub digest: Vec<u8>,
     /// The stored value equals the digest of the specs that can match
     /// below `path` now, so restorecon would skip the subtree.
     pub matches: bool,
+    /// Whether the scan removed the xattr.
     pub removal: SehashRemoval,
 }
 
@@ -80,6 +86,7 @@ impl SehashEntry {
 ///
 /// Unlike libselinux, each [`run`](Self::run) returns only its own
 /// entries; libselinux appends them to a list kept across calls.
+#[derive(Debug)]
 pub struct SehashScan<'a> {
     label: &'a LabelFile,
     path: PathBuf,
@@ -110,6 +117,8 @@ impl<'a> SehashScan<'a> {
         self
     }
 
+    /// Which of the xattrs found to remove. Default
+    /// [`SehashDelete::None`].
     pub fn delete(mut self, v: SehashDelete) -> Self {
         self.delete = v;
         self

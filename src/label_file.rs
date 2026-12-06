@@ -58,17 +58,29 @@ const MEMORY_SOURCE: &str = "<memory>";
  */
 const SPEC_NODE_MAX_DEPTH: u32 = 3;
 
+/// The file type a `file_contexts` spec applies to, written as the
+/// spec's optional mode marker (`--`, `-d`, …); libselinux's
+/// `LABEL_FILE_KIND_*`.
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum FileKind {
+    /// Any file type: a spec without a mode marker, or a lookup with
+    /// mode 0.
     #[default]
     All,
+    /// `--`, a regular file (`S_IFREG`).
     Regular,
+    /// `-d`, a directory (`S_IFDIR`).
     Directory,
+    /// `-s`, a socket (`S_IFSOCK`).
     Socket,
+    /// `-l`, a symbolic link (`S_IFLNK`).
     Symlink,
+    /// `-b`, a block device (`S_IFBLK`).
     BlockDevice,
+    /// `-c`, a character device (`S_IFCHR`).
     CharDevice,
+    /// `-p`, a FIFO (`S_IFIFO`).
     Fifo,
 }
 
@@ -534,6 +546,11 @@ pub(crate) struct SpecNode {
     children: Vec<SpecNode>,
 }
 
+/// A loaded `file_contexts` configuration and its lookup engine;
+/// libselinux's `selabel_open(SELABEL_CTX_FILE, …)` handle. Build one
+/// with [`LabelFile::open_default`], [`LabelFile::open`],
+/// [`LabelFile::from_bytes`] or [`LabelFile::builder`], and map a path
+/// to its context with [`LabelFile::lookup`].
 pub struct LabelFile {
     /// Base `file_contexts` files, in load order; empty for a
     /// [`LabelFile::from_bytes`] load. Exposed via `paths()`.
@@ -604,6 +621,15 @@ pub struct LabelFile {
     mmap_regions: Vec<std::sync::Arc<Mmap>>,
 }
 
+impl std::fmt::Debug for LabelFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LabelFile")
+            .field("paths", &self.paths)
+            .field("num_specs", &self.num_specs)
+            .finish_non_exhaustive()
+    }
+}
+
 impl LabelFile {
     /// The base `file_contexts` files, in load order; empty when the
     /// specs came from [`LabelFile::from_bytes`]. Overlays are not
@@ -646,7 +672,7 @@ impl LabelFile {
     /// (vs. patterns that `regex_compat` rejected — those are
     /// excluded from lookup at runtime anyway).
     #[doc(hidden)]
-    pub fn force_compile_all_regex(&self) -> usize {
+    pub fn __force_compile_all_regex(&self) -> usize {
         let mut ok = 0usize;
         fn walk(node: &SpecNode, ok: &mut usize) {
             for rx in &node.regex_specs {
@@ -2474,7 +2500,7 @@ impl LabelFile {
     /// it: the order Android's lookups follow, for comparing with such a
     /// libselinux on Linux. Not part of the public API.
     #[doc(hidden)]
-    pub fn lookup_v3_7(&self, key: impl AsRef<OsStr>, mode: u32) -> Result<LookupRecord> {
+    pub fn __lookup_v3_7(&self, key: impl AsRef<OsStr>, mode: u32) -> Result<LookupRecord> {
         self.lookup_as(key.as_ref().as_bytes(), mode, LookupOrder::Array)
     }
 
@@ -3458,7 +3484,11 @@ struct SpecKey<'a> {
 pub struct LabelStats {
     /// See [`LabelFile::paths`].
     pub paths: Vec<PathBuf>,
+    /// See [`LabelFile::num_specs`].
     pub num_specs: usize,
+    /// Number of nodes directly below the spec tree's root: one per
+    /// distinct leading path component (stem) that specs are grouped
+    /// under.
     pub root_children: usize,
     /// Specs silently dropped at load time because the regex used a
     /// PCRE feature the pure-Rust backend cannot translate. Non-zero
@@ -5008,7 +5038,7 @@ mod tests {
              /p)|(/q\tsystem_u:object_r:bad_t:s0\n",
         );
         for key in ["/p", "/q", "/p)|(/q"] {
-            let err = lf.lookup(key, 0).err().expect("the lookup fails");
+            let err = lf.lookup(key, 0).expect_err("the lookup fails");
             assert_eq!(err.errno(), Some(rustix::io::Errno::INVAL), "{key}");
         }
     }
@@ -5372,13 +5402,16 @@ mod tests {
             .err()
             .unwrap();
         if cfg!(target_os = "android") {
-            assert_eq!(err.errno(), None, "{err}");
+            assert_eq!(err.errno(), Some(rustix::io::Errno::NOENT), "{err}");
         } else {
             assert_eq!(err.errno(), Some(rustix::io::Errno::INVAL), "{err}");
         }
         // An empty key: ENOENT without specs, EINVAL with them.
         let empty = LabelFile::from_bytes(b"").unwrap();
-        assert_eq!(empty.lookup("", 0).err().unwrap().errno(), None);
+        assert_eq!(
+            empty.lookup("", 0).err().unwrap().errno(),
+            Some(rustix::io::Errno::NOENT)
+        );
         assert!(!empty.partial_match("").unwrap());
         let err = lf.lookup("", 0).err().unwrap();
         assert_eq!(err.errno(), Some(rustix::io::Errno::INVAL), "{err}");
@@ -5415,7 +5448,7 @@ mod tests {
         const INVAL: Option<rustix::io::Errno> = Some(rustix::io::Errno::INVAL);
         let tree = |lf: &LabelFile, key: &str| lf.lookup_as(key.as_bytes(), 0, LookupOrder::Tree);
         let array = |lf: &LabelFile, key: &str| lf.lookup_as(key.as_bytes(), 0, LookupOrder::Array);
-        let errno = |r: Result<LookupRecord>| r.err().expect("the lookup fails").errno();
+        let errno = |r: Result<LookupRecord>| r.expect_err("the lookup fails").errno();
 
         // `/.*` (root, line 2) outranks the broken spec (node `d`, line
         // 1): 3.12 tries node `d` first, 3.7 the later line.
@@ -5433,10 +5466,9 @@ mod tests {
         assert_eq!(errno(array(&lf, "/d/b/x")), INVAL);
 
         // A `<<none>>` match ends the 3.12 walk before the ancestor's
-        // broken spec: no match (ENOENT, which a lookup reports by kind).
-        // 3.7 tries the later line first.
+        // broken spec: no match (ENOENT). 3.7 tries the later line first.
         let lf = label_with_broken_regex("/d/x.*\t<<none>>\n/.*\tu:r:default_t:s0\n", "/.*");
-        assert_eq!(errno(tree(&lf, "/d/xy")), None);
+        assert_eq!(errno(tree(&lf, "/d/xy")), Some(rustix::io::Errno::NOENT));
         assert_eq!(errno(array(&lf, "/d/xy")), INVAL);
     }
 
@@ -5478,16 +5510,16 @@ mod tests {
         let lf = label("/a/x\\d\tu:r:x_t:s0\n/a/.*\tu:r:a_t:s0\n");
         assert_eq!(array(&lf, "/a/x1").as_deref(), Some("u:r:x_t:s0"));
         assert_eq!(tree(&lf, "/a/x1").as_deref(), Some("u:r:a_t:s0"));
-        let rec = lf.lookup_v3_7("/a/x1", 0).unwrap();
+        let rec = lf.__lookup_v3_7("/a/x1", 0).unwrap();
         assert!(rec.is_literal);
         assert_eq!(rec.prefix_len, 6);
         // A regex's fixed prefix ends at its first metacharacter, escapes
         // counted.
-        let rec = lf.lookup_v3_7("/a/y", 0).unwrap();
+        let rec = lf.__lookup_v3_7("/a/y", 0).unwrap();
         assert!(!rec.is_literal);
         assert_eq!(rec.prefix_len, 3);
         let lf = label("/a\\.b.*\tu:r:ab_t:s0\n");
-        assert_eq!(lf.lookup_v3_7("/a.bc", 0).unwrap().prefix_len, 5);
+        assert_eq!(lf.__lookup_v3_7("/a.bc", 0).unwrap().prefix_len, 5);
         assert_eq!(
             lf.lookup_as(b"/a.bc", 0, LookupOrder::Tree)
                 .unwrap()

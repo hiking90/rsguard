@@ -988,9 +988,8 @@ fn libselinux_seuser(name: &str, service: Option<&str>) -> Option<(String, Optio
 
 /// `getseuserbyname` / `getseuser` against libselinux for a few names
 /// and services. With the stock Fedora seusers this covers exact names,
-/// `__default__` and missing users; the VM probe in
-/// plans/2026-11-24-phase13-seusers.md reruns it with `%group` lines and
-/// a `logins/` file added.
+/// `__default__` and missing users; `%group` lines and `logins/` files
+/// were checked once in the Fedora VM by adding them to its seusers.
 #[test]
 fn seuser_lookups_match_libselinux() {
     if !rsguard::Selinux::is_enabled() {
@@ -1862,7 +1861,7 @@ fn libselinux_version() -> Option<(u32, u32)> {
 }
 
 /// rsguard's lookup in the order of the loaded libselinux: 3.7 and
-/// earlier try the specs as one array (`lookup_v3_7`, Android's order),
+/// earlier try the specs as one array (`__lookup_v3_7`, Android's order),
 /// later releases walk the tree (`lookup` on Linux).
 fn lookup_as_loaded(
     label: &rsguard::LabelFile,
@@ -1870,7 +1869,7 @@ fn lookup_as_loaded(
     mode: u32,
 ) -> rsguard::Result<rsguard::LookupRecord> {
     if loaded_libselinux_release().is_some_and(|r| r < (3, 8)) {
-        label.lookup_v3_7(key, mode)
+        label.__lookup_v3_7(key, mode)
     } else {
         label.lookup(key, mode)
     }
@@ -2270,23 +2269,12 @@ fn rsguard_lookup(label: &rsguard::LabelFile, key: &str, aliases: &[&str]) -> Re
 
 /// A lookup's result in the shape of [`libselinux_lookup`].
 fn lookup_result(result: rsguard::Result<rsguard::LookupRecord>) -> Result<String, i32> {
-    result.map(|r| r.raw().to_owned()).map_err(|e| {
-        let mut source = std::error::Error::source(&e);
-        while let Some(s) = source {
-            if let Some(io) = s.downcast_ref::<std::io::Error>() {
-                match (io.raw_os_error(), io.kind()) {
-                    (Some(n), _) => return n,
-                    (None, std::io::ErrorKind::NotFound) => return libc::ENOENT,
-                    _ => {}
-                }
-            }
-            if let Some(errno) = s.downcast_ref::<rustix::io::Errno>() {
-                return errno.raw_os_error();
-            }
-            source = s.source();
-        }
-        panic!("rsguard error without an errno: {e}")
-    })
+    result
+        .map(|r| r.raw().to_owned())
+        .map_err(|e| match e.errno() {
+            Some(errno) => errno.raw_os_error(),
+            None => panic!("rsguard error without an errno: {e}"),
+        })
 }
 
 /// A `<<none>>` match ends the lookup (`ENOENT`) before a regex in an
@@ -2389,7 +2377,7 @@ fn lookups_follow_the_tree_of_libselinux() {
     }
 }
 
-/// rsguard's `lookup_v3_7`, the order of Android's lookups, against
+/// rsguard's `__lookup_v3_7`, the order of Android's lookups, against
 /// libselinux 3.7 and earlier, whose specs are one array tried from the
 /// end: the tree cases above, a spec that 3.7 counts as exact where
 /// rsguard's literals do not take it, the stem a one-component key
@@ -2473,7 +2461,7 @@ fn lookups_follow_the_array_of_libselinux_3_7() {
             let their = libselinux_lookup(&theirs, key, &[]);
             // A regex that does not compile is EINVAL in both
             // (`compile_regex`); a `<<none>>` or no match is ENOENT.
-            let our = lookup_result(ours.lookup_v3_7(key, 0));
+            let our = lookup_result(ours.__lookup_v3_7(key, 0));
             assert_eq!(our, their, "{name}: {key}");
         }
     }
@@ -2486,7 +2474,7 @@ fn lookups_follow_the_array_of_libselinux_3_7() {
     let ours = rsguard_with("array-off-path", fc, &[]);
     assert!(libselinux_lookup(&theirs, "/d/x", &[]).is_err());
     assert_eq!(
-        lookup_result(ours.lookup_v3_7("/d/x", 0)).as_deref(),
+        lookup_result(ours.__lookup_v3_7("/d/x", 0)).as_deref(),
         Ok("system_u:object_r:default_t:s0")
     );
 }

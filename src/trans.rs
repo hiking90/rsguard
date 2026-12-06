@@ -14,16 +14,22 @@
 //!
 //! Each direction keeps a thread-local single-slot cache (the same
 //! shape libselinux uses) because callers typically translate the
-//! same context many times in a tight loop. When `mcstransd` is not
-//! running, every function returns identity — non-MLS hosts work
-//! transparently. Connect / send / recv all have a 500 ms timeout so
-//! a stalled daemon never wedges the caller.
+//! same context many times in a tight loop.
+//!
+//! As in libselinux, whether `mcstransd`'s socket exists is checked once
+//! per process. Without it every function returns its input unchanged.
+//! With it, a failed request (a refused connection included) makes the
+//! two translations return their input and [`raw_context_to_color`]
+//! fail. Each send or receive attempt gives up after 500 ms, where
+//! libselinux waits without limit; a call interrupted by a signal is
+//! retried, as in libselinux, with a new 500 ms. `connect` has no limit
+//! in either.
 
 use std::io::Read;
 use std::vec;
 use std::{
     cell::RefCell,
-    io::{IoSlice, IoSliceMut, Write},
+    io::{IoSlice, IoSliceMut},
     mem,
     os::unix::net::UnixStream,
 };
@@ -76,16 +82,30 @@ struct CachedValues {
 fn setransd_open() -> Result<UnixStream> {
     let stream = UnixStream::connect(SETRANS_UNIX_SOCKET)
         .map_err(|err| Error::from_io_path("connect", SETRANS_UNIX_SOCKET, err))?;
-    // Bounded read + write timeouts so a stalled daemon can never wedge
-    // the caller. We set both up front (rather than only at the first
-    // read site) so the second read inside `recv_request` is also
-    // protected — a daemon that delivers the header but never the body
-    // would otherwise still hang. 500 ms is generous for a local socket
-    // and identical to libselinux's `selinux_setrans_open_timeout`.
+    // Bounded read + write timeouts so a daemon that accepted the
+    // connection and then stalls cannot block the caller. We set both up
+    // front (rather than only at the first read site) so the second read
+    // inside `recv_request` is also protected — a daemon that delivers
+    // the header but never the body would otherwise still hang. 500 ms
+    // is generous for a local socket. libselinux sets no timeout, and
+    // neither side bounds `connect`.
     let timeout = std::time::Duration::from_millis(500);
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
     Ok(stream)
+}
+
+/// Repeat `io` while it fails with `EINTR`, as libselinux loops on
+/// `readv`. With `SO_RCVTIMEO` set, the kernel does not restart the
+/// call after a handled signal even under `SA_RESTART` (signal(7)).
+/// Each retry starts a new timeout period.
+fn retry_eintr<T>(mut io: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    loop {
+        match io() {
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            other => return other,
+        }
+    }
 }
 
 fn send_request(
@@ -116,12 +136,20 @@ fn send_request(
 
     let expected_size: usize = buffers.iter().map(|buf| buf.len()).sum();
 
-    let written_size = stream
-        .write_vectored(&buffers)
-        .map_err(|err| Error::from_io_path("write_vectored", SETRANS_UNIX_SOCKET, err))?;
+    // `MSG_NOSIGNAL`, as libselinux sends: a daemon that went away gives
+    // `EPIPE`, not a `SIGPIPE` that kills a caller with the default action.
+    let written_size = rustix::io::retry_on_intr(|| {
+        rustix::net::sendmsg(
+            &*stream,
+            &buffers,
+            &mut rustix::net::SendAncillaryBuffer::default(),
+            rustix::net::SendFlags::NOSIGNAL,
+        )
+    })
+    .map_err(|err| Error::from_io_path("sendmsg", SETRANS_UNIX_SOCKET, err.into()))?;
 
     if written_size != expected_size {
-        Err(Error::operation_failed("write_vectored"))
+        Err(Error::operation_failed("sendmsg"))
     } else {
         Ok(())
     }
@@ -139,8 +167,7 @@ fn recv_request(stream: &mut UnixStream, function: TransFunction) -> Result<Stri
         IoSliceMut::new(&mut ret_val),
     ];
 
-    let count = stream
-        .read_vectored(&mut resp_hdr)
+    let count = retry_eintr(|| stream.read_vectored(&mut resp_hdr))
         .map_err(|err| Error::from_io_path("read_vectored", SETRANS_UNIX_SOCKET, err))?;
     if count != (func.len() + data_size.len() + ret_val.len()) {
         return Err(Error::operation_failed("read_vectored"));
@@ -151,9 +178,9 @@ fn recv_request(stream: &mut UnixStream, function: TransFunction) -> Result<Stri
     let ret_val = i32::from_ne_bytes(ret_val);
 
     // libselinux's setrans clients propagate `ret_val`: a negative value
-    // means the daemon failed the translation, and the caller then falls
+    // means the daemon failed the request, and the translations then fall
     // back to the identity string. Treat it as an error here so
-    // `cached_round_trip` performs that fallback instead of surfacing
+    // `cached_round_trip` falls back or fails instead of surfacing
     // whatever buffer the daemon shipped alongside the failure.
     if func != function as u32 || ret_val < 0 || data_size == 0 || data_size > MAX_DATA_BUF {
         return Err(Error::operation_failed("validate_response"));
@@ -162,8 +189,7 @@ fn recv_request(stream: &mut UnixStream, function: TransFunction) -> Result<Stri
     let mut data = vec![0u8; data_size + 1]; // +1 for null terminator
     let mut resp_data = [IoSliceMut::new(&mut data)];
 
-    let count: usize = stream
-        .read_vectored(&mut resp_data)
+    let count: usize = retry_eintr(|| stream.read_vectored(&mut resp_data))
         .map_err(|err| Error::from_io_path("read_vectored", SETRANS_UNIX_SOCKET, err))?;
 
     if count != data_size || data[data_size - 1] != 0 {
@@ -189,48 +215,66 @@ fn round_trip(function: TransFunction, input: &str) -> Result<String> {
 }
 
 /// Common cache-hit / round-trip / cache-refresh dance the three
-/// directions share. On daemon-failure we fall back to identity —
-/// matches libselinux on hosts without mcstransd reachable.
-fn cached_round_trip(function: TransFunction, input: &str) -> String {
+/// directions share. A failed request gives `input` back when
+/// `identity_on_failure` is set, as libselinux's two translations do,
+/// and caches it; otherwise, as its color lookup does, it fails and
+/// leaves the slot empty.
+fn cached_round_trip(
+    function: TransFunction,
+    input: &str,
+    identity_on_failure: bool,
+) -> Result<String> {
     CACHED_VALUES.with(|cache| {
         let slot = function.slot();
         {
             let cache = cache.borrow();
             if let Some((prev_in, prev_out)) = cache.slots[slot].as_ref() {
                 if prev_in == input {
-                    return prev_out.clone();
+                    return Ok(prev_out.clone());
                 }
             }
         }
-        let out = round_trip(function, input).unwrap_or_else(|_| input.to_owned());
+        cache.borrow_mut().slots[slot] = None;
+        let out = match round_trip(function, input) {
+            Ok(out) => out,
+            Err(_) if identity_on_failure => input.to_owned(),
+            Err(err) => return Err(err),
+        };
         cache.borrow_mut().slots[slot] = Some((input.to_owned(), out.clone()));
-        out
+        Ok(out)
     })
 }
 
+/// The color string `mcstransd` gives a raw context; libselinux's
+/// `selinux_raw_context_to_color`. Without `mcstransd`'s socket `raw` is
+/// returned unchanged; a failed request fails this (see the module docs).
 pub fn raw_context_to_color(raw: &str) -> Result<String> {
     if !Selinux::has_trans() {
         return Ok(raw.to_owned());
     }
-    Ok(cached_round_trip(TransFunction::RawToColor, raw))
+    cached_round_trip(TransFunction::RawToColor, raw, false)
 }
 
+/// The translated (display) form `mcstransd` gives a raw (kernel)
+/// context; libselinux's `selinux_raw_to_trans_context`. Without
+/// `mcstransd`'s socket, or when the request fails, `raw` is returned
+/// unchanged.
 pub fn raw_to_trans_context(raw: &str) -> Result<String> {
     if !Selinux::has_trans() {
         return Ok(raw.to_owned());
     }
-    Ok(cached_round_trip(TransFunction::RawToTrans, raw))
+    cached_round_trip(TransFunction::RawToTrans, raw, true)
 }
 
-/// Convert a trans-form (display) context into the raw form the
-/// kernel expects. Mirrors libselinux's
-/// `selinux_trans_to_raw_context`. Daemon-absent or daemon-failure
-/// returns identity so non-MLS environments transparently work.
+/// The raw (kernel) form `mcstransd` gives a translated (display)
+/// context; libselinux's `selinux_trans_to_raw_context`. Without
+/// `mcstransd`'s socket, or when the request fails, `trans` is returned
+/// unchanged.
 pub fn trans_to_raw_context(trans: &str) -> Result<String> {
     if !Selinux::has_trans() {
         return Ok(trans.to_owned());
     }
-    Ok(cached_round_trip(TransFunction::TransToRaw, trans))
+    cached_round_trip(TransFunction::TransToRaw, trans, true)
 }
 
 #[cfg(test)]
@@ -254,8 +298,10 @@ mod tests {
         let t2 = trans_to_raw_context("u:r:t:s0").unwrap();
         assert_eq!(t1, t2);
 
-        let c1 = raw_context_to_color("u:r:t:s0").unwrap();
-        let c2 = raw_context_to_color("u:r:t:s0").unwrap();
+        // A running mcstransd may fail a color request (no color rule),
+        // and then both calls fail.
+        let c1 = raw_context_to_color("u:r:t:s0").ok();
+        let c2 = raw_context_to_color("u:r:t:s0").ok();
         assert_eq!(c1, c2);
     }
 

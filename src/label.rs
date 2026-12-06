@@ -26,7 +26,7 @@ use crate::SecurityContext;
 /// fields used by [`LabelFile::lookup_best_match`] to choose between
 /// aliases are kept private — they are sorting state, not part of the
 /// match's external semantics.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct LookupRecord {
     context: SecurityContext,
     is_valid: bool,
@@ -114,7 +114,9 @@ pub enum VerifyResult {
     /// contexts so the caller can render a "would relabel from X to
     /// Y" message without re-running the same syscalls.
     Mismatch {
+        /// The file's `security.selinux` xattr, read with `lgetxattr`.
         on_disk: SecurityContext,
+        /// The context the loaded `file_contexts` gives the path.
         expected: SecurityContext,
     },
     /// The loaded `file_contexts` has no spec covering this path —

@@ -18,6 +18,9 @@ use crate::init::Selinux;
 
 /// The paths of the configuration files below a [`PolicyRoot`].
 ///
+/// In the accessor docs, `<dir>` stands for [`PolicyRoot::dir`]. Each
+/// accessor names the libselinux function that returns the same path.
+///
 /// ```no_run
 /// use rsguard::PolicyRoot;
 ///
@@ -38,93 +41,149 @@ impl<'a> SelinuxPaths<'a> {
         self.config.path(idx)
     }
 
+    /// `<dir>/policy/policy`, the binary policy without its
+    /// `.<version>` suffix (`selinux_binary_policy_path`).
     pub fn binary_policy(&self) -> &'a Path {
         self.at(FilePathIndex::Binpolicy)
     }
+    /// `<dir>/contexts`, the contexts directory
+    /// (`selinux_contexts_path`).
     pub fn contexts(&self) -> &'a Path {
         self.at(FilePathIndex::ContextsDir)
     }
+    /// `<dir>/contexts/files/file_contexts`
+    /// (`selinux_file_context_path`).
     pub fn file_context(&self) -> &'a Path {
         self.at(FilePathIndex::FileContexts)
     }
+    /// `<dir>/contexts/files/homedir_template`
+    /// (`selinux_homedir_context_path`).
     pub fn home_dir_context(&self) -> &'a Path {
         self.at(FilePathIndex::HomedirContexts)
     }
+    /// `<dir>/contexts/default_contexts`
+    /// (`selinux_default_context_path`).
     pub fn default_context(&self) -> &'a Path {
         self.at(FilePathIndex::DefaultContexts)
     }
+    /// `<dir>/contexts/users`, the directory of per-user default
+    /// contexts (`selinux_user_contexts_path`).
     pub fn user_contexts(&self) -> &'a Path {
         self.at(FilePathIndex::UserContexts)
     }
+    /// `<dir>/contexts/failsafe_context`
+    /// (`selinux_failsafe_context_path`).
     pub fn fail_safe_context(&self) -> &'a Path {
         self.at(FilePathIndex::FailsafeContext)
     }
+    /// `<dir>/contexts/default_type`
+    /// (`selinux_default_type_path`).
     pub fn default_type(&self) -> &'a Path {
         self.at(FilePathIndex::DefaultType)
     }
+    /// `<dir>/contexts/files/media`
+    /// (`selinux_media_context_path`).
     pub fn media_context(&self) -> &'a Path {
         self.at(FilePathIndex::MediaContexts)
     }
+    /// `<dir>/contexts/removable_context`
+    /// (`selinux_removable_context_path`).
     pub fn removable_context(&self) -> &'a Path {
         self.at(FilePathIndex::RemovableContext)
     }
+    /// `<dir>/contexts/customizable_types`
+    /// (`selinux_customizable_types_path`).
     pub fn customizable_types(&self) -> &'a Path {
         self.at(FilePathIndex::CustomizableTypes)
     }
+    /// `<dir>/seusers`, the Linux-user to SELinux-user map
+    /// (`selinux_usersconf_path`).
     pub fn users_conf(&self) -> &'a Path {
         self.at(FilePathIndex::Seusers)
     }
+    /// `<dir>/setrans.conf`, the MLS translation config
+    /// (`selinux_translations_path`).
     pub fn translations(&self) -> &'a Path {
         self.at(FilePathIndex::Translations)
     }
+    /// `<dir>/contexts/netfilter_contexts`
+    /// (`selinux_netfilter_context_path`).
     pub fn netfilter_context(&self) -> &'a Path {
         self.at(FilePathIndex::NetfilterContexts)
     }
+    /// `<dir>/contexts/files/file_contexts.homedirs`
+    /// (`selinux_file_context_homedir_path`).
     pub fn file_context_homedir(&self) -> &'a Path {
         self.at(FilePathIndex::FileContextsHomedir)
     }
+    /// `<dir>/contexts/files/file_contexts.local`
+    /// (`selinux_file_context_local_path`).
     pub fn file_context_local(&self) -> &'a Path {
         self.at(FilePathIndex::FileContextsLocal)
     }
+    /// `<dir>/contexts/securetty_types`
+    /// (`selinux_securetty_types_path`).
     pub fn securetty_types(&self) -> &'a Path {
         self.at(FilePathIndex::SecurettyTypes)
     }
+    /// `<dir>/contexts/x_contexts` (`selinux_x_context_path`).
     pub fn x_context(&self) -> &'a Path {
         self.at(FilePathIndex::XContexts)
     }
+    /// `<dir>/secolor.conf` (`selinux_colors_path`).
     pub fn colors(&self) -> &'a Path {
         self.at(FilePathIndex::Colors)
     }
+    /// `<dir>/contexts/virtual_domain_context`
+    /// (`selinux_virtual_domain_context_path`).
     pub fn virtual_domain_context(&self) -> &'a Path {
         self.at(FilePathIndex::VirtualDomain)
     }
+    /// `<dir>/contexts/virtual_image_context`
+    /// (`selinux_virtual_image_context_path`).
     pub fn virtual_image_context(&self) -> &'a Path {
         self.at(FilePathIndex::VirtualImage)
     }
+    /// `<dir>/contexts/lxc_contexts` (`selinux_lxc_contexts_path`).
     pub fn lxc_contexts(&self) -> &'a Path {
         self.at(FilePathIndex::LxcContexts)
     }
+    /// `<dir>/contexts/openrc_contexts`
+    /// (`selinux_openrc_contexts_path`).
     pub fn openrc_contexts(&self) -> &'a Path {
         self.at(FilePathIndex::OpenrcContexts)
     }
+    /// `<dir>/contexts/openssh_contexts`
+    /// (`selinux_openssh_contexts_path`).
     pub fn openssh_contexts(&self) -> &'a Path {
         self.at(FilePathIndex::OpensshContexts)
     }
+    /// `<dir>/contexts/snapperd_contexts`
+    /// (`selinux_snapperd_contexts_path`).
     pub fn snapperd_contexts(&self) -> &'a Path {
         self.at(FilePathIndex::SnapperdContexts)
     }
+    /// `<dir>/contexts/systemd_contexts`
+    /// (`selinux_systemd_contexts_path`).
     pub fn systemd_contexts(&self) -> &'a Path {
         self.at(FilePathIndex::SystemdContexts)
     }
+    /// `<dir>/contexts/files/file_contexts.subs`
+    /// (`selinux_file_context_subs_path`).
     pub fn file_context_subs(&self) -> &'a Path {
         self.at(FilePathIndex::FileContextSubs)
     }
+    /// `<dir>/contexts/sepgsql_contexts`
+    /// (`selinux_sepgsql_context_path`).
     pub fn sepgsql_context(&self) -> &'a Path {
         self.at(FilePathIndex::SepgsqlContexts)
     }
+    /// `<dir>/contexts/files/file_contexts.subs_dist`
+    /// (`selinux_file_context_subs_dist_path`).
     pub fn file_context_subs_dist(&self) -> &'a Path {
         self.at(FilePathIndex::FileContextSubsDist)
     }
+    /// `<dir>/booleans.subs_dist` (`selinux_booleans_subs_path`).
     pub fn booleans_subs(&self) -> &'a Path {
         self.at(FilePathIndex::BooleanSubs)
     }

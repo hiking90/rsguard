@@ -42,7 +42,7 @@ fn refpolicy_all_patterns_compile_to_dfa() {
         .expect("load refpolicy_flat.fc");
 
     let total = label.num_specs();
-    let ok = label.force_compile_all_regex();
+    let ok = label.__force_compile_all_regex();
     eprintln!(
         "refpolicy_compile: {}/{} specs successfully compiled to a DFA",
         ok, total

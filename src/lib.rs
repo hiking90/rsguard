@@ -1,13 +1,24 @@
 // Copyright 2022 Jeff Kim <hiking90@gmail.com>
 // SPDX-License-Identifier: Apache-2.0
 
-//! # rsguard — pure-Rust SELinux user-space helpers
+//! # rsguard — pure-Rust SELinux user-space library
 //!
-//! `rsguard` re-implements the *readable* subset of libselinux that
-//! applications most commonly need (file labeling, context lookup,
-//! permission checks) without any C library dependency. PCRE2 is
-//! replaced by `regex-automata`, syscalls go through `rustix`, and
-//! every feature is opt-in pure Rust.
+//! `rsguard` reimplements, without libselinux or PCRE2, the parts of
+//! libselinux that applications and system tools use: security
+//! contexts and access checks, the AVC, booleans, enforcing mode and
+//! policy loading, `file_contexts` labeling and restorecon, Android's
+//! context files, and the policy configuration files. PCRE2 is replaced
+//! by `regex-automata`, and syscalls go through `rustix`. The system C
+//! library still provides `fnmatch`, the user and group lookups,
+//! `syslog` and, on Android, the system properties.
+//!
+//! It follows libselinux 3.12. On Android it keeps the behavior of
+//! AOSP's libselinux, which is based on 3.7, in some places, such as
+//! the order in which `file_contexts` lookups try specs. [Differences
+//! from libselinux][differences] lists those places and every other
+//! place where rsguard deliberately differs.
+//!
+//! [differences]: https://github.com/hiking90/rsguard/blob/main/docs/differences.md
 //!
 //! This crate supports Linux and Android only — building on any other
 //! target is a hard compile error.
@@ -50,6 +61,12 @@
 //! form, and parallel restorecon walks
 //! ([`RestoreconRun::threads`](restorecon::RestoreconRun::threads)), are
 //! built in; the crate has no Cargo features.
+//!
+//! Items whose name starts with `__`, and items hidden from these docs,
+//! exist for rsguard's own tests, benches and examples. They are not
+//! part of the API, and any release may change or remove them.
+
+#![warn(missing_docs, missing_debug_implementations, unnameable_types)]
 
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
 compile_error!("This crate only supports Linux and Android operating systems");
@@ -79,6 +96,7 @@ mod fcontext_bin_v5;
 /// measure each parsing stage in isolation. Not part of the public
 /// API; semver does not apply.
 #[doc(hidden)]
+#[allow(missing_debug_implementations)]
 pub mod __bench {
     use crate::errors::Result;
     use crate::fcontext_bin_ra::SHA256_LEN as INNER_SHA256_LEN;
@@ -239,7 +257,7 @@ pub use avc::{
 pub use avc_netlink::NetlinkListener;
 pub use check::{canonicalize_context, canonicalize_context_raw, check_context, check_context_raw};
 pub use context::SecurityContext;
-pub use errors::{Error, Result};
+pub use errors::{Error, IoContext, IoSource, Result};
 pub use init::Selinux;
 pub use label::{LabelDigest, LookupRecord, VerifyResult};
 pub use label_file::{
