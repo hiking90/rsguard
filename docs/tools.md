@@ -33,8 +33,19 @@ Lists and removes `security.sehash` with the options and output of
 
 ## rsfcontext_compile
 
-Writes the `.bin.ra` archive that `LabelFile` loads before the text or
-`.bin` form. Only rsguard reads this format, so image builds that want
-it run this tool. It replaces an existing archive by rename, as
-`sefcontext_compile` does, because a loaded `LabelFile` keeps reading
-the archive it mapped.
+Writes the [`.bin.ra` archive](bin-ra.md) that `LabelFile` loads
+before the text or `.bin` form. Only rsguard reads this format, so
+image builds that want it run this tool.
+
+```text
+rsfcontext_compile [--sparse | --dense] [-o <out>] [--] <file_contexts>
+```
+
+- The output is `<file_contexts>.bin.ra` unless `-o` names another
+  path.
+- `--sparse` stores sparse DFAs, smaller but slower to match; `--dense`,
+  the default, stores dense ones.
+- An existing archive is replaced by rename, as `sefcontext_compile`
+  does, because a loaded `LabelFile` keeps reading the archive it
+  mapped. An output that is a symlink is resolved and the file it ends
+  at is replaced; an output that is not a regular file is refused.

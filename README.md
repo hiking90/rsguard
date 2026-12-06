@@ -46,7 +46,10 @@ library.
 
 `LabelFile` reads text `file_contexts` with its `.local` / `.homedirs`
 overlays and `.subs` tables, compiled `file_contexts.bin` (v5 and v6),
-and rsguard's own `.bin.ra` archive, from one or several files.
+and rsguard's own `.bin.ra` archive, from one or several files. The
+archive holds prebuilt regex-automata DFAs, so a load builds none;
+[docs/bin-ra.md](docs/bin-ra.md) describes when it is used and how to
+keep it current.
 
 ## Examples
 
@@ -102,8 +105,8 @@ println!("{:?}", props.lookup("ro.build.fingerprint"));
 - `rsrestorecon`, a `restorecon(8)`-like front end;
 - `rsrestorecon_xattr`, which lists and removes `security.sehash` as
   `restorecon_xattr(8)` does;
-- `rsfcontext_compile`, which writes the `.bin.ra` archive that
-  `LabelFile` loads first.
+- `rsfcontext_compile`, which writes the
+  [`.bin.ra` archive](docs/bin-ra.md) that `LabelFile` loads first.
 
 ## Differences from libselinux
 
