@@ -58,11 +58,12 @@
 //!
 //! ## Compatibility
 //!
-//! Each `.bin.ra` records the **exact** `regex-automata` version it
-//! was written with. If the loader's version differs, deserialization
-//! is short-circuited and the caller's fallback chain moves on to the
-//! sibling text file. Same idea for endianness mismatches and
-//! sha256 stamp mismatches against the source text.
+//! Each `.bin.ra` records the `regex-automata` release line it was
+//! written with ([`ra_version`], `"0.4"`), not the exact version. If
+//! the loader's line differs, deserialization is short-circuited and
+//! the caller's fallback chain moves on to `<path>` or `<path>.bin`.
+//! Same idea for endianness mismatches and sha256 stamp mismatches
+//! against the source text. `docs/bin-ra.md` describes this for users.
 //!
 //! Writers should always re-emit the file when any input changes.
 //! Readers are tolerant of mismatch (fall back to text) but never
