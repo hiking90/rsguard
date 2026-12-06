@@ -657,7 +657,8 @@ pub struct LabelFile {
     /// validation. Dropped when `load` returns, so a loaded `LabelFile`
     /// carries neither the validator nor the contexts it accepted.
     validation: Option<Validation>,
-    digest: Digest,
+    /// The digest of every input, finished by the load.
+    pub(crate) digest: LabelDigest,
     /// See [`Self::flat_spec_order`].
     flat_spec_order: OnceLock<Vec<FlatSpecRef>>,
     /// See [`Self::stemless_nodes_v3_7`].
@@ -701,20 +702,6 @@ impl LabelFile {
     /// Total number of `Spec`s loaded from every input file.
     pub fn num_specs(&self) -> usize {
         self.num_specs
-    }
-
-    /// Raw SHA-1 bytes of the spec-files digest. 20 bytes when at
-    /// least one spec file fed the hasher; empty slice for the
-    /// degenerate "no input" case. Internal — `label.rs`'s
-    /// `LabelDigest` wrapper is the public surface.
-    pub(crate) fn digest_bytes(&self) -> &[u8] {
-        self.digest.bytes()
-    }
-
-    /// Spec files that contributed to the digest, in load order.
-    /// Internal — see `LabelDigest::spec_files` for the public form.
-    pub(crate) fn digest_specfile_list(&self) -> &[std::path::PathBuf] {
-        &self.digest.specfile_list
     }
 
     /// Force-initialize every `RegexSpec`'s lazy DFA so subsequent
@@ -1369,7 +1356,7 @@ impl LabelFile {
             num_specs: 0,
             dropped_specs: 0,
             validation: validation.map(Validation::new),
-            digest: Digest::default(),
+            digest: LabelDigest::default(),
             flat_spec_order: OnceLock::new(),
             stemless_nodes_v3_7: OnceLock::new(),
             substitution_digests: Default::default(),
@@ -1389,8 +1376,9 @@ impl LabelFile {
         if thiz.validation.is_some() {
             thiz.check_no_duplicate_specs(true, |_| name)?;
         }
-        thiz.digest.update(data);
-        thiz.digest.finalize();
+        let mut digest = Digest::default();
+        digest.update(data);
+        thiz.digest = digest.finish();
         thiz.validation = None;
         Ok(thiz)
     }
@@ -1453,8 +1441,7 @@ impl LabelFile {
             }
         }
 
-        digest.finalize();
-        thiz.digest = digest;
+        thiz.digest = digest.finish();
         thiz.validation = None;
         thiz.paths = paths;
 
@@ -5713,8 +5700,8 @@ mod tests {
         use sha1::{Digest as _, Sha1};
         let body = b"/bin/.*\tsystem_u:object_r:bin_t:s0\n";
         let lf = LabelFile::from_bytes(body).unwrap();
-        assert_eq!(lf.digest_bytes(), Sha1::digest(body).as_slice());
-        assert!(lf.digest_specfile_list().is_empty());
+        assert_eq!(lf.digest.digest, Sha1::digest(body).as_slice());
+        assert!(lf.digest.spec_files.is_empty());
     }
 
     /// libselinux's `read_spec_entry` rejects a field of `UINT16_MAX`
@@ -6035,7 +6022,7 @@ mod tests {
         std::fs::write(&ra, &bytes).unwrap();
         let grafted = load(false).unwrap();
         assert_eq!(grafted.grafted_archives(), 1);
-        assert!(grafted.digest_specfile_list().contains(&ra));
+        assert!(grafted.digest.spec_files.contains(&ra));
 
         // A regex spec's kind byte follows its pattern and its u16
         // prefix length; `/c/z(/.*)?` is the last spec written.
@@ -6058,11 +6045,10 @@ mod tests {
             assert_eq!(label.grafted_archives(), 0, "validate={validate}");
             assert!(label.mmap_regions.is_empty(), "validate={validate}");
             assert_eq!(
-                label.digest_specfile_list(),
-                reference.digest_specfile_list(),
+                label.digest.spec_files, reference.digest.spec_files,
                 "validate={validate}: the dropped archive is not a digest source"
             );
-            assert_eq!(label.digest_bytes(), reference.digest_bytes());
+            assert_eq!(label.digest.digest, reference.digest.digest);
             assert_eq!(
                 label.num_specs(),
                 reference.num_specs(),
