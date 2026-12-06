@@ -6,8 +6,6 @@
 //! extension, and the retry with the other candidate. The rules follow
 //! upstream libselinux's `open_file` / `process_file` (label_file.c).
 
-#![cfg(any(target_os = "linux", target_os = "android"))]
-
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 

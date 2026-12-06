@@ -8,8 +8,6 @@
 //! `security.selinux` xattr and a file whose label has a different
 //! type both count as `changed`.
 
-#![cfg(any(target_os = "linux", target_os = "android"))]
-
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};

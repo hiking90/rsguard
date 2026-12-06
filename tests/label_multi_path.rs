@@ -7,8 +7,6 @@
 //! the duplicate check and the subs files; Linux follows 3.12 and
 //! Android follows AOSP.
 
-#![cfg(any(target_os = "linux", target_os = "android"))]
-
 use std::path::PathBuf;
 
 use rsguard::{Error, LabelFile};

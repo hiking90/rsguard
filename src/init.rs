@@ -86,7 +86,6 @@ impl Selinux {
             }
         };
 
-        #[cfg(any(target_os = "linux", target_os = "android"))]
         if stat.f_type as u64 == SELINUX_MAGIC {
             let state =
                 rustix::fs::statvfs(path).map_err(|err| Error::from_errno("statvfs", err))?;

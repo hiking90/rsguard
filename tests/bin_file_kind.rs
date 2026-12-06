@@ -25,8 +25,6 @@
 //! One test also writes them to files to check that a file load and a
 //! memory load of the same bytes agree.
 
-#![cfg(any(target_os = "linux", target_os = "android"))]
-
 use rsguard::LabelFile;
 
 mod support;

@@ -16,8 +16,6 @@
 //! (where the `.bin.ra` cache matters — Android ships precompiled
 //! `file_contexts.bin`).
 
-#![cfg(any(target_os = "linux", target_os = "android"))]
-
 use std::io::Write;
 use std::path::PathBuf;
 

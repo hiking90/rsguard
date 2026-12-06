@@ -162,7 +162,6 @@ fn read_nul_terminated_str(r: &mut Bytes<'_>, what: &'static str) -> Result<Stri
 }
 
 #[cfg(test)]
-#[cfg(any(target_os = "linux", target_os = "android"))]
 mod tests {
     use super::*;
 

@@ -5,8 +5,6 @@
 //! Kept in its own test binary because `set_class_mapping` is process
 //! wide and would change every other AVC test.
 
-#![cfg(any(target_os = "linux", target_os = "android"))]
-
 use rsguard::stringrep::{
     reset_class_mapping, set_class_mapping, string_to_av_perm, string_to_security_class,
 };

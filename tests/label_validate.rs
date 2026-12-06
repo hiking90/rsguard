@@ -16,8 +16,6 @@
 //!
 //! The libselinux-differential counterparts live in `diff_libselinux.rs`.
 
-#![cfg(any(target_os = "linux", target_os = "android"))]
-
 use std::path::{Path, PathBuf};
 
 use rsguard::{Error, LabelFile, Selinux};

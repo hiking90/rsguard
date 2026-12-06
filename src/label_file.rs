@@ -18,13 +18,9 @@ use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::fs::{metadata, File, Metadata};
 use std::ops::ControlFlow;
-use std::sync::Arc;
-// `Read` is only used by `subs_init`, which is itself
-// `#[cfg(not(target_os = "android"))]`.
-#[cfg(not(target_os = "android"))]
-use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::OnceLock;
 
 use regex_automata::dfa::dense::{BuildError, Builder as DenseBuilder, DFA};
@@ -3605,20 +3601,12 @@ fn resolve_default_paths_and_subs(
 
 #[cfg(not(target_os = "android"))]
 fn subs_init(path: &Path, digest: &mut Digest, subs: &mut SubsTable) -> Result<()> {
-    let mut cfg = match File::open(path) {
-        Ok(cfg) => cfg,
-        Err(e) => {
-            // If the file does not exist, it is not an error.
-            if e.kind() == std::io::ErrorKind::NotFound {
-                return Ok(());
-            }
-            return Err(Error::from_io_path("subs_init::File::open", path, e));
-        }
+    let buffer = match std::fs::read(path) {
+        Ok(buffer) => buffer,
+        // If the file does not exist, it is not an error.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(Error::from_io_path("subs_init: read", path, e)),
     };
-
-    let mut buffer = Vec::new();
-    cfg.read_to_end(&mut buffer)
-        .map_err(|e| Error::from_io_path("subs_init::cfg.read_to_end", path, e))?;
 
     parse_subs(&buffer, path, subs)?;
     digest.add_specific(&buffer, path);
@@ -4023,7 +4011,6 @@ fn regex_simplify(regex: &str, path: &Path, lineno: usize) -> Option<String> {
 }
 
 #[cfg(test)]
-#[cfg(any(target_os = "linux", target_os = "android"))]
 mod tests {
     use super::*;
 
