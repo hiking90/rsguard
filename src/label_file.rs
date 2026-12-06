@@ -521,13 +521,31 @@ impl<'a> Hit<'a> {
     }
 }
 
-/// Which libselinux lookup [`LabelFile::lookup_as`] follows.
-#[derive(Clone, Copy)]
-enum LookupOrder {
-    /// 3.8 and later: [`LabelFile::lookup_tree`].
-    Tree,
+/// Which libselinux a [`LabelFile`] answers as: Linux follows 3.12,
+/// Android AOSP's (3.7 based). It decides the lookup order, how
+/// [`LabelFile::lookup_best_match`] takes a failed lookup, what
+/// [`LabelFile::partial_match`] says of an empty key, and which pairs a
+/// validating load counts as duplicates.
+///
+/// The files a load reads by default, and whether `subs` files are read,
+/// do not follow from it: those are the target's layout, chosen by `cfg`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Release {
+    /// 3.8 and later as 3.12 has them: [`LabelFile::lookup_tree`].
+    V3_12,
     /// 3.7 and earlier, and AOSP: [`LabelFile::lookup_array`].
-    Array,
+    V3_7,
+}
+
+impl Default for Release {
+    /// The release the target follows.
+    fn default() -> Self {
+        if cfg!(target_os = "android") {
+            Self::V3_7
+        } else {
+            Self::V3_12
+        }
+    }
 }
 
 #[derive(Default)]
@@ -641,6 +659,8 @@ pub struct LabelFile {
     /// Total number of `Spec`s loaded (literal + regex, all inputs).
     /// Exposed read-only via `num_specs()`.
     num_specs: usize,
+    /// The libselinux this file answers as.
+    release: Release,
 
     /// Specs dropped at load time because the source pattern uses a
     /// PCRE feature the pure-Rust `regex-automata` backend cannot
@@ -960,6 +980,8 @@ pub struct LabelFileBuilder {
     /// Where the default paths come from; `None` is
     /// [`PolicyRoot::system`](crate::PolicyRoot::system).
     policy_root: Option<crate::PolicyRoot>,
+    /// The target's, except in tests that run the other on the host.
+    release: Release,
 }
 
 /// What a check given to [`LabelFileBuilder::validate_with`] decides
@@ -1268,6 +1290,13 @@ impl LabelFileBuilder {
         self
     }
 
+    /// Answer as `release` instead of as the target's libselinux.
+    #[cfg(test)]
+    fn release(mut self, release: Release) -> Self {
+        self.release = release;
+        self
+    }
+
     /// Drive the load. Errors from a missing or malformed
     /// `file_contexts` propagate as [`Error::Io`] /
     /// [`Error::InvalidData`].
@@ -1278,6 +1307,7 @@ impl LabelFileBuilder {
             self.base_only,
             self.validate.then_some(self.validator),
             self.digest,
+            self.release,
         )
     }
 
@@ -1308,6 +1338,7 @@ impl LabelFileBuilder {
             name.as_ref(),
             self.validate.then_some(self.validator),
             self.digest,
+            self.release,
         )
     }
 }
@@ -1383,6 +1414,7 @@ impl LabelFile {
             subs,
             root: SpecNode::default(),
             num_specs: 0,
+            release: Release::default(),
             dropped_specs: 0,
             validation: validation.map(Validation::new),
             digest: None,
@@ -1405,11 +1437,14 @@ impl LabelFile {
         name: &Path,
         validation: Option<Option<Validator>>,
         hash: bool,
+        release: Release,
     ) -> Result<Self> {
         let mut thiz = Self::empty(Vec::new(), SubsTable::new(), SubsTable::new(), validation);
+        thiz.release = release;
         thiz.parse_buffer(data, name, 0)?;
+        // One input: both releases check the same pairs.
         if thiz.validation.is_some() {
-            thiz.check_no_duplicate_specs(true, |_| name)?;
+            thiz.check_no_duplicate_specs(|_| name)?;
         }
         let mut digest = Digest::new(hash);
         digest.update(data);
@@ -1424,6 +1459,7 @@ impl LabelFile {
         baseonly: bool,
         validation: Option<Option<Validator>>,
         hash: bool,
+        release: Release,
     ) -> Result<Self> {
         let validating = validation.is_some();
         if paths.len() > MAX_SPEC_FILES {
@@ -1442,24 +1478,22 @@ impl LabelFile {
         // `paths` moves onto `thiz` at the end; nothing reads
         // `thiz.paths` while loading.
         let mut thiz = Self::empty(Vec::new(), dist_subs, subs, validation);
+        thiz.release = release;
 
         // Base files, inputno 0..n in the given order, as libselinux
         // 3.12's `init` (one pass per SELABEL_OPT_PATH). Duplicates are
         // checked in validating mode only, before the overlays are added.
-        // Linux follows 3.12 (1550c8aa): one check after every base file,
-        // within each file, so a later file may restate a spec. Android
-        // follows AOSP's libselinux: a check after each base file over
-        // every spec loaded so far.
+        // 3.12 (1550c8aa) checks once after every base file, within each
+        // file, so a later file may restate a spec. AOSP's libselinux
+        // checks after each base file, over every spec loaded so far.
         for (inputno, path) in paths.iter().enumerate() {
             thiz.process_file(path, &mut digest, inputno as u8)?;
-            #[cfg(target_os = "android")]
-            if validating {
-                thiz.check_no_duplicate_specs(false, |_| path)?;
+            if validating && release == Release::V3_7 {
+                thiz.check_no_duplicate_specs(|_| path)?;
             }
         }
-        #[cfg(not(target_os = "android"))]
-        if validating {
-            thiz.check_no_duplicate_specs(true, |inputno| &paths[inputno])?;
+        if validating && release == Release::V3_12 {
+            thiz.check_no_duplicate_specs(|inputno| &paths[inputno])?;
         }
 
         // file_contexts.homedirs (inputno n) and file_contexts.local
@@ -1962,16 +1996,12 @@ impl LabelFile {
     /// rather than per node changes nothing. Which pair is reported can
     /// differ from libselinux.
     ///
-    /// With `per_input`, only specs of the same input count, as in
+    /// Under [`Release::V3_12`], only specs of the same input count, as in
     /// libselinux 3.12 (1550c8aa), where a later file may restate what an
-    /// earlier one says. Without it every pair counts, as AOSP's
-    /// libselinux checks after each file. The error names
+    /// earlier one says. Under [`Release::V3_7`] every pair counts, as
+    /// AOSP's libselinux checks after each file. The error names
     /// `input_path(inputno)` for the input of the pair's earlier spec.
-    fn check_no_duplicate_specs<'p>(
-        &self,
-        per_input: bool,
-        input_path: impl Fn(usize) -> &'p Path,
-    ) -> Result<()> {
+    fn check_no_duplicate_specs<'p>(&self, input_path: impl Fn(usize) -> &'p Path) -> Result<()> {
         /// A spec as the check sees it: pattern, input, kind, context.
         type Spec<'a> = (&'a str, usize, FileKind, &'a str);
         /// The first pair: pattern, the earlier spec's input, kind and
@@ -2018,6 +2048,7 @@ impl LabelFile {
         });
         // Checked separately: a literal and a regex never duplicate
         // each other, even when the strings coincide.
+        let per_input = self.release == Release::V3_12;
         let dup =
             first_duplicate(per_input, literals).or_else(|| first_duplicate(per_input, regexes));
 
@@ -2349,22 +2380,18 @@ impl LabelFile {
 
     /// [`Self::lookup`] as libselinux 3.7 and earlier, and AOSP, answer
     /// it: the order Android's lookups follow, for comparing with such a
-    /// libselinux on Linux. Not part of the public API.
+    /// libselinux on Linux. Only the lookup changes: the rest of the
+    /// file answers as its own release. Not part of the public API.
     #[doc(hidden)]
     pub fn __lookup_v3_7(&self, key: impl AsRef<OsStr>, mode: u32) -> Result<LookupRecord> {
-        self.lookup_as(key.as_ref().as_bytes(), mode, LookupOrder::Array)
+        self.lookup_as(key.as_ref().as_bytes(), mode, Release::V3_7)
     }
 
     fn lookup_bytes(&self, key: &[u8], mode: u32) -> Result<LookupRecord> {
-        let order = if cfg!(target_os = "android") {
-            LookupOrder::Array
-        } else {
-            LookupOrder::Tree
-        };
-        self.lookup_as(key, mode, order)
+        self.lookup_as(key, mode, self.release)
     }
 
-    fn lookup_as(&self, key: &[u8], mode: u32, order: LookupOrder) -> Result<LookupRecord> {
+    fn lookup_as(&self, key: &[u8], mode: u32, release: Release) -> Result<LookupRecord> {
         // An errno, not an io::Error: restorecon meets a miss for each
         // file of a `<<none>>` subtree and drops it, and an io::Error
         // would be one more allocation each time.
@@ -2388,9 +2415,9 @@ impl LabelFile {
         let path_key: &[u8] = path_key.as_ref();
         let wanted = FileKind::from_mode(mode);
 
-        let found = match order {
-            LookupOrder::Tree => self.lookup_tree(path_key, wanted),
-            LookupOrder::Array => self.lookup_array(path_key, wanted),
+        let found = match release {
+            Release::V3_12 => self.lookup_tree(path_key, wanted),
+            Release::V3_7 => self.lookup_array(path_key, wanted),
         };
         let hit = match found {
             Ok(Some(hit)) => hit,
@@ -2406,9 +2433,9 @@ impl LabelFile {
         // `lookup_best_match` ranks by these. 3.7 takes both from
         // `spec_hasMetaChars`: a spec without a metacharacter is exact,
         // and the fixed prefix is the raw pattern up to the first one.
-        let (prefix_len, is_literal) = match order {
-            LookupOrder::Tree => (hit.prefix_len(), matches!(hit, Hit::Literal(_))),
-            LookupOrder::Array => match hit.flat_v3_7().meta_prefix {
+        let (prefix_len, is_literal) = match release {
+            Release::V3_12 => (hit.prefix_len(), matches!(hit, Hit::Literal(_))),
+            Release::V3_7 => match hit.flat_v3_7().meta_prefix {
                 Some(len) => (len as usize, false),
                 None => (hit.regex_str().len(), true),
             },
@@ -2634,7 +2661,7 @@ impl LabelFile {
             // 3.12's partial lookup of an empty key fails with `EINVAL`
             // once any spec is loaded, which counts as a possible match;
             // AOSP's 3.7 takes a failed lookup as none.
-            return Ok(cfg!(not(target_os = "android")) && self.num_specs > 0);
+            return Ok(self.release == Release::V3_12 && self.num_specs > 0);
         }
         if self.substitution_affected(key) {
             return Ok(true);
@@ -3257,9 +3284,9 @@ impl LabelFile {
                 // A lookup that failed for another reason than "no
                 // match" (an empty key, a regex spec it could not match)
                 // fails the whole call, as libselinux 3.12 does
-                // (4ea9d8e1). AOSP's 3.7 passes over it, as Android does.
+                // (4ea9d8e1). AOSP's 3.7 passes over it.
                 Err(e)
-                    if cfg!(not(target_os = "android"))
+                    if self.release == Release::V3_12
                         && e.errno().is_some_and(|n| n != rustix::io::Errno::NOENT) =>
                 {
                     return Err(e);
@@ -4468,7 +4495,7 @@ mod tests {
     // ---- validate(true): duplicate specs ---------------------------------
 
     fn duplicate_of(buf: &str) -> Option<(String, FileKind, String, String)> {
-        match label_from_text(buf).check_no_duplicate_specs(true, |_| Path::new("<memory>")) {
+        match label_from_text(buf).check_no_duplicate_specs(|_| Path::new("<memory>")) {
             Ok(()) => None,
             Err(Error::DuplicateSpec {
                 spec,
@@ -4544,6 +4571,49 @@ mod tests {
             duplicate_of(include_str!("../tests/corpus/typed_kinds.fc")),
             None
         );
+    }
+
+    /// A spec a later file restates passes a validating 3.12 load, which
+    /// checks within each file (1550c8aa), and fails an AOSP 3.7 load,
+    /// which checks everything loaded so far after each file and names
+    /// the file it just read. A spec stated twice in one file fails both,
+    /// naming that file.
+    #[test]
+    fn duplicates_across_files_follow_the_release() {
+        let dir = std::env::temp_dir().join(format!("rsguard-dups-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("a");
+        let b = dir.join("b");
+        let twice = dir.join("twice");
+        std::fs::write(&a, "/x\t<<none>>\n").unwrap();
+        std::fs::write(&b, "/x\t<<none>>\n").unwrap();
+        std::fs::write(&twice, "/y\t<<none>>\n/y\t<<none>>\n").unwrap();
+        let load = |paths: &[&Path], release| {
+            LabelFile::builder()
+                .paths(paths)
+                .base_only(true)
+                .validate(true)
+                .release(release)
+                .build()
+        };
+        let duplicate = |r: Result<LabelFile>| match r {
+            Err(Error::DuplicateSpec { path, spec, .. }) => (path, spec),
+            other => panic!("expected DuplicateSpec, got {other:?}"),
+        };
+
+        assert_eq!(load(&[&a, &b], Release::V3_12).unwrap().num_specs(), 2);
+        assert_eq!(
+            duplicate(load(&[&a, &b], Release::V3_7)),
+            (b.clone(), "/x".to_owned())
+        );
+        for release in [Release::V3_12, Release::V3_7] {
+            assert_eq!(
+                duplicate(load(&[&twice, &a], release)),
+                (twice.clone(), "/y".to_owned()),
+                "{release:?}"
+            );
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -5330,39 +5400,33 @@ mod tests {
         assert_eq!(raw("/a/c").unwrap(), "u:r:c_t:s0");
         assert_eq!(raw("/a/z1").unwrap(), "u:r:z_t:s0");
         assert_eq!(raw("/x").unwrap(), "u:r:default_t:s0");
-        // On Linux `lookup_best_match` fails as soon as one key fails so
-        // (3.12); on Android it passes over it (AOSP's 3.7).
-        let best = lf.lookup_best_match("/a/other", &["/a/c"], 0);
-        let best = best.map(|r| r.raw().to_owned());
-        if cfg!(target_os = "android") {
-            assert_eq!(best.unwrap(), "u:r:c_t:s0");
-        } else {
-            let err = best.unwrap_err();
-            assert_eq!(err.errno(), Some(rustix::io::Errno::INVAL), "{err}");
+        // `lookup_best_match` fails as soon as one key fails so under 3.12
+        // (4ea9d8e1). AOSP's 3.7 passes over it, and ends with ENOENT when
+        // every lookup fails. An empty key may match partially only under
+        // 3.12.
+        const INVAL: Option<rustix::io::Errno> = Some(rustix::io::Errno::INVAL);
+        const NOENT: Option<rustix::io::Errno> = Some(rustix::io::Errno::NOENT);
+        let mut lf = lf;
+        for (release, one_failed, all_failed, empty_partial) in [
+            (Release::V3_12, Err(INVAL), Err(INVAL), true),
+            (Release::V3_7, Ok("u:r:c_t:s0"), Err(NOENT), false),
+        ] {
+            lf.release = release;
+            let best = |alias: &str| {
+                let rec = lf.lookup_best_match("/a/other", &[alias], 0);
+                rec.map(|r| r.raw().to_owned()).map_err(|e| e.errno())
+            };
+            assert_eq!(best("/a/c"), one_failed.map(str::to_owned), "{release:?}");
+            assert_eq!(best("/a/b2"), all_failed, "{release:?}");
+            assert_eq!(lf.partial_match("").unwrap(), empty_partial, "{release:?}");
         }
-        // When every lookup fails, Android (3.7) ends with ENOENT.
-        let err = lf
-            .lookup_best_match("/a/other", &["/a/b2"], 0)
-            .err()
-            .unwrap();
-        if cfg!(target_os = "android") {
-            assert_eq!(err.errno(), Some(rustix::io::Errno::NOENT), "{err}");
-        } else {
-            assert_eq!(err.errno(), Some(rustix::io::Errno::INVAL), "{err}");
-        }
+        lf.release = Release::default();
         // An empty key: ENOENT without specs, EINVAL with them.
         let empty = LabelFile::from_bytes(b"").unwrap();
-        assert_eq!(
-            empty.lookup("", 0).err().unwrap().errno(),
-            Some(rustix::io::Errno::NOENT)
-        );
+        assert_eq!(empty.lookup("", 0).err().unwrap().errno(), NOENT);
         assert!(!empty.partial_match("").unwrap());
         let err = lf.lookup("", 0).err().unwrap();
-        assert_eq!(err.errno(), Some(rustix::io::Errno::INVAL), "{err}");
-        assert_eq!(
-            lf.partial_match("").unwrap(),
-            cfg!(not(target_os = "android"))
-        );
+        assert_eq!(err.errno(), INVAL, "{err}");
 
         // A partial match that tries the spec is assumed. `/a/q` descends
         // into the node of `/a/b.*` and tries its regex; `/a` reaches that
@@ -5390,8 +5454,8 @@ mod tests {
     #[test]
     fn a_spec_that_cannot_be_matched_is_met_in_libselinux_order() {
         const INVAL: Option<rustix::io::Errno> = Some(rustix::io::Errno::INVAL);
-        let tree = |lf: &LabelFile, key: &str| lf.lookup_as(key.as_bytes(), 0, LookupOrder::Tree);
-        let array = |lf: &LabelFile, key: &str| lf.lookup_as(key.as_bytes(), 0, LookupOrder::Array);
+        let tree = |lf: &LabelFile, key: &str| lf.lookup_as(key.as_bytes(), 0, Release::V3_12);
+        let array = |lf: &LabelFile, key: &str| lf.lookup_as(key.as_bytes(), 0, Release::V3_7);
         let errno = |r: Result<LookupRecord>| r.expect_err("the lookup fails").errno();
 
         // `/.*` (root, line 2) outranks the broken spec (node `d`, line
@@ -5423,11 +5487,11 @@ mod tests {
     fn the_array_lookup_answers_in_libselinux_3_7_order() {
         let label = |text: &str| label_from_text(text);
         let array = |lf: &LabelFile, key: &str| {
-            let rec = lf.lookup_as(key.as_bytes(), 0, LookupOrder::Array);
+            let rec = lf.lookup_as(key.as_bytes(), 0, Release::V3_7);
             rec.ok().map(|r| r.raw().to_owned())
         };
         let tree = |lf: &LabelFile, key: &str| {
-            let rec = lf.lookup_as(key.as_bytes(), 0, LookupOrder::Tree);
+            let rec = lf.lookup_as(key.as_bytes(), 0, Release::V3_12);
             rec.ok().map(|r| r.raw().to_owned())
         };
 
@@ -5465,7 +5529,7 @@ mod tests {
         let lf = label("/a\\.b.*\tu:r:ab_t:s0\n");
         assert_eq!(lf.__lookup_v3_7("/a.bc", 0).unwrap().prefix_len, 5);
         assert_eq!(
-            lf.lookup_as(b"/a.bc", 0, LookupOrder::Tree)
+            lf.lookup_as(b"/a.bc", 0, Release::V3_12)
                 .unwrap()
                 .prefix_len,
             4
@@ -5490,10 +5554,7 @@ mod tests {
             "/a\\.b/p.*",
         );
         assert_eq!(lf.stemless_nodes_v3_7(), [vec![0]]);
-        let err = lf
-            .lookup_as(b"/etc/x", 0, LookupOrder::Array)
-            .err()
-            .unwrap();
+        let err = lf.lookup_as(b"/etc/x", 0, Release::V3_7).err().unwrap();
         assert_eq!(err.errno(), Some(rustix::io::Errno::INVAL), "{err}");
         assert_eq!(tree(&lf, "/etc/x").as_deref(), Some("u:r:default_t:s0"));
     }
