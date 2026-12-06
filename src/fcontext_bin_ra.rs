@@ -393,7 +393,7 @@ where
     where
         F: FnMut(&[u8]) -> Cow<'static, [u8]>,
     {
-        let len = r.read_u16()? as usize;
+        let len = r.read_u16_le()? as usize;
         let raw = r.read_bytes(len)?;
         let bytes = take(raw);
         match bytes {
@@ -412,7 +412,7 @@ where
     if magic != MAGIC {
         return Err(Error::invalid_data("fcontext_bin_ra: bad magic"));
     }
-    let vers = r.read_u16()?;
+    let vers = r.read_u16_le()?;
     if vers != FORMAT_VERS {
         return Err(Error::invalid_data(
             "fcontext_bin_ra: unsupported format version",
@@ -497,7 +497,7 @@ where
             let ctx_raw = lookup_sid(&sidtab, ctx_id, "fcontext_bin_ra: bad sid_id")?;
             let lineno = r.read_u32_le()?;
             let regex_str = take_str(&mut r, &mut take_blob)?;
-            let prefix_len = r.read_u16()?;
+            let prefix_len = r.read_u16_le()?;
             let file_kind = FileKind::try_from(r.read_u8()?)?;
             let dfa_len = r.read_u32_le()? as usize;
             // Skip padding bytes inserted by the writer to align the
