@@ -615,6 +615,11 @@ impl SpecNode {
             .find(|s| s.file_kind.covers(wanted))
     }
 
+    /// The child whose stem is `segment`.
+    fn child_named(&self, segment: &[u8]) -> Option<&SpecNode> {
+        self.children.iter().find(|c| c.stem.as_bytes() == segment)
+    }
+
     /// The index of the child whose stem is `stem`, appending one with
     /// the stem `new_stem` gives when there is none.
     fn child_index(&mut self, stem: &str, new_stem: impl FnOnce() -> Cow<'static, str>) -> usize {
@@ -750,19 +755,11 @@ impl LabelFile {
     /// excluded from lookup at runtime anyway).
     #[doc(hidden)]
     pub fn __force_compile_all_regex(&self) -> usize {
-        let mut ok = 0usize;
-        fn walk(node: &SpecNode, ok: &mut usize) {
-            for rx in &node.regex_specs {
-                if rx.regex().is_ok() {
-                    *ok += 1;
-                }
-            }
-            for child in &node.children {
-                walk(child, ok);
-            }
-        }
-        walk(&self.root, &mut ok);
-        ok
+        self.nodes_preorder()
+            .into_iter()
+            .flat_map(|node| &node.regex_specs)
+            .filter(|rx| rx.regex().is_ok())
+            .count()
     }
 
     /// The `.bin.ra` archive a load of the `file_contexts` at `path`
@@ -1654,8 +1651,6 @@ impl LabelFile {
         digest: &mut Digest,
         inputno: u8,
     ) -> Result<BinRaLoad> {
-        use std::sync::Arc;
-
         let candidate = crate::fcontext_bin_ra::candidate_path(path);
         if !candidate.exists() {
             return Ok(BinRaLoad::Absent);
@@ -2018,8 +2013,6 @@ impl LabelFile {
         per_input: bool,
         input_path: impl Fn(usize) -> &'p Path,
     ) -> Result<()> {
-        use std::collections::HashMap;
-
         /// A spec as the check sees it: pattern, input, kind, context.
         type Spec<'a> = (&'a str, usize, FileKind, &'a str);
         /// The first pair: pattern, the earlier spec's input, kind and
@@ -2047,15 +2040,7 @@ impl LabelFile {
             None
         }
 
-        fn walk<'a>(node: &'a SpecNode, out: &mut Vec<&'a SpecNode>) {
-            out.push(node);
-            for child in &node.children {
-                walk(child, out);
-            }
-        }
-        let mut nodes = Vec::new();
-        walk(&self.root, &mut nodes);
-
+        let nodes = self.nodes_preorder();
         let literals = nodes.iter().flat_map(|n| &n.literal_specs).map(|s| {
             (
                 s.literal_match.as_ref(),
@@ -2114,28 +2099,27 @@ impl LabelFile {
         // does not compile, as a validating text load does.
         Self::graft_into(&mut self.root, root, inputno, &mut self.num_specs);
         if self.validation.is_some() {
-            Self::compile_input_regexes(&self.root, inputno)?;
+            self.compile_input_regexes(inputno)?;
         }
         Ok(())
     }
 
-    /// Build the DFA of every regex spec of input `inputno` under
-    /// `node`, failing on the first that cannot be built.
-    fn compile_input_regexes(node: &SpecNode, inputno: u8) -> Result<()> {
-        for spec in &node.regex_specs {
-            if spec.inputno == inputno as usize {
-                spec.regex().map_err(|e| {
-                    log::error!(
-                        "process_binary: regex compilation failed for {}: {}",
-                        spec.regex_str,
-                        e
-                    );
-                    Error::invalid_data("process_binary: regex compilation failed.")
-                })?;
-            }
-        }
-        for child in &node.children {
-            Self::compile_input_regexes(child, inputno)?;
+    /// Build the DFA of every regex spec of input `inputno`, failing on
+    /// the first that cannot be built.
+    fn compile_input_regexes(&self, inputno: u8) -> Result<()> {
+        let specs = self
+            .nodes_preorder()
+            .into_iter()
+            .flat_map(|n| &n.regex_specs);
+        for spec in specs.filter(|s| s.inputno == inputno as usize) {
+            spec.regex().map_err(|e| {
+                log::error!(
+                    "process_binary: regex compilation failed for {}: {}",
+                    spec.regex_str,
+                    e
+                );
+                Error::invalid_data("process_binary: regex compilation failed.")
+            })?;
         }
         Ok(())
     }
@@ -2335,35 +2319,22 @@ impl LabelFile {
     fn descend_tree<'a, F: FnMut(&'a SpecNode)>(&'a self, key: &[u8], mut visit: F) {
         visit(&self.root);
         let mut node: &SpecNode = &self.root;
-        let mut p = 0usize;
         let bytes = key;
         // First descend through "/seg/" boundaries.
-        while p < bytes.len() && bytes[p] == b'/' {
-            let q = match key[p + 1..].iter().position(|&b| b == b'/') {
-                Some(idx) => idx + p + 1,
-                None => break,
-            };
-            if q == p + 1 {
-                p = q;
-                continue;
+        let mut at = 0usize;
+        let p = loop {
+            match next_dir_component(key, at) {
+                Ok((start, q)) => match node.child_named(&key[start..q]) {
+                    Some(n) => {
+                        visit(n);
+                        node = n;
+                        at = q;
+                    }
+                    None => return,
+                },
+                Err(p) => break p,
             }
-            let segment = &key[p + 1..q];
-            let mut next: Option<&SpecNode> = None;
-            for child in &node.children {
-                if child.stem.as_bytes() == segment {
-                    next = Some(child);
-                    break;
-                }
-            }
-            match next {
-                Some(n) => {
-                    visit(n);
-                    node = n;
-                    p = q;
-                }
-                None => return,
-            }
-        }
+        };
         // The key's last component names a child whose specs share the
         // key's stem (`/var/log/x|/var/log` sits in node `var/log` and
         // matches the key `/var/log`). Without a descent the
@@ -2374,12 +2345,8 @@ impl LabelFile {
             && bytes[p] == b'/'
             && p + 1 < bytes.len()
         {
-            let segment = &key[p + 1..];
-            for child in &node.children {
-                if child.stem.as_bytes() == segment {
-                    visit(child);
-                    break;
-                }
+            if let Some(child) = node.child_named(&key[p + 1..]) {
+                visit(child);
             }
         }
     }
@@ -2536,32 +2503,13 @@ impl LabelFile {
     fn tree_step<'a>(
         node: &'a SpecNode,
         key: &[u8],
-        mut p: usize,
+        p: usize,
         wanted: FileKind,
         matched: &mut Option<&'a RegexSpec>,
     ) -> std::result::Result<ControlFlow<Option<Hit<'a>>>, MatchError> {
-        let child = loop {
-            if key.get(p) != Some(&b'/') {
-                break None;
-            }
-            let Some(q) = key[p + 1..]
-                .iter()
-                .position(|&b| b == b'/')
-                .map(|i| p + 1 + i)
-            else {
-                break None;
-            };
-            if q == p + 1 {
-                p = q;
-                continue;
-            }
-            let segment = &key[p + 1..q];
-            break node
-                .children
-                .iter()
-                .find(|c| c.stem.as_bytes() == segment)
-                .map(|c| (c, q));
-        };
+        let child = next_dir_component(key, p)
+            .ok()
+            .and_then(|(start, q)| Some((node.child_named(&key[start..q])?, q)));
         match child {
             Some((child, q)) => {
                 if let ControlFlow::Break(answer) = Self::tree_step(child, key, q, wanted, matched)?
@@ -2806,33 +2754,21 @@ impl LabelFile {
     /// node, or the last one, stopped the descent.
     fn deepest_path<'k>(&self, key: &'k [u8]) -> (Vec<&SpecNode>, Option<&'k [u8]>) {
         let mut path: Vec<&SpecNode> = vec![&self.root];
-        let mut p = 0;
-        while key.get(p) == Some(&b'/') {
-            let Some(q) = key[p + 1..]
-                .iter()
-                .position(|&b| b == b'/')
-                .map(|i| p + 1 + i)
-            else {
-                return (path, Some(&key[p + 1..]));
-            };
-            if q == p + 1 {
-                p = q;
-                continue;
-            }
-            let node = path[path.len() - 1];
-            match node
-                .children
-                .iter()
-                .find(|c| c.stem.as_bytes() == &key[p + 1..q])
-            {
-                Some(child) => {
-                    path.push(child);
-                    p = q;
-                }
-                None => return (path, Some(&key[p + 1..])),
+        let mut at = 0;
+        loop {
+            match next_dir_component(key, at) {
+                Ok((start, q)) => match path[path.len() - 1].child_named(&key[start..q]) {
+                    Some(child) => {
+                        path.push(child);
+                        at = q;
+                    }
+                    None => return (path, Some(&key[start..])),
+                },
+                // No `/` at `p`: only a key not starting with one.
+                Err(p) if key.get(p) != Some(&b'/') => return (path, None),
+                Err(p) => return (path, Some(&key[p + 1..])),
             }
         }
-        (path, None)
     }
 
     /// The specs the tree lookup of libselinux 3.8 and later,
@@ -3192,6 +3128,26 @@ fn key_stem_v3_7(key: &[u8]) -> Option<&[u8]> {
     Some(&key[..end])
 }
 
+/// The next component of `key` from the `/` at `p` that another `/`
+/// follows, empty components skipped, as the tree descents of
+/// libselinux 3.8 and later and of [`LabelFile::descend_tree`] read a
+/// key: `Ok((start, end))` with `key[start..end]` the component and
+/// `end` at its closing `/`. `Err` gives where the skipping stopped:
+/// at a `/` no other follows, or at `p` when `key[p]` is not `/`.
+fn next_dir_component(key: &[u8], mut p: usize) -> std::result::Result<(usize, usize), usize> {
+    while key.get(p) == Some(&b'/') {
+        let Some(q) = key[p + 1..].iter().position(|&b| b == b'/') else {
+            break;
+        };
+        let q = p + 1 + q;
+        if q > p + 1 {
+            return Ok((p + 1, q));
+        }
+        p = q;
+    }
+    Err(p)
+}
+
 /// `node`'s literal specs in the array order of `input`'s release
 /// (`compare_literal_spec`): by literal, then later input first (3.9
 /// and later, 98110193) or higher file kind first (3.8). Ties keep the
@@ -3465,30 +3421,26 @@ impl std::fmt::Display for LabelStats {
 
 impl LabelFile {
     fn collect_spec_set(&self) -> std::collections::HashSet<SpecKey<'_>> {
-        let mut acc = std::collections::HashSet::new();
-        fn walk<'a>(node: &'a SpecNode, acc: &mut std::collections::HashSet<SpecKey<'a>>) {
-            for lit in &node.literal_specs {
-                acc.insert(SpecKey {
-                    is_literal: true,
-                    regex_str: &lit.regex_str,
-                    ctx_raw: &lit.ctx_raw,
-                    file_kind: lit.file_kind,
-                });
-            }
-            for spec in &node.regex_specs {
-                acc.insert(SpecKey {
-                    is_literal: false,
-                    regex_str: &spec.regex_str,
-                    ctx_raw: &spec.ctx_raw,
-                    file_kind: spec.file_kind,
-                });
-            }
-            for child in &node.children {
-                walk(child, acc);
-            }
-        }
-        walk(&self.root, &mut acc);
-        acc
+        let nodes = self.nodes_preorder();
+        let literals = nodes
+            .iter()
+            .flat_map(|n| &n.literal_specs)
+            .map(|lit| SpecKey {
+                is_literal: true,
+                regex_str: &lit.regex_str,
+                ctx_raw: &lit.ctx_raw,
+                file_kind: lit.file_kind,
+            });
+        let regexes = nodes
+            .iter()
+            .flat_map(|n| &n.regex_specs)
+            .map(|spec| SpecKey {
+                is_literal: false,
+                regex_str: &spec.regex_str,
+                ctx_raw: &spec.ctx_raw,
+                file_kind: spec.file_kind,
+            });
+        literals.chain(regexes).collect()
     }
 }
 
