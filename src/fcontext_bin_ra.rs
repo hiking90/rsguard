@@ -78,6 +78,9 @@ use regex_automata::dfa::dense::DFA as DenseDFA;
 use crate::bytes::Bytes;
 use crate::errors::*;
 use crate::fcontext_bin_common::lookup_sid;
+/// Encoding of every regex spec's `dfa_bytes` in an archive: the writer
+/// picks one and stamps it in the header.
+pub(crate) use crate::label_file::BinRaEncoding as DfaKind;
 
 /// Magic at the head of every .bin.ra. "CBAR" in little-endian read order.
 pub const MAGIC: u32 = 0x5241_4243;
@@ -123,28 +126,14 @@ pub const DFA_ALIGNMENT: usize = 8;
 const ENDIAN_LITTLE: u8 = 0;
 const ENDIAN_BIG: u8 = 1;
 
-/// Encoding of every regex spec's `dfa_bytes` in the archive. The
-/// writer picks one and stamps it in the header; the reader rejects
-/// anything it doesn't know how to decode so the caller's text
-/// fallback chain takes over.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
-pub enum DfaKind {
-    /// `regex_automata::dfa::dense::DFA<Vec<u32>>` bytes. Larger but
-    /// faster matching — default for new archives.
-    Dense = 0,
-    /// `regex_automata::dfa::sparse::DFA<Vec<u8>>` bytes. Smaller but
-    /// ~2× slower matching — opt-in for disk-constrained environments.
-    Sparse = 1,
-}
-
-impl DfaKind {
-    fn from_u8(v: u8) -> Result<Self> {
-        match v {
-            0 => Ok(DfaKind::Dense),
-            1 => Ok(DfaKind::Sparse),
-            _ => Err(Error::invalid_data("fcontext_bin_ra: unknown dfa_kind")),
-        }
+/// The encoding a header `dfa_kind` byte names. The reader rejects a
+/// byte it doesn't know how to decode so the caller's text fallback
+/// chain takes over.
+fn dfa_kind_from_u8(v: u8) -> Result<DfaKind> {
+    match v {
+        0 => Ok(DfaKind::Dense),
+        1 => Ok(DfaKind::Sparse),
+        _ => Err(Error::invalid_data("fcontext_bin_ra: unknown dfa_kind")),
     }
 }
 
@@ -436,7 +425,7 @@ where
             "fcontext_bin_ra: unsupported endianness",
         ));
     }
-    let dfa_kind = DfaKind::from_u8(r.read_u8()?)?;
+    let dfa_kind = dfa_kind_from_u8(r.read_u8()?)?;
     let ver_len = r.read_u32_le()? as usize;
     let ra_version = read_string(&mut r, ver_len)?;
     if ra_version != ra_version_self() {

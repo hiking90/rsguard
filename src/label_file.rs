@@ -263,16 +263,6 @@ impl CompiledDfa {
     }
 }
 
-/// Tags how `dfa_bytes` (if any) should be decoded into [`CompiledDfa`].
-/// Text-compiled specs use `Dense`; archive-grafted specs inherit
-/// whatever the archive header recorded.
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-enum DfaBytesKind {
-    #[default]
-    Dense,
-    Sparse,
-}
-
 #[derive(Default)]
 struct RegexSpec {
     /// Raw security context string. May borrow into an mmap-backed
@@ -305,7 +295,7 @@ struct RegexSpec {
     dfa_bytes: Option<std::borrow::Cow<'static, [u8]>>,
     /// How to interpret [`Self::dfa_bytes`]. Ignored when `dfa_bytes`
     /// is `None` (text path always builds dense).
-    dfa_kind: DfaBytesKind,
+    dfa_kind: BinRaEncoding,
     lineno: usize,
     prefix_len: usize,
     inputno: usize,
@@ -352,7 +342,7 @@ impl RegexSpec {
                     let static_bytes: &'static [u8] =
                         unsafe { crate::mmap::launder_static(bytes.as_ref()) };
                     match self.dfa_kind {
-                        DfaBytesKind::Dense => {
+                        BinRaEncoding::Dense => {
                             let view = DFA::from_bytes(static_bytes);
                             match view {
                                 Ok((dfa, _)) => return Ok(CompiledDfa::DenseBorrowed(dfa)),
@@ -366,7 +356,7 @@ impl RegexSpec {
                                 }
                             }
                         }
-                        DfaBytesKind::Sparse => {
+                        BinRaEncoding::Sparse => {
                             // Sparse DFAs have alignment 1.
                             let view = SparseDFA::from_bytes(static_bytes);
                             match view {
@@ -731,7 +721,7 @@ impl LabelFile {
     /// at load ([`LabelStats::dropped_specs`]), or has a regex whose DFA
     /// cannot be built.
     pub fn to_bin_ra_with(&self, source_text: &[u8], encoding: BinRaEncoding) -> Result<Vec<u8>> {
-        use crate::fcontext_bin_ra::{ra_version, sha256_of, write, DfaKind, RaArchive};
+        use crate::fcontext_bin_ra::{ra_version, sha256_of, write, RaArchive};
 
         if self.subset {
             return Err(Error::invalid_data(
@@ -752,10 +742,7 @@ impl LabelFile {
         let mut archive = RaArchive {
             src_sha256: sha256_of(source_text),
             ra_version: ra_version().to_owned(),
-            dfa_kind: match encoding {
-                BinRaEncoding::Dense => DfaKind::Dense,
-                BinRaEncoding::Sparse => DfaKind::Sparse,
-            },
+            dfa_kind: encoding,
             sidtab: Vec::new(),
             nodes: Vec::new(),
         };
@@ -778,15 +765,21 @@ impl LabelFile {
 /// flips that trade-off. Pick **dense** unless you've measured a
 /// concrete disk budget that requires sparse — at AOSP-corpus sizes
 /// dense's matching is roughly 2× faster.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// The discriminant is the archive header's `dfa_kind` byte. A spec
+/// loaded from an archive keeps the archive's encoding to decode its
+/// DFA; a text-compiled spec has no DFA bytes and builds a dense DFA.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
+#[repr(u8)]
 pub enum BinRaEncoding {
     /// `regex_automata::dfa::dense::DFA` — fastest matching, ~5× the
     /// PCRE2 reference on disk.
-    Dense,
+    #[default]
+    Dense = 0,
     /// `regex_automata::dfa::sparse::DFA` — ~40-50% smaller than dense,
     /// ~2× slower matching.
-    Sparse,
+    Sparse = 1,
 }
 
 fn emit_node<'a>(
@@ -1767,12 +1760,7 @@ impl LabelFile {
         keep: &[bool],
         inputno: u8,
     ) -> Result<()> {
-        use crate::fcontext_bin_ra::DfaKind;
-
-        let dfa_kind = match archive.dfa_kind {
-            DfaKind::Dense => DfaBytesKind::Dense,
-            DfaKind::Sparse => DfaBytesKind::Sparse,
-        };
+        let dfa_kind = archive.dfa_kind;
 
         // The live path of each archive node, `None` for one the subset
         // leaves out.
@@ -1976,7 +1964,7 @@ impl LabelFile {
                 lineno,
                 regex: OnceLock::new(),
                 dfa_bytes: None,
-                dfa_kind: DfaBytesKind::default(),
+                dfa_kind: BinRaEncoding::default(),
             });
 
             self.num_specs += 1;
