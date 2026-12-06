@@ -11,8 +11,9 @@ The first release on crates.io.
 rsguard is a pure-Rust SELinux user-space library for Linux and
 Android that needs neither libselinux nor PCRE2. It follows libselinux
 3.12; on Android it keeps the behavior of AOSP's libselinux (based on
-3.7) in the places the README names. The README lists the libselinux
-counterpart of each part and every deliberate difference.
+3.7) in some places. The README lists the libselinux counterpart of
+each part, and [docs/differences.md](docs/differences.md) every
+deliberate difference.
 
 - Security contexts, access checks, the AVC with the kernel's netlink
   notifications and status page, booleans, enforcing mode and policy

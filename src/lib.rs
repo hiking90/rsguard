@@ -13,10 +13,12 @@
 //! `syslog` and, on Android, the system properties.
 //!
 //! It follows libselinux 3.12. On Android it keeps the behavior of
-//! AOSP's libselinux, which is based on 3.7, in the places the README
-//! names, such as the order in which `file_contexts` lookups try specs.
-//! The README lists the libselinux counterpart of each part and every
+//! AOSP's libselinux, which is based on 3.7, in some places, such as
+//! the order in which `file_contexts` lookups try specs. [Differences
+//! from libselinux][differences] lists those places and every other
 //! place where rsguard deliberately differs.
+//!
+//! [differences]: https://github.com/hiking90/rsguard/blob/main/docs/differences.md
 //!
 //! This crate supports Linux and Android only — building on any other
 //! target is a hard compile error.
