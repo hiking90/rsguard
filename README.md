@@ -47,9 +47,9 @@ library.
 `LabelFile` reads text `file_contexts` with its `.local` / `.homedirs`
 overlays and `.subs` tables, compiled `file_contexts.bin` (v5 and v6),
 and rsguard's own `.bin.ra` archive, from one or several files. The
-archive holds prebuilt regex-automata DFAs, so a load builds none;
-[docs/bin-ra.md](docs/bin-ra.md) describes when it is used and how to
-keep it current.
+archive holds each regex's regex-automata DFA already built, where the
+other forms build it on first use; [docs/bin-ra.md](docs/bin-ra.md)
+describes when it is used and how to keep it current.
 
 ## Examples
 
