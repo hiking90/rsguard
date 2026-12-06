@@ -1456,7 +1456,7 @@ impl LabelFile {
         // Try `.bin.ra` first — rsguard's pure-Rust compiled cache.
         // Success here lets us skip both the libselinux `.bin` reader
         // and the text parse + regex compile pass.
-        match self.try_load_bin_ra(path, digest, inputno)? {
+        match self.try_load_bin_ra(path, prefix, digest, inputno)? {
             BinRaLoad::Loaded => return Ok(()),
             BinRaLoad::Absent => { /* not present; fall through */ }
             BinRaLoad::Unusable(e) => {
@@ -1572,6 +1572,7 @@ impl LabelFile {
     fn try_load_bin_ra(
         &mut self,
         path: &Path,
+        prefix: Option<&str>,
         digest: &mut Digest,
         inputno: u8,
     ) -> Result<BinRaLoad> {
@@ -1581,6 +1582,8 @@ impl LabelFile {
         if !candidate.exists() {
             return Ok(BinRaLoad::Absent);
         }
+        // A subset the text load refuses fails the archive load too.
+        check_subset(prefix)?;
         // Compute the sibling text source's sha256 (if the text file
         // is missing, skip the stamp check — the archive might be the
         // *only* source).
@@ -1639,11 +1642,24 @@ impl LabelFile {
         // comment above for the full invariant.
         self.mmap_regions.push(mmap);
 
+        // The nodes the subset keeps, decided once for the check and the
+        // graft below.
+        let keep = match subset_keep(&archive.nodes, prefix) {
+            Ok(keep) => keep,
+            Err(e) => {
+                // Drop the archive's borrows before the mapping.
+                drop(archive);
+                self.mmap_regions.pop();
+                return Ok(BinRaLoad::Unusable(e));
+            }
+        };
+
         // Validate before grafting so a rejected archive adds no specs
         // to the tree. Each distinct context is checked once, and the
-        // message names the archive but no line.
+        // message names the archive but no line. A spec the subset
+        // leaves out is not checked, as in a text load.
         if self.validating {
-            for node in &mut archive.nodes {
+            for (node, _) in archive.nodes.iter_mut().zip(&keep).filter(|(_, &k)| k) {
                 let contexts = node
                     .literal_specs
                     .iter_mut()
@@ -1664,7 +1680,7 @@ impl LabelFile {
         }
 
         let num_specs = self.num_specs;
-        match self.graft_bin_ra(archive, inputno) {
+        match self.graft_bin_ra(archive, &keep, inputno) {
             Ok(()) => {
                 // Mix the .bin.ra bytes into the load digest only once
                 // grafted, so a downstream restorecon partial-match
@@ -1697,9 +1713,12 @@ impl LabelFile {
     /// Graft an [`crate::fcontext_bin_ra::RaArchive`] into the live
     /// spec tree. Walks `archive.nodes` in pre-order (writer
     /// guarantees parent appears before child).
+    ///
+    /// Only the nodes `keep` marks ([`subset_keep`]) are grafted.
     fn graft_bin_ra(
         &mut self,
         archive: crate::fcontext_bin_ra::RaArchive,
+        keep: &[bool],
         inputno: u8,
     ) -> Result<()> {
         use crate::fcontext_bin_ra::DfaKind;
@@ -1709,7 +1728,9 @@ impl LabelFile {
             DfaKind::Sparse => DfaBytesKind::Sparse,
         };
 
-        let mut live_paths: Vec<Vec<usize>> = Vec::with_capacity(archive.nodes.len());
+        // The live path of each archive node, `None` for one the subset
+        // leaves out.
+        let mut live_paths: Vec<Option<Vec<usize>>> = Vec::with_capacity(archive.nodes.len());
 
         for (i, node) in archive.nodes.into_iter().enumerate() {
             let crate::fcontext_bin_ra::RaNode {
@@ -1719,15 +1740,22 @@ impl LabelFile {
                 regex_specs,
             } = node;
 
+            if !keep.get(i).copied().unwrap_or(false) {
+                live_paths.push(None);
+                continue;
+            }
+            // A kept node's parent is kept too (see `subset_keep`).
             let parent_path = match parent {
                 None => Vec::new(),
                 Some(p) => live_paths
                     .get(p as usize)
                     .cloned()
+                    .flatten()
                     .ok_or_else(|| Error::invalid_data("bin_ra: dangling parent"))?,
             };
+            let is_root = i == 0 && parent.is_none();
 
-            let live_path = if i == 0 && parent.is_none() {
+            let live_path = if is_root {
                 Vec::new()
             } else {
                 let mut cursor = &mut self.root;
@@ -1800,7 +1828,7 @@ impl LabelFile {
                 self.num_specs += 1;
             }
 
-            live_paths.push(live_path);
+            live_paths.push(Some(live_path));
         }
         Ok(())
     }
@@ -1812,15 +1840,7 @@ impl LabelFile {
         path: &Path,
         inputno: u8,
     ) -> Result<()> {
-        if let Some(prefix) = prefix {
-            if !prefix.starts_with('/')
-                || prefix.len() < 2
-                || prefix.get(1..).unwrap_or_default().contains('/')
-            {
-                log::error!("process_text: invalid prefix: {}", prefix);
-                return Err(Error::invalid_data("process_text: invalid prefix."));
-            }
-        }
+        check_subset(prefix)?;
 
         for (idx, line) in buf.split(|&b| b == b'\n').enumerate() {
             let lineno = idx + 1; // 1-based for diagnostics
@@ -3917,6 +3937,48 @@ fn parse_subs(buffer: &[u8], path: &Path, subs: &mut SubsTable) -> Result<()> {
         subs.push(sub);
     }
     subs[first..].reverse();
+    Ok(())
+}
+
+/// Which nodes of a `.bin.ra` archive a load with `prefix`
+/// ([`LabelFileBuilder::subset`]) keeps. A node below the root whose
+/// stem is not the prefix's component is left out with everything under
+/// it, as [`LabelFile::insert_spec`] leaves out a text spec whose first
+/// stem differs; the root's own specs are kept. Fails on a node whose
+/// parent does not come before it.
+fn subset_keep(
+    nodes: &[crate::fcontext_bin_ra::RaNode],
+    prefix: Option<&str>,
+) -> Result<Vec<bool>> {
+    let mut keep = Vec::with_capacity(nodes.len());
+    for (i, node) in nodes.iter().enumerate() {
+        let kept = match node.parent {
+            // The root, or a node the writer never emits (a second node
+            // without a parent), which the graft places below the root.
+            None if i == 0 => true,
+            None => prefix.is_none_or(|p| p[1..] == *node.stem),
+            Some(p) => {
+                let parent_kept = *keep
+                    .get(p as usize)
+                    .ok_or_else(|| Error::invalid_data("bin_ra: dangling parent"))?;
+                let below_root = p == 0 && nodes[0].parent.is_none();
+                parent_kept && (!below_root || prefix.is_none_or(|x| x[1..] == *node.stem))
+            }
+        };
+        keep.push(kept);
+    }
+    Ok(keep)
+}
+
+/// Refuse a [`LabelFileBuilder::subset`] that is not `/` and one path
+/// component, as a text load does.
+fn check_subset(prefix: Option<&str>) -> Result<()> {
+    if let Some(prefix) = prefix {
+        if !prefix.starts_with('/') || prefix.len() < 2 || prefix[1..].contains('/') {
+            log::error!("invalid file_contexts subset: {}", prefix);
+            return Err(Error::invalid_data("process_text: invalid prefix."));
+        }
+    }
     Ok(())
 }
 
