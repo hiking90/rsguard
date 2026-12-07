@@ -285,20 +285,16 @@ pub(crate) fn seed_class(name: &str, value: SecurityClass, perms: &[&str]) {
 
 /// Run `f` on the cached class named `name`, under the read lock.
 fn with_class_name<R>(name: &str, f: impl FnOnce(&DiscoverClassNode) -> R) -> Option<R> {
-    get_cache()
-        .read(&CLASS_CACHE_COPY, |cache| {
-            cache.by_name.get(name).map(|n| f(n))
-        })
-        .flatten()
+    get_cache().read(&CLASS_CACHE_COPY, |cache| {
+        cache.by_name.get(name).map(|n| f(n))
+    })
 }
 
 /// Run `f` on the cached class with kernel value `value`.
 fn with_class_value<R>(value: SecurityClass, f: impl FnOnce(&DiscoverClassNode) -> R) -> Option<R> {
-    get_cache()
-        .read(&CLASS_CACHE_COPY, |cache| {
-            cache.by_value.get(&value).map(|n| f(n))
-        })
-        .flatten()
+    get_cache().read(&CLASS_CACHE_COPY, |cache| {
+        cache.by_value.get(&value).map(|n| f(n))
+    })
 }
 
 /// Discover a security class by reading from the SELinux filesystem

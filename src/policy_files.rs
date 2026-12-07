@@ -34,6 +34,7 @@ use std::sync::{Arc, RwLock};
 
 use crate::config::{FilePathIndex, PolicyRoot};
 use crate::errors::*;
+use crate::poison;
 use crate::text;
 use crate::SecurityContext;
 
@@ -65,12 +66,8 @@ fn caches() -> &'static Caches {
 /// [`crate::avc::Avc::sync_kernel_state`] so a `semodule -B` / policy
 /// reload re-reads the on-disk files on the next lookup.
 pub(crate) fn invalidate_caches() {
-    if let Ok(mut g) = caches().customizable.write() {
-        *g = None;
-    }
-    if let Ok(mut g) = caches().securetty.write() {
-        *g = None;
-    }
+    *poison::write(&caches().customizable) = None;
+    *poison::write(&caches().securetty) = None;
 }
 
 /// The bytes of `root`'s file `idx`, found through the configuration
@@ -110,6 +107,9 @@ fn parse_securetty(data: &[u8]) -> Vec<String> {
 /// when the file is missing. The system root's list is read once into
 /// `slot` and kept until a policy load, as libselinux keeps its own;
 /// another root's is read on every call.
+///
+/// The slot is only ever replaced whole, so a poisoned lock still holds
+/// a complete list, or none, and is used as it is.
 fn type_list(
     root: &PolicyRoot,
     slot: &RwLock<Option<Arc<Vec<String>>>>,
@@ -118,15 +118,13 @@ fn type_list(
 ) -> Result<Arc<Vec<String>>> {
     let cached = std::ptr::eq(root, PolicyRoot::system());
     if cached {
-        if let Some(list) = slot.read().ok().and_then(|g| g.clone()) {
+        if let Some(list) = poison::read(slot).clone() {
             return Ok(list);
         }
     }
     let list = Arc::new(read_optional(root, idx)?.map_or_else(Vec::new, |d| parse(&d)));
     if cached {
-        if let Ok(mut g) = slot.write() {
-            *g = Some(Arc::clone(&list));
-        }
+        *poison::write(slot) = Some(Arc::clone(&list));
     }
     Ok(list)
 }
