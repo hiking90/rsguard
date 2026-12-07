@@ -953,9 +953,8 @@ impl RunState<'_> {
 
     /// Record that `logical`'s spec gives the inode `st` `context`.
     /// `None` when hard links are not tracked.
-    fn associate(&self, st: &Stat, context: &str, logical: &Path) -> Option<Seen> {
-        #[allow(clippy::unnecessary_cast)] // c_ulong on 32-bit targets
-        let key = (st.st_dev as u64, st.st_ino as u64);
+    fn associate(&self, st: &EntryStat, context: &str, logical: &Path) -> Option<Seen> {
+        let key = (st.dev, st.ino);
         let mut inodes = lock(self.inodes.as_ref()?);
         Some(match inodes.entry(key) {
             std::collections::hash_map::Entry::Vacant(v) => {
@@ -1068,17 +1067,46 @@ fn dev_of(st: &Stat) -> u64 {
     dev
 }
 
+/// What the walk keeps of an entry's `stat`: the fields the filters and
+/// [`Shared::relabel`] read.
+#[derive(Clone, Copy)]
+struct EntryStat {
+    /// `st_mode`; `lookup` reads only its file type bits.
+    mode: u32,
+    dev: u64,
+    /// Only read with [`RestoreconRun::track_hardlinks`].
+    ino: u64,
+    /// Only read with [`RestoreconRun::skip_multilink`].
+    nlink: u64,
+}
+
+impl EntryStat {
+    #[allow(clippy::unnecessary_cast)] // the widths differ between targets
+    fn of(st: &Stat) -> Self {
+        EntryStat {
+            mode: st.st_mode as u32,
+            dev: dev_of(st),
+            ino: st.st_ino as u64,
+            nlink: st.st_nlink as u64,
+        }
+    }
+
+    fn file_type(&self) -> FileType {
+        FileType::from_raw_mode(self.mode)
+    }
+}
+
 /// Open `name` under `parent` with [`PIN_FLAGS`] and `fstat` it.
 fn pin<P: rustix::path::Arg>(
     parent: BorrowedFd<'_>,
     name: P,
     logical: &Path,
-) -> Result<(OwnedFd, Stat)> {
+) -> Result<(OwnedFd, EntryStat)> {
     let pinned = rustix::fs::openat(parent, name, PIN_FLAGS, Mode::empty())
         .map_err(|e| Error::from_errno_path("openat", logical, e))?;
     let stat =
         rustix::fs::fstat(&pinned).map_err(|e| Error::from_errno_path("fstat", logical, e))?;
-    Ok((pinned, stat))
+    Ok((pinned, EntryStat::of(&stat)))
 }
 
 /// Open the directory holding the last component of the starting path
@@ -1382,7 +1410,7 @@ enum Work<'s> {
 struct Item<'s> {
     logical: PathBuf,
     pinned: OwnedFd,
-    st: Stat,
+    st: EntryStat,
     /// The directory the entry was read from; `None` for a starting path.
     parent: Option<Arc<DirNode<'s>>>,
     /// The entry's own node when it is a directory being walked.
@@ -1647,12 +1675,11 @@ impl<'s> Shared<'_> {
                 return None;
             }
         };
-        if FileType::from_raw_mode(stat.st_mode) == FileType::Directory {
+        if stat.file_type() == FileType::Directory {
             let mut st = lock(state);
             return self.admit(&mut st, Some(&parent), pinned, stat, logical, stats);
         }
-        let dev = dev_of(&stat);
-        self.passes_filters(dev, root_dev, &logical, stats)?;
+        self.passes_filters(stat.dev, root_dev, &logical, stats)?;
         Some(Item {
             logical,
             pinned,
@@ -1689,17 +1716,17 @@ impl<'s> Shared<'_> {
         st: &mut WalkState<'s>,
         parent: Option<&Arc<DirNode<'s>>>,
         pinned: OwnedFd,
-        stat: Stat,
+        stat: EntryStat,
         logical: PathBuf,
         stats: &mut RestoreconStats,
     ) -> Option<Item<'s>> {
         let opts = self.opts;
         // xdev: pin to the device of the first walked entry.
-        let dev = dev_of(&stat);
+        let dev = stat.dev;
         let root_dev = *st.root_dev.get_or_insert(dev);
         let class = self.passes_filters(dev, Some(root_dev), &logical, stats)?;
 
-        let file_type = FileType::from_raw_mode(stat.st_mode);
+        let file_type = stat.file_type();
         if parent.is_none() && file_type != FileType::Symlink {
             st.root_fs = RootFs::of(pinned.as_fd());
         }
@@ -1730,8 +1757,7 @@ impl<'s> Shared<'_> {
                     // A directory already open above this one (a bind
                     // mount of an ancestor) is left alone, as libselinux
                     // 3.12 does (c7179fab); 3.11 aborted the walk.
-                    #[allow(clippy::unnecessary_cast)] // c_ulong on 32-bit targets
-                    let ino = stat.st_ino as u64;
+                    let ino = stat.ino;
                     let mut above = parent.map(|p| &**p);
                     while let Some(node) = above {
                         if (node.dev, node.ino) == (dev, ino) {
@@ -1899,14 +1925,11 @@ impl Shared<'_> {
         &self,
         logical: &Path,
         target: &XattrTarget<'_>,
-        st: &Stat,
+        st: &EntryStat,
         stats: &mut RestoreconStats,
     ) -> Result<()> {
         // First, as in libselinux's `restorecon_sb`.
-        if self.opts.skip_multilink
-            && FileType::from_raw_mode(st.st_mode) != FileType::Directory
-            && st.st_nlink > 1
-        {
+        if self.opts.skip_multilink && st.file_type() != FileType::Directory && st.nlink > 1 {
             log::info!("Skipping {}: file has multiple links", logical.display());
             stats.skipped += 1;
             return Ok(());
@@ -1914,7 +1937,7 @@ impl Shared<'_> {
         // As `restorecon_sb`: no spec (ENOENT) leaves the file alone, and
         // any other lookup failure, such as a regex spec that cannot be
         // matched, is the entry's error.
-        let want = match self.label.lookup(logical, st.st_mode) {
+        let want = match self.label.lookup(logical, st.mode) {
             Ok(want) => want,
             Err(e) if e.errno() == Some(rustix::io::Errno::NOENT) => {
                 stats.skipped += 1;

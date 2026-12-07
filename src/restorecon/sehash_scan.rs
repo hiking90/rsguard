@@ -15,7 +15,7 @@ use std::path::PathBuf;
 use rustix::fs::{Dir, FileType, Mode};
 
 use super::{
-    dev_of, mounts, pin, read_sehash, RootFs, SehashFormat, SehashInput, DIR_FLAGS, SEHASH_MAX_LEN,
+    mounts, pin, read_sehash, RootFs, SehashFormat, SehashInput, DIR_FLAGS, SEHASH_MAX_LEN,
     SEHASH_XATTR,
 };
 use crate::errors::*;
@@ -191,10 +191,8 @@ impl<'a> SehashScan<'a> {
             Err(e) if e.errno() == Some(rustix::io::Errno::NOENT) => return Ok(out),
             Err(e) => return Err(e),
         };
-        let dev = dev_of(&st);
-        if FileType::from_raw_mode(st.st_mode) != FileType::Directory
-            || self.skipped(&self.path, dev, &walk)
-        {
+        let dev = st.dev;
+        if st.file_type() != FileType::Directory || self.skipped(&self.path, dev, &walk) {
             return Ok(out);
         }
         let fd = rustix::fs::openat(&pinned, ".", DIR_FLAGS, Mode::empty())
@@ -250,10 +248,8 @@ impl<'a> SehashScan<'a> {
         let (pinned, st) = pin(parent, name, &logical)
             .map_err(|e| warn("open", &e))
             .ok()?;
-        let dev = dev_of(&st);
-        if FileType::from_raw_mode(st.st_mode) != FileType::Directory
-            || self.skipped(&logical, dev, walk)
-        {
+        let dev = st.dev;
+        if st.file_type() != FileType::Directory || self.skipped(&logical, dev, walk) {
             return None;
         }
         let fd = rustix::fs::openat(&pinned, ".", DIR_FLAGS, Mode::empty())
