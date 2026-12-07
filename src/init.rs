@@ -902,29 +902,10 @@ mod tests {
     /// trailing whitespace) and rejects everything else.
     #[test]
     fn read_selinuxfs_bool_recognizes_0_and_1() {
-        use std::io::Write;
-        let dir = std::env::var_os("CARGO_TARGET_TMPDIR")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir);
-        let pid = std::process::id();
-        let nonce = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-
+        let dir = crate::scratch::Scratch::new("fsbool");
         for (contents, want) in &[("0\n", Some(false)), ("1\n", Some(true)), ("garbage", None)] {
-            let p = dir.join(format!(
-                "rsguard-fsbool-{}-{}-{}",
-                pid,
-                nonce,
-                want.is_some()
-            ));
-            let leaf = p.file_name().unwrap().to_owned();
-            let parent = p.parent().unwrap();
-            let mut f = std::fs::File::create(&p).expect("create fixture");
-            f.write_all(contents.as_bytes()).expect("write fixture");
-            let got = read_selinuxfs_bool(parent, leaf.to_str().unwrap());
-            let _ = std::fs::remove_file(&p);
+            dir.write("leaf", contents);
+            let got = read_selinuxfs_bool(&dir, "leaf");
             match (got, want) {
                 (Ok(b), Some(w)) => assert_eq!(b, *w, "input {:?}", contents),
                 (Err(_), None) => {}

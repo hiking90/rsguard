@@ -274,16 +274,12 @@ mod tests {
     /// one that contains `/` or is not UTF-8, gives the name back.
     #[test]
     fn boolean_subs_are_read_as_bytes() {
-        let dir = std::env::var_os("CARGO_TARGET_TMPDIR")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir)
-            .join(format!("rsguard-boolean-subs-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::scratch::Scratch::new("boolean-subs");
         let mut table = b"\xff junk\n # c x\nlone\nlone real_lone\n".to_vec();
         table.extend_from_slice(b"old\x0bnew\r\nslash a/b\nbad \xff\n");
         table.extend_from_slice("a\u{3000}b x\n".as_bytes());
-        std::fs::write(dir.join("booleans.subs_dist"), table).unwrap();
-        let root = crate::PolicyRoot::at(&dir).unwrap();
+        dir.write("booleans.subs_dist", table);
+        let root = crate::PolicyRoot::at(dir.to_path_buf()).unwrap();
         assert_eq!(boolean_sub_in(&root, "old"), "new");
         assert_eq!(boolean_sub_in(&root, "lone"), "real_lone");
         assert_eq!(boolean_sub_in(&root, "slash"), "slash");
@@ -291,6 +287,5 @@ mod tests {
         assert_eq!(boolean_sub_in(&root, "#"), "#");
         // U+3000 is not C whitespace: `a\u{3000}b` is one token.
         assert_eq!(boolean_sub_in(&root, "a\u{3000}b"), "x");
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

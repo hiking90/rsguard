@@ -242,6 +242,8 @@ pub mod procattr;
 mod published;
 mod regex_compat;
 pub mod restorecon;
+#[cfg(test)]
+mod scratch;
 pub mod seusers;
 pub mod status;
 pub mod stringrep;

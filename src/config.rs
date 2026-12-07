@@ -874,6 +874,7 @@ mod tests {
 #[cfg(test)]
 mod root_tests {
     use super::*;
+    use crate::scratch::Scratch;
 
     /// `at` takes the type from the last component, as
     /// `selinux_set_policy_root` does, and reads no config.
@@ -901,8 +902,7 @@ mod root_tests {
     /// `under` reads the sysroot's config and roots every path there.
     #[test]
     fn under_reads_the_sysroot_config() {
-        let sysroot = std::env::temp_dir().join(format!("rsguard-under-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&sysroot);
+        let sysroot = Scratch::new("under");
         std::fs::create_dir_all(sysroot.join("etc/selinux")).unwrap();
 
         // No config: the default type, under the sysroot.
@@ -932,7 +932,6 @@ mod root_tests {
             root.dir().starts_with(sysroot.join("etc/selinux")),
             "{root:?}"
         );
-        std::fs::remove_dir_all(&sysroot).unwrap();
     }
 }
 
@@ -943,34 +942,15 @@ mod root_tests {
 #[cfg(not(target_os = "android"))]
 mod fallback_tests {
     use super::*;
+    use crate::scratch::Scratch;
     use std::os::unix::fs::PermissionsExt as _;
 
-    /// A sysroot removed on drop.
-    struct Sysroot(PathBuf);
-
-    impl Sysroot {
-        fn new(tag: &str) -> Sysroot {
-            let dir =
-                std::env::temp_dir().join(format!("rsguard-fallback-{tag}-{}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&dir);
-            std::fs::create_dir_all(dir.join("etc/selinux")).unwrap();
-            std::fs::create_dir_all(dir.join("usr/lib/selinux")).unwrap();
-            Sysroot(dir)
-        }
-
-        /// Write `rel`, below the sysroot, creating its parents.
-        fn write(&self, rel: &str, data: &str) -> PathBuf {
-            let path = self.0.join(rel);
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(&path, data).unwrap();
-            path
-        }
-    }
-
-    impl Drop for Sysroot {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
+    /// A sysroot with both configuration roots, empty.
+    fn sysroot(tag: &str) -> Scratch {
+        let dir = Scratch::new(&format!("fallback-{tag}"));
+        std::fs::create_dir_all(dir.join("etc/selinux")).unwrap();
+        std::fs::create_dir_all(dir.join("usr/lib/selinux")).unwrap();
+        dir
     }
 
     fn unreadable(path: &Path) {
@@ -1003,26 +983,26 @@ mod fallback_tests {
 
     #[test]
     fn the_config_falls_back_to_usr_lib() {
-        let sys = Sysroot::new("config");
+        let sys = sysroot("config");
         sys.write("usr/lib/selinux/config", "SELINUXTYPE=mls\n");
-        let root = PolicyRoot::under(&sys.0);
+        let root = PolicyRoot::under(&sys);
         assert_eq!(root.policy_type(), "mls");
         // The paths stay below /etc.
-        assert_eq!(root.dir(), sys.0.join("etc/selinux/mls"));
+        assert_eq!(root.dir(), sys.join("etc/selinux/mls"));
 
         let etc = sys.write("etc/selinux/config", "SELINUXTYPE=targeted\n");
-        assert_eq!(PolicyRoot::under(&sys.0).policy_type(), "targeted");
+        assert_eq!(PolicyRoot::under(&sys).policy_type(), "targeted");
 
         if dac_applies("the_config_falls_back_to_usr_lib") {
             unreadable(&etc);
-            assert_eq!(PolicyRoot::under(&sys.0).policy_type(), "mls");
+            assert_eq!(PolicyRoot::under(&sys).policy_type(), "mls");
         }
     }
 
     #[test]
     fn a_file_missing_or_unreadable_in_etc_is_read_from_usr_lib() {
-        let sys = Sysroot::new("open");
-        let root = PolicyRoot::under(&sys.0);
+        let sys = sysroot("open");
+        let root = PolicyRoot::under(&sys);
         let seusers = root.path(FilePathIndex::Seusers).to_owned();
         assert_eq!(read(&root, &seusers), Err(Some(rustix::io::Errno::NOENT)));
 
@@ -1042,9 +1022,9 @@ mod fallback_tests {
         assert_eq!(read(&root, &seusers).unwrap(), "admin");
 
         if dac_applies("a_file_missing_or_unreadable_in_etc_is_read_from_usr_lib") {
-            unreadable(&sys.0.join("etc/selinux/targeted/seusers"));
+            unreadable(&sys.join("etc/selinux/targeted/seusers"));
             assert_eq!(read(&root, &seusers).unwrap(), "vendor");
-            unreadable(&sys.0.join("usr/lib/selinux/targeted/seusers"));
+            unreadable(&sys.join("usr/lib/selinux/targeted/seusers"));
             assert_eq!(read(&root, &seusers), Err(Some(rustix::io::Errno::ACCESS)));
         }
     }
@@ -1053,17 +1033,17 @@ mod fallback_tests {
     /// in the other roots; `at` searches nowhere else.
     #[test]
     fn only_paths_below_the_policy_root_are_searched() {
-        let sys = Sysroot::new("remap");
-        let root = PolicyRoot::under(&sys.0);
+        let sys = sysroot("remap");
+        let root = PolicyRoot::under(&sys);
         sys.write("usr/lib/selinux/targeted2/seusers", "other type");
         sys.write("usr/lib/selinux/elsewhere", "outside");
-        let sibling = sys.0.join("etc/selinux/targeted2/seusers");
+        let sibling = sys.join("etc/selinux/targeted2/seusers");
         assert_eq!(read(&root, &sibling), Err(Some(rustix::io::Errno::NOENT)));
-        let outside = sys.0.join("etc/selinux/elsewhere");
+        let outside = sys.join("etc/selinux/elsewhere");
         assert_eq!(read(&root, &outside), Err(Some(rustix::io::Errno::NOENT)));
 
         sys.write("usr/lib/selinux/targeted/seusers", "vendor");
-        let at = PolicyRoot::at(sys.0.join("etc/selinux/targeted")).unwrap();
+        let at = PolicyRoot::at(sys.join("etc/selinux/targeted")).unwrap();
         let seusers = at.path(FilePathIndex::Seusers).to_owned();
         assert_eq!(read(&at, &seusers), Err(Some(rustix::io::Errno::NOENT)));
     }
@@ -1071,8 +1051,8 @@ mod fallback_tests {
     /// An error other than `ENOENT` and `EACCES` ends the search.
     #[test]
     fn other_errors_end_the_search() {
-        let sys = Sysroot::new("enotdir");
-        let root = PolicyRoot::under(&sys.0);
+        let sys = sysroot("enotdir");
+        let root = PolicyRoot::under(&sys);
         sys.write("etc/selinux/targeted/contexts", "a file, not a directory");
         sys.write(
             "usr/lib/selinux/targeted/contexts/default_type",

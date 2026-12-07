@@ -4069,6 +4069,7 @@ fn regex_simplify(regex: &str, path: &Path, lineno: usize) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scratch::Scratch;
 
     fn init_logger() {
         // `env_logger` is a `cfg(target_os = "linux")` dev-dep; on
@@ -4580,14 +4581,10 @@ mod tests {
     /// naming that file.
     #[test]
     fn duplicates_across_files_follow_the_release() {
-        let dir = std::env::temp_dir().join(format!("rsguard-dups-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let a = dir.join("a");
-        let b = dir.join("b");
-        let twice = dir.join("twice");
-        std::fs::write(&a, "/x\t<<none>>\n").unwrap();
-        std::fs::write(&b, "/x\t<<none>>\n").unwrap();
-        std::fs::write(&twice, "/y\t<<none>>\n/y\t<<none>>\n").unwrap();
+        let dir = Scratch::new("dups");
+        let a = dir.write("a", "/x\t<<none>>\n");
+        let b = dir.write("b", "/x\t<<none>>\n");
+        let twice = dir.write("twice", "/y\t<<none>>\n/y\t<<none>>\n");
         let load = |paths: &[&Path], release| {
             LabelFile::builder()
                 .paths(paths)
@@ -4613,7 +4610,6 @@ mod tests {
                 "{release:?}"
             );
         }
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -5990,10 +5986,8 @@ mod tests {
                 walk(child, seen, want_sparse);
             }
         }
-        let dir = std::env::temp_dir().join(format!("rsguard-binra-dfa-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let fc = dir.join("file_contexts");
-        std::fs::write(&fc, FC).unwrap();
+        let dir = Scratch::new("binra-dfa");
+        let fc = dir.write("file_contexts", FC);
         for encoding in [BinRaEncoding::Dense, BinRaEncoding::Sparse] {
             let text = LabelFile::open(&fc).unwrap();
             let archive = text.to_bin_ra_with(FC.as_bytes(), encoding).unwrap();
@@ -6011,7 +6005,6 @@ mod tests {
             walk(&loaded.root, &mut seen, encoding == BinRaEncoding::Sparse);
             assert_eq!(seen, [true; 3], "{encoding:?}");
         }
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -6061,12 +6054,9 @@ mod tests {
         assert_eq!(kinds.partial_cmp(&other_kind), None);
 
         // The same spec as the second input of a two-file load.
-        let dir = std::env::temp_dir().join(format!("rsguard-cmp-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let empty = dir.join("empty");
-        let spec = dir.join("spec");
-        std::fs::write(&empty, "").unwrap();
-        std::fs::write(&spec, "/x\tu:r:x_t:s0\n").unwrap();
+        let dir = Scratch::new("cmp");
+        let empty = dir.write("empty", "");
+        let spec = dir.write("spec", "/x\tu:r:x_t:s0\n");
         let load = |paths: &[&Path]| {
             LabelFile::builder()
                 .paths(paths)
@@ -6077,7 +6067,6 @@ mod tests {
         let first = load(&[&spec]);
         let second = load(&[&empty, &spec]);
         assert_eq!(first.partial_cmp(&second), Some(std::cmp::Ordering::Equal));
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// An archive whose last spec has a file kind out of range passes
@@ -6087,12 +6076,9 @@ mod tests {
     /// the archive's specs for duplicates of the text's.
     #[test]
     fn damaged_archive_leaves_only_the_text() {
-        let dir =
-            std::env::temp_dir().join(format!("rsguard-partial-graft-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let fc = dir.join("file_contexts");
+        let dir = Scratch::new("partial-graft");
         let text = "/a/x\t<<none>>\n/b/y\t<<none>>\n/c/z(/.*)?\t<<none>>\n";
-        std::fs::write(&fc, text).unwrap();
+        let fc = dir.write("file_contexts", text);
         let load = |validate: bool| {
             LabelFile::builder()
                 .path(&fc)
@@ -6148,7 +6134,6 @@ mod tests {
                 "validate={validate}"
             );
         }
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// `InputLayout::of_file` takes only a compiled magic for compiled
@@ -6157,8 +6142,7 @@ mod tests {
     /// reads the whole file.
     #[test]
     fn input_layout_peeks_magic_without_moving_position() {
-        let dir = std::env::temp_dir().join(format!("rsguard-layout-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = Scratch::new("layout");
         let magic = SELINUX_MAGIC_COMPILED_FCONTEXT;
         let cases: [(&str, Vec<u8>, InputLayout); 5] = [
             ("empty", Vec::new(), InputLayout::Text),
@@ -6180,13 +6164,11 @@ mod tests {
             ),
         ];
         for (name, bytes, want) in cases {
-            let path = dir.join(name);
-            std::fs::write(&path, &bytes).unwrap();
+            let path = dir.write(name, &bytes);
             let file = File::open(&path).unwrap();
             assert_eq!(InputLayout::of_file(&file, &path).unwrap(), want, "{name}");
             assert_eq!(read_all(&file, &path).unwrap(), bytes, "{name}");
         }
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

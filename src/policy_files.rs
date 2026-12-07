@@ -404,8 +404,6 @@ fn failsafe_line(data: &[u8]) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
-    use std::path::Path;
 
     /// [`super::parse_context_line`] on a `&str` line, for the tests.
     fn parse_context_line<'a>(line: &'a str, role: &str, ty: &str) -> Option<Vec<&'a str>> {
@@ -418,32 +416,14 @@ mod tests {
         )
     }
 
-    fn write_fixture(tag: &str, contents: impl AsRef<[u8]>) -> std::path::PathBuf {
-        let dir = std::env::var_os("CARGO_TARGET_TMPDIR")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir);
-        let path = dir.join(format!(
-            "rsguard-policy-files-{}-{}-{}.fixture",
-            tag,
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0),
-        ));
-        let mut f = std::fs::File::create(&path).expect("create fixture");
-        f.write_all(contents.as_ref()).expect("write fixture");
-        path
+    /// [`find_default_type`] on `data`.
+    fn default_type_in(data: impl AsRef<[u8]>, role: &str) -> Result<Option<String>> {
+        find_default_type(data.as_ref(), role)
     }
 
-    /// [`find_default_type`] on the bytes of `path`.
-    fn default_type_at(path: &Path, role: &str) -> Result<Option<String>> {
-        find_default_type(&std::fs::read(path).unwrap(), role)
-    }
-
-    /// [`find_media_context`] on the bytes of `path`.
-    fn media_context_at(path: &Path, media: &str) -> Result<Option<SecurityContext>> {
-        find_media_context(&std::fs::read(path).unwrap(), media)
+    /// [`find_media_context`] on `data`.
+    fn media_context_in(data: impl AsRef<[u8]>, media: &str) -> Result<Option<SecurityContext>> {
+        find_media_context(data.as_ref(), media)
     }
 
     /// A requested level replaces the failsafe range, or is appended to
@@ -493,17 +473,13 @@ mod tests {
 
     #[test]
     fn default_type_for_role_matches_first_hit() {
-        let p = write_fixture(
-            "default-type",
-            "\n   \nuser_r:user_t\nstaff_r:staff_t\nuser_r:other_t\n",
-        );
-        let v = default_type_at(&p, "user_r").unwrap();
+        let p = "\n   \nuser_r:user_t\nstaff_r:staff_t\nuser_r:other_t\n";
+        let v = default_type_in(p, "user_r").unwrap();
         assert_eq!(v.as_deref(), Some("user_t"));
-        let v = default_type_at(&p, "staff_r").unwrap();
+        let v = default_type_in(p, "staff_r").unwrap();
         assert_eq!(v.as_deref(), Some("staff_t"));
-        let v = default_type_at(&p, "no_such_r").unwrap();
+        let v = default_type_in(p, "no_such_r").unwrap();
         assert_eq!(v, None);
-        let _ = std::fs::remove_file(&p);
     }
 
     /// Only the `\n` ends a line, as after libselinux's newline strip: a
@@ -511,54 +487,45 @@ mod tests {
     /// returns it.
     #[test]
     fn default_type_for_role_keeps_a_cr_as_libselinux_does() {
-        let p = write_fixture("default-type-crlf", "user_r:user_t\r\nstaff_r:staff_t\r\n");
-        let v = default_type_at(&p, "user_r").unwrap();
+        let p = "user_r:user_t\r\nstaff_r:staff_t\r\n";
+        let v = default_type_in(p, "user_r").unwrap();
         assert_eq!(v.as_deref(), Some("user_t\r"));
-        let _ = std::fs::remove_file(&p);
     }
 
     /// A line that is not UTF-8 is skipped as a non-match; a matched
     /// type that is not UTF-8 is an error. `\v` is C whitespace.
     #[test]
     fn default_type_for_role_reads_bytes() {
-        let p = write_fixture("default-type-bytes", b"\xff_r:x_t\n\x0buser_r:user_t\n");
-        let v = default_type_at(&p, "user_r").unwrap();
+        let p = b"\xff_r:x_t\n\x0buser_r:user_t\n";
+        let v = default_type_in(p, "user_r").unwrap();
         assert_eq!(v.as_deref(), Some("user_t"));
-        let _ = std::fs::remove_file(&p);
-        let p = write_fixture("default-type-bad", b"user_r:\xff_t\n");
-        assert!(default_type_at(&p, "user_r").is_err());
-        let _ = std::fs::remove_file(&p);
+        let p = b"user_r:\xff_t\n";
+        assert!(default_type_in(p, "user_r").is_err());
     }
 
     /// The context runs to the end of the line, so a CRLF file keeps the
     /// `\r` in it, as `matchmediacon` does.
     #[test]
     fn context_for_media_keeps_a_cr_as_libselinux_does() {
-        let p = write_fixture(
-            "media-crlf",
-            "cdrom    system_u:object_r:removable_t:s0\r\n",
-        );
-        let v = media_context_at(&p, "cdrom").unwrap();
+        let p = "cdrom    system_u:object_r:removable_t:s0\r\n";
+        let v = media_context_in(p, "cdrom").unwrap();
         assert_eq!(
             v.as_ref().map(SecurityContext::raw),
             Some("system_u:object_r:removable_t:s0\r"),
         );
-        let _ = std::fs::remove_file(&p);
     }
 
     #[test]
     fn context_for_media_reads_bytes() {
         let mut body = b"\xff x\n".to_vec();
         body.extend_from_slice("cd\u{3000}rom u:r:a_t\ncdrom\x0bu:r:b_t\0junk\n".as_bytes());
-        let p = write_fixture("media-bytes", body);
-        let v = media_context_at(&p, "cdrom").unwrap();
+        let p = body.as_slice();
+        let v = media_context_in(p, "cdrom").unwrap();
         assert_eq!(v.as_ref().map(SecurityContext::raw), Some("u:r:b_t"));
-        let v = media_context_at(&p, "cd\u{3000}rom").unwrap();
+        let v = media_context_in(p, "cd\u{3000}rom").unwrap();
         assert_eq!(v.as_ref().map(SecurityContext::raw), Some("u:r:a_t"));
-        let _ = std::fs::remove_file(&p);
-        let p = write_fixture("media-bad", b"cdrom u:r:\xff_t\n");
-        assert!(media_context_at(&p, "cdrom").is_err());
-        let _ = std::fs::remove_file(&p);
+        let p = b"cdrom u:r:\xff_t\n";
+        assert!(media_context_in(p, "cdrom").is_err());
     }
 
     #[test]
@@ -570,25 +537,21 @@ mod tests {
 
     #[test]
     fn context_for_media_parses_media_then_context() {
-        let p = write_fixture(
-            "media",
-            "\n# matchmediacon has no comment syntax — this is just a non-matching line\n\
+        let p = "\n# matchmediacon has no comment syntax — this is just a non-matching line\n\
              cdrom    system_u:object_r:removable_t:s0\n\
-             floppy   system_u:object_r:removable_t\n",
-        );
-        let v = media_context_at(&p, "cdrom").unwrap();
+             floppy   system_u:object_r:removable_t\n";
+        let v = media_context_in(p, "cdrom").unwrap();
         assert_eq!(
             v.as_ref().map(SecurityContext::raw),
             Some("system_u:object_r:removable_t:s0"),
         );
-        let v = media_context_at(&p, "floppy").unwrap();
+        let v = media_context_in(p, "floppy").unwrap();
         assert_eq!(
             v.as_ref().map(SecurityContext::raw),
             Some("system_u:object_r:removable_t"),
         );
-        let v = media_context_at(&p, "dvd").unwrap();
+        let v = media_context_in(p, "dvd").unwrap();
         assert!(v.is_none());
-        let _ = std::fs::remove_file(&p);
     }
 
     #[test]

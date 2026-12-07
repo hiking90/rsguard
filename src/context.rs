@@ -892,6 +892,7 @@ fn unknown_name(selinux: &Selinux, what: std::fmt::Arguments<'_>, e: Error) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scratch::Scratch;
 
     /// Round-tripping the current process's context through
     /// `parse_raw` must succeed and produce a value that compares
@@ -1206,25 +1207,6 @@ mod tests {
         }
     }
 
-    fn write_fixture(tag: &str, contents: &str) -> std::path::PathBuf {
-        use std::io::Write;
-        let dir = std::env::var_os("CARGO_TARGET_TMPDIR")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir);
-        let path = dir.join(format!(
-            "rsguard-ctx-{}-{}-{}",
-            tag,
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0),
-        ));
-        let mut f = std::fs::File::create(&path).expect("create fixture");
-        f.write_all(contents.as_bytes()).expect("write fixture");
-        path
-    }
-
     /// `verify_file_context` returns `NoPolicyMatch` when the loaded
     /// `LabelFile` has no spec covering the target path. Doesn't need
     /// SELinux — exercises the lookup-miss path of the composition.
@@ -1233,21 +1215,20 @@ mod tests {
         use crate::label::VerifyResult;
         use crate::LabelFile;
 
-        // A tmpfile under /tmp that no spec will cover.
-        let tmp = write_fixture("verify-nopolicy-target", "x");
+        let dir = Scratch::new("verify-nopolicy");
+        // A file that no spec will cover.
+        let tmp = dir.write("target", "x");
 
         // file_contexts with a single spec that explicitly does NOT
         // match `tmp`.
-        let fc = write_fixture(
-            "verify-nopolicy-fc",
+        let fc = dir.write(
+            "fc",
             "/some/totally/unrelated/path  system_u:object_r:tmp_t:s0\n",
         );
         let label = LabelFile::open(&fc).expect("open synthetic fc");
 
         let result =
             SecurityContext::verify_file_context(&tmp, &label).expect("verify_file_context");
-        let _ = std::fs::remove_file(&tmp);
-        let _ = std::fs::remove_file(&fc);
         assert_eq!(result, VerifyResult::NoPolicyMatch);
     }
 
@@ -1261,7 +1242,8 @@ mod tests {
         use crate::label::VerifyResult;
         use crate::LabelFile;
 
-        let tmp = write_fixture("verify-noxattr-target", "x");
+        let dir = Scratch::new("verify-noxattr");
+        let tmp = dir.write("target", "x");
         // On Fedora-style enforcing hosts the kernel transitions
         // newly-created files to a default context (e.g. `user_tmp_t`)
         // — try to strip the xattr so the "no xattr" branch is
@@ -1272,7 +1254,6 @@ mod tests {
         let _ = rustix::fs::lremovexattr(&tmp, "security.selinux");
         let mut probe = [0u8; 256];
         if rustix::fs::lgetxattr(&tmp, "security.selinux", &mut probe).is_ok() {
-            let _ = std::fs::remove_file(&tmp);
             return;
         }
 
@@ -1280,19 +1261,12 @@ mod tests {
             "{}  system_u:object_r:tmp_t:s0\n",
             tmp.to_str().expect("utf8 tmp path"),
         );
-        let fc = write_fixture("verify-noxattr-fc", &spec_line);
-        let label = match LabelFile::open(&fc) {
-            Ok(l) => l,
-            Err(_) => {
-                let _ = std::fs::remove_file(&tmp);
-                let _ = std::fs::remove_file(&fc);
-                return;
-            }
+        let fc = dir.write("fc", spec_line);
+        let Ok(label) = LabelFile::open(&fc) else {
+            return;
         };
 
         let result = SecurityContext::verify_file_context(&tmp, &label);
-        let _ = std::fs::remove_file(&tmp);
-        let _ = std::fs::remove_file(&fc);
         match result {
             Ok(VerifyResult::NoXattr) => {}
             Ok(other) => panic!("expected NoXattr, got {:?}", other),
@@ -1316,35 +1290,24 @@ mod tests {
             return;
         }
 
-        let tmp = write_fixture("verify-match-target", "x");
+        let dir = Scratch::new("verify-match");
+        let tmp = dir.write("target", "x");
         let ctx_str = "system_u:object_r:tmp_t:s0";
-        let ctx = match SecurityContext::parse_raw(ctx_str) {
-            Ok(c) => c,
-            Err(_) => {
-                let _ = std::fs::remove_file(&tmp);
-                return;
-            }
+        let Ok(ctx) = SecurityContext::parse_raw(ctx_str) else {
+            return;
         };
         if Symlink(&tmp).set_label(&ctx).is_err() {
-            let _ = std::fs::remove_file(&tmp);
             return;
         }
 
         let spec_line = format!("{}  {}\n", tmp.to_str().expect("utf8 tmp path"), ctx_str);
-        let fc = write_fixture("verify-match-fc", &spec_line);
-        let label = match LabelFile::open(&fc) {
-            Ok(l) => l,
-            Err(_) => {
-                let _ = std::fs::remove_file(&tmp);
-                let _ = std::fs::remove_file(&fc);
-                return;
-            }
+        let fc = dir.write("fc", spec_line);
+        let Ok(label) = LabelFile::open(&fc) else {
+            return;
         };
 
         let result =
             SecurityContext::verify_file_context(&tmp, &label).expect("verify_file_context");
-        let _ = std::fs::remove_file(&tmp);
-        let _ = std::fs::remove_file(&fc);
         assert_eq!(result, VerifyResult::Match);
     }
 
@@ -1361,19 +1324,15 @@ mod tests {
             return;
         }
 
-        let tmp = write_fixture("verify-mismatch-target", "x");
+        let dir = Scratch::new("verify-mismatch");
+        let tmp = dir.write("target", "x");
         let on_disk_str = "system_u:object_r:tmp_t:s0";
         let expected_str = "system_u:object_r:etc_t:s0";
 
-        let on_disk = match SecurityContext::parse_raw(on_disk_str) {
-            Ok(c) => c,
-            Err(_) => {
-                let _ = std::fs::remove_file(&tmp);
-                return;
-            }
+        let Ok(on_disk) = SecurityContext::parse_raw(on_disk_str) else {
+            return;
         };
         if Symlink(&tmp).set_label(&on_disk).is_err() {
-            let _ = std::fs::remove_file(&tmp);
             return;
         }
 
@@ -1382,20 +1341,13 @@ mod tests {
             tmp.to_str().expect("utf8 tmp path"),
             expected_str
         );
-        let fc = write_fixture("verify-mismatch-fc", &spec_line);
-        let label = match LabelFile::open(&fc) {
-            Ok(l) => l,
-            Err(_) => {
-                let _ = std::fs::remove_file(&tmp);
-                let _ = std::fs::remove_file(&fc);
-                return;
-            }
+        let fc = dir.write("fc", spec_line);
+        let Ok(label) = LabelFile::open(&fc) else {
+            return;
         };
 
         let result =
             SecurityContext::verify_file_context(&tmp, &label).expect("verify_file_context");
-        let _ = std::fs::remove_file(&tmp);
-        let _ = std::fs::remove_file(&fc);
         match result {
             VerifyResult::Mismatch { on_disk, expected } => {
                 assert_eq!(on_disk.raw(), on_disk_str);

@@ -470,6 +470,7 @@ pub fn init_load_policy() -> InitPolicyLoad {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scratch::Scratch;
 
     #[test]
     fn cmdline_is_read_as_libselinux_does() {
@@ -527,39 +528,20 @@ mod tests {
         assert!(!desired_mode(Unset, None));
     }
 
-    /// A scratch directory removed on drop.
-    struct Scratch(PathBuf);
-
-    impl Scratch {
-        fn path(&self) -> &Path {
-            &self.0
-        }
-    }
-
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-
     /// `<scratch>/targeted/policy/<file>` for each of `files`.
     fn policy_dir(files: &[&str]) -> (Scratch, PolicyRoot) {
         use std::sync::atomic::{AtomicU64, Ordering};
         static N: AtomicU64 = AtomicU64::new(0);
-        let base = std::env::var_os("CARGO_TARGET_TMPDIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir);
-        let dir = Scratch(base.join(format!(
-            "rsguard-load-policy-{}-{}",
-            std::process::id(),
+        let dir = Scratch::new(&format!(
+            "load-policy-{}",
             N.fetch_add(1, Ordering::Relaxed)
-        )));
-        let policy = dir.path().join("targeted/policy");
+        ));
+        let policy = dir.join("targeted/policy");
         fs::create_dir_all(&policy).unwrap();
         for f in files {
             fs::write(policy.join(f), f).unwrap();
         }
-        let root = PolicyRoot::at(dir.path().join("targeted")).unwrap();
+        let root = PolicyRoot::at(dir.join("targeted")).unwrap();
         (dir, root)
     }
 
@@ -609,7 +591,7 @@ mod tests {
         }
         use std::os::unix::fs::PermissionsExt as _;
         let (dir, root) = policy_dir(&["policy.31", "policy.33"]);
-        let policy = dir.path().join("targeted/policy");
+        let policy = dir.join("targeted/policy");
         let unreadable = |name: &str| {
             fs::set_permissions(policy.join(name), fs::Permissions::from_mode(0o000)).unwrap()
         };
@@ -638,13 +620,13 @@ mod tests {
     #[test]
     fn other_errors_stop_the_search() {
         let (dir, _) = policy_dir(&[]);
-        let etc = dir.path().join("etc/selinux/targeted");
-        let usr = dir.path().join("usr/lib/selinux/targeted/policy");
+        let etc = dir.join("etc/selinux/targeted");
+        let usr = dir.join("usr/lib/selinux/targeted/policy");
         fs::create_dir_all(&etc).unwrap();
         fs::create_dir_all(&usr).unwrap();
         fs::write(etc.join("policy"), "not a directory").unwrap();
         fs::write(usr.join("policy.31"), "").unwrap();
-        let root = PolicyRoot::under(dir.path());
+        let root = PolicyRoot::under(&dir);
         let err = find_policy_file(&root, 33).err().unwrap();
         assert_eq!(err.errno(), Some(Errno::NOTDIR), "{err}");
     }
@@ -655,14 +637,14 @@ mod tests {
     #[test]
     fn each_version_is_tried_in_every_root_first() {
         let (dir, _) = policy_dir(&[]);
-        let etc = dir.path().join("etc/selinux/targeted/policy");
-        let usr = dir.path().join("usr/lib/selinux/targeted/policy");
+        let etc = dir.join("etc/selinux/targeted/policy");
+        let usr = dir.join("usr/lib/selinux/targeted/policy");
         fs::create_dir_all(&etc).unwrap();
         fs::create_dir_all(&usr).unwrap();
-        let root = PolicyRoot::under(dir.path());
+        let root = PolicyRoot::under(&dir);
         let loaded = |kernvers| {
             let (path, _) = find_policy_file(&root, kernvers).unwrap();
-            path.strip_prefix(dir.path()).unwrap().to_owned()
+            path.strip_prefix(&dir).unwrap().to_owned()
         };
 
         fs::write(etc.join("policy.31"), "").unwrap();

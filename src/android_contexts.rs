@@ -575,31 +575,22 @@ fn valid_property_type(types: &[&str]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scratch::Scratch;
 
-    struct Root(PathBuf);
+    /// A root for the partitions' files.
+    struct Root(Scratch);
 
     impl Root {
         fn new(name: &str) -> Self {
-            let dir = std::env::var_os("CARGO_TARGET_TMPDIR")
-                .map(PathBuf::from)
-                .unwrap_or_else(std::env::temp_dir)
-                .join(format!("android_contexts-{name}-{}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&dir);
-            std::fs::create_dir_all(&dir).unwrap();
-            Root(dir)
+            Root(Scratch::new(&format!("android-contexts-{name}")))
         }
 
+        /// Create the empty file `path`, an absolute path below the root.
         fn touch(&self, path: &str) -> PathBuf {
             let p = under(&self.0, path);
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();
             std::fs::write(&p, b"").unwrap();
             p
-        }
-    }
-
-    impl Drop for Root {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
         }
     }
 
