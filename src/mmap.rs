@@ -20,7 +20,7 @@ use crate::errors::*;
 /// and refuses v5. Text inputs are read into memory instead, as
 /// libselinux reads them through stdio. rsguard's own
 /// `.bin.ra` archives stay mapped for the `LabelFile`'s lifetime (the
-/// `Arc<Mmap>` on `mmap_regions`, with slices laundered through
+/// `Mmap` on `mmap_regions`, with slices laundered through
 /// `launder_static`); libselinux has no such format, so that reliance
 /// is rsguard's alone.
 pub(crate) struct Mmap {
@@ -99,13 +99,13 @@ impl Mmap {
 /// Launder a slice borrow to `'static`.
 ///
 /// Used by the `.bin.ra` reader to graft slices that live inside an
-/// `Arc<Mmap>` into types whose fields are typed `Cow<'static, …>`.
+/// `Mmap` into types whose fields are typed `Cow<'static, …>`.
 ///
 /// # Safety
 ///
 /// `bytes` must remain valid for as long as any reference derived from
 /// the returned slice is reachable. In rsguard this is guaranteed by
-/// keeping the `Arc<Mmap>` storage in the *same* struct as the laundered
+/// keeping the `Mmap` storage in the *same* struct as the laundered
 /// slices, **declared after** every field that borrows into it — Rust's
 /// declaration-order drop semantics then tear the borrow down first.
 ///
@@ -123,7 +123,7 @@ impl Drop for Mmap {
         // SAFETY: ptr / len come from a successful mmap call, and no
         // reference into the mapping outlives `self`: `as_slice`
         // borrows `&self`, and laundered slices are dropped before the
-        // `Arc<Mmap>` per `launder_static`'s contract. munmap
+        // `Mmap` per `launder_static`'s contract. munmap
         // can fail (EINVAL on a mangled handle, but that would
         // require external state corruption); we log and continue
         // rather than panic — double-panic in drop becomes abort and

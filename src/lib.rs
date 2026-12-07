@@ -99,10 +99,8 @@ mod fcontext_bin_v5;
 #[allow(missing_debug_implementations)]
 pub mod __bench {
     use crate::errors::Result;
-    use crate::fcontext_bin_ra::SHA256_LEN as INNER_SHA256_LEN;
+    pub use crate::fcontext_bin_ra::SHA256_LEN;
     use regex_automata::dfa::dense::DFA;
-
-    pub const SHA256_LEN: usize = INNER_SHA256_LEN;
 
     pub struct RaArchive {
         inner: crate::fcontext_bin_ra::RaArchive,
@@ -138,7 +136,7 @@ pub mod __bench {
     }
 
     pub fn deserialize_dfa(bytes: &[u8]) -> Result<DFA<Vec<u32>>> {
-        crate::fcontext_bin_ra::deserialize_dfa(bytes)
+        crate::fcontext_bin_ra::deserialize_dense_dfa(bytes)
     }
 
     /// How many `.bin.ra` archives `label` grafted. An archive that was
@@ -172,7 +170,7 @@ pub mod __bench {
             crate::SecurityContext::from_raw(raw)
         }
 
-        pub fn sid(&self, context: &crate::SecurityContext) -> Result<crate::SecurityId> {
+        pub fn sid(&self, context: &crate::SecurityContext) -> crate::SecurityId {
             self.table.context_to_sid(context)
         }
 
@@ -208,7 +206,7 @@ pub mod __bench {
         ) -> Option<bool> {
             self.table
                 .lookup(ssid, tsid, tclass, requested)
-                .map(|(_, allowed, _, _)| allowed)
+                .map(|outcome| outcome.allowed)
         }
 
         /// `SecurityContext::check_access` after `Selinux::as_self` and
@@ -221,8 +219,8 @@ pub mod __bench {
             class: &str,
             perm: &str,
         ) -> Result<Option<bool>> {
-            let ssid = self.table.context_to_sid(scon)?;
-            let tsid = self.table.context_to_sid(tcon)?;
+            let ssid = self.table.context_to_sid(scon);
+            let tsid = self.table.context_to_sid(tcon);
             let tclass = crate::SecurityClass::from_name(class)?;
             let av = tclass.perm_from_name(perm)?;
             Ok(self.lookup(&ssid, &tsid, tclass, av))
@@ -238,6 +236,7 @@ mod mmap;
 pub mod object_contexts;
 pub mod path;
 pub mod peer;
+mod poison;
 pub mod policy_files;
 pub mod procattr;
 mod published;

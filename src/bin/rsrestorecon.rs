@@ -117,55 +117,43 @@ struct Cli {
 }
 
 fn parse_args() -> Cli {
-    let mut args = std::env::args().skip(1).peekable();
+    let mut args = std::env::args().skip(1);
     let mut cli = Cli {
         threads: 1,
         ..Cli::default()
     };
+    /// The value after option `a`; usage when there is none.
+    fn value(args: &mut impl Iterator<Item = String>, a: &str) -> String {
+        args.next().unwrap_or_else(|| {
+            eprintln!("missing value for {}", a);
+            usage();
+        })
+    }
     while let Some(a) = args.next() {
         match a.as_str() {
             "-h" | "--help" => usage(),
-            "-R" | "--recursive" => cli.recursive = true,
-            "-v" | "--verbose" => cli.verbose = true,
-            "-n" | "--dry-run" => cli.dry_run = true,
-            "-F" | "--force" => cli.force = true,
-            "-U" | "--set-user-role" => cli.set_user_role = true,
-            "-l" | "--syslog" => cli.syslog = true,
-            "-X" | "-I" | "--no-digest" => cli.no_digest = true,
-            "-W" | "--no-write-digest" => cli.no_write_digest = true,
+            "--recursive" => cli.recursive = true,
+            "--verbose" => cli.verbose = true,
+            "--dry-run" => cli.dry_run = true,
+            "--force" => cli.force = true,
+            "--set-user-role" => cli.set_user_role = true,
+            "--syslog" => cli.syslog = true,
+            "--no-digest" => cli.no_digest = true,
+            "--no-write-digest" => cli.no_write_digest = true,
             "--xdev" => cli.xdev = true,
-            "-p" | "--progress" => cli.progress = true,
-            "-m" | "--ignore-mounts" => cli.ignore_mounts = true,
+            "--progress" => cli.progress = true,
+            "--ignore-mounts" => cli.ignore_mounts = true,
             "--hardlinks" => cli.hardlinks = true,
-            "-E" | "--conflict-error" => cli.conflict_error = true,
-            "-j" | "--skip-multilink" => cli.skip_multilink = true,
+            "--conflict-error" => cli.conflict_error = true,
+            "--skip-multilink" => cli.skip_multilink = true,
             "--sehash-sha256" => cli.sehash_sha256 = true,
             "--sehash-libselinux" => {
-                let v = args.next().unwrap_or_else(|| {
-                    eprintln!("missing value for {}", a);
-                    usage();
-                });
-                cli.sehash_input = common::sehash_input(&v, 2);
+                cli.sehash_input = common::sehash_input(&value(&mut args, &a), 2);
             }
-            "-e" | "--exclude" => {
-                let v = args.next().unwrap_or_else(|| {
-                    eprintln!("missing value for {}", a);
-                    usage();
-                });
-                cli.excludes.push(PathBuf::from(v));
-            }
-            "-f" | "--file-contexts" => {
-                let v = args.next().unwrap_or_else(|| {
-                    eprintln!("missing value for {}", a);
-                    usage();
-                });
-                cli.fc_path = Some(PathBuf::from(v));
-            }
+            "-e" | "--exclude" => cli.excludes.push(PathBuf::from(value(&mut args, &a))),
+            "-f" | "--file-contexts" => cli.fc_path = Some(PathBuf::from(value(&mut args, &a))),
             "-P" | "--policy-root" | "--root" => {
-                let v = args.next().unwrap_or_else(|| {
-                    eprintln!("missing value for {}", a);
-                    usage();
-                });
+                let v = value(&mut args, &a);
                 if cfg!(target_os = "android") {
                     eprintln!("{a} is not supported on Android");
                     usage();
@@ -177,18 +165,16 @@ fn parse_args() -> Cli {
                 }
             }
             "-T" | "--threads" => {
-                let v = args.next().unwrap_or_else(|| {
-                    eprintln!("missing value for {}", a);
-                    usage();
-                });
+                let v = value(&mut args, &a);
                 cli.threads = v.parse().unwrap_or_else(|_| {
                     eprintln!("invalid thread count: {}", v);
                     usage();
                 });
             }
-            // Combined short flags like `-RFv`. Iterate the chars and
-            // re-dispatch — keeps drop-in compat with restorecon(8).
-            s if s.starts_with('-') && !s.starts_with("--") && s.len() > 2 => {
+            // Short flags, alone or combined like `-RFv` — keeps
+            // drop-in compat with restorecon(8). The ones that take a
+            // value are matched above, alone only.
+            s if s.starts_with('-') && !s.starts_with("--") && s.len() >= 2 => {
                 for c in s[1..].chars() {
                     match c {
                         'R' => cli.recursive = true,

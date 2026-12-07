@@ -63,11 +63,7 @@ fn bench_cold_load_bin_ra(c: &mut Criterion) {
         Some(p) => p,
         None => return,
     };
-    let bin_ra = {
-        let mut s = text.as_os_str().to_os_string();
-        s.push(".bin.ra");
-        std::path::PathBuf::from(s)
-    };
+    let bin_ra = LabelFile::bin_ra_path(&text);
     if !bin_ra.exists() {
         eprintln!(
             "label_load: bin.ra missing ({}) — run cargo run --bin rsfcontext_compile -- {}",
@@ -121,11 +117,7 @@ fn bench_cold_load_eager_compile(c: &mut Criterion) {
         Some(p) => p,
         None => return,
     };
-    let bin_ra = {
-        let mut s = text.as_os_str().to_os_string();
-        s.push(".bin.ra");
-        std::path::PathBuf::from(s)
-    };
+    let bin_ra = LabelFile::bin_ra_path(&text);
 
     let mut group = c.benchmark_group("cold_load_eager");
     group.sample_size(20);

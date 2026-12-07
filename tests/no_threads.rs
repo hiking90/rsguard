@@ -31,17 +31,17 @@ fn assert_single_thread(after: &str) {
 /// A default restorecon walk runs on the calling thread. Dry run with a
 /// policy from memory, so this needs no SELinux.
 fn check_restorecon() {
-    let dir = support::target_tmpdir().join(format!("no_threads-{}", std::process::id()));
-    std::fs::create_dir_all(dir.join("sub")).expect("create scratch dir");
-    std::fs::write(dir.join("sub/f"), b"").expect("write scratch file");
+    let scratch = support::Scratch::new("no_threads");
+    std::fs::create_dir(scratch.path().join("sub")).expect("create scratch dir");
+    scratch.write("sub/f", b"");
     let label =
         rsguard::LabelFile::from_bytes(b"/.*\tsystem_u:object_r:etc_t:s0\n").expect("load policy");
     let stats = label
-        .restorecon([&dir])
+        .restorecon([scratch.path()])
         .dry_run(true)
         .use_digest(false)
         .run();
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(scratch);
     assert_eq!(stats.expect("restorecon dry run").examined, 3);
     assert_single_thread("LabelFile::restorecon");
 }

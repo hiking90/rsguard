@@ -71,12 +71,12 @@ impl Fixture {
         seed_class("file", class, FILE_PERMS);
         let path = AvcHitPath::new();
         let tcon = AvcHitPath::context(TARGET);
-        let tsid = path.sid(&tcon).unwrap();
+        let tsid = path.sid(&tcon);
         let read = class.perm_from_name("read").unwrap();
         let sources = (0..sources)
             .map(|i| {
                 let scon = AvcHitPath::context(&format!("user_u:user_r:user_t:s0:c{i}"));
-                let ssid = path.sid(&scon).unwrap();
+                let ssid = path.sid(&scon);
                 path.seed(&ssid, &tsid, class, read).unwrap();
                 (scon, ssid)
             })
@@ -99,8 +99,8 @@ impl Fixture {
                 assert_eq!(r, Some(true));
             }
             Mode::Sids => {
-                black_box(self.path.sid(scon).unwrap());
-                black_box(self.path.sid(tcon).unwrap());
+                black_box(self.path.sid(scon));
+                black_box(self.path.sid(tcon));
             }
             Mode::Names => {
                 let class = SecurityClass::from_name("file").unwrap();

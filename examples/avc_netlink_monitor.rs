@@ -21,7 +21,7 @@ use rsguard::{NetlinkListener, Selinux};
 fn main() -> rsguard::Result<()> {
     Selinux::as_self()?
         .avc()
-        .add_callback(|event| println!("event: {event:?}"))?;
+        .add_callback(|event| println!("event: {event:?}"));
 
     let listener = NetlinkListener::open()?;
     println!(

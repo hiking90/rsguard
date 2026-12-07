@@ -8,8 +8,6 @@
 //! `security.selinux` xattr and a file whose label has a different
 //! type both count as `changed`.
 
-#![cfg(any(target_os = "linux", target_os = "android"))]
-
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -18,26 +16,7 @@ use rsguard::restorecon::RestoreconStats;
 use rsguard::LabelFile;
 
 mod support;
-
-/// A fresh directory under cargo's per-target temp dir, removed on drop.
-struct Scratch(PathBuf);
-
-impl Scratch {
-    fn new(name: &str) -> Self {
-        let dir = support::target_tmpdir()
-            .join("restorecon_walk")
-            .join(format!("{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("create scratch dir");
-        Scratch(dir)
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
+use support::Scratch;
 
 /// A mount point detached on drop, so a failed assertion leaves no
 /// mount behind.

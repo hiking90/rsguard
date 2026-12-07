@@ -219,7 +219,7 @@ impl Status {
     /// # Ok::<(), rsguard::Error>(())
     /// ```
     pub fn new() -> Result<Self> {
-        let selinux = Selinux::as_self().map_err(|_| Error::SelinuxNotEnabled)?;
+        let selinux = Selinux::enabled()?;
         Self::from_mount(selinux.mount_path(), selinux.page_size())
     }
 

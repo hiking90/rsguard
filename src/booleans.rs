@@ -14,11 +14,11 @@
 //! multi-boolean changes are possible.
 
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::PathBuf;
 
 use crate::errors::*;
-use crate::init::Selinux;
+use crate::init::{write_selinuxfs, Selinux};
 
 /// Validate a boolean name before it is interpolated into a selinuxfs
 /// path. Booleans in SELinux policy are restricted to the identifier
@@ -42,7 +42,7 @@ fn validate_name(name: &str) -> Result<()> {
 /// Build the selinuxfs path for a particular boolean.
 fn bool_path(name: &str) -> Result<PathBuf> {
     validate_name(name)?;
-    let selinux = Selinux::as_self().map_err(|_| Error::SelinuxNotEnabled)?;
+    let selinux = Selinux::enabled()?;
     Ok(selinux.mount_path().join("booleans").join(name))
 }
 
@@ -98,7 +98,7 @@ pub(crate) fn boolean_sub_in(root: &crate::PolicyRoot, name: &str) -> String {
 /// `security_get_boolean_names`. Order is filesystem order — callers
 /// that need a stable ordering should sort the result themselves.
 pub fn get_boolean_names() -> Result<Vec<String>> {
-    let selinux = Selinux::as_self().map_err(|_| Error::SelinuxNotEnabled)?;
+    let selinux = Selinux::enabled()?;
     let dir = selinux.mount_path().join("booleans");
     let entries = fs::read_dir(&dir).map_err(|e| Error::from_io_path("read_dir", &dir, e))?;
     let mut names = Vec::new();
@@ -154,14 +154,10 @@ pub fn get_boolean_pending(name: &str) -> Result<bool> {
 pub fn set_boolean(name: &str, value: bool) -> Result<()> {
     validate_name(name)?;
     let real = resolve_alias(name);
-    let path = bool_path(&real)?;
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .open(&path)
-        .map_err(|e| Error::from_io_path("open", &path, e))?;
+    validate_name(&real)?;
+    let selinux = Selinux::enabled()?;
     let byte: &[u8] = if value { b"1" } else { b"0" };
-    file.write_all(byte)
-        .map_err(|e| Error::from_io_path("write", &path, e))
+    write_selinuxfs(selinux.mount_path(), &format!("booleans/{real}"), byte)
 }
 
 /// Stage many booleans in one call. Convenience over `set_boolean`.
@@ -211,14 +207,8 @@ fn rollback(undo: &[(&str, bool)]) {
 
 /// Apply every pending boolean change atomically. `security_commit_booleans`.
 pub fn commit_booleans() -> Result<()> {
-    let selinux = Selinux::as_self().map_err(|_| Error::SelinuxNotEnabled)?;
-    let path = selinux.mount_path().join("commit_pending_bools");
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .open(&path)
-        .map_err(|e| Error::from_io_path("open", &path, e))?;
-    file.write_all(b"1")
-        .map_err(|e| Error::from_io_path("write", &path, e))
+    let selinux = Selinux::enabled()?;
+    write_selinuxfs(selinux.mount_path(), "commit_pending_bools", b"1")
 }
 
 #[cfg(test)]

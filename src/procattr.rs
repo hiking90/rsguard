@@ -36,8 +36,7 @@
 
 use std::cell::RefCell;
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::io::Write;
 use std::path::PathBuf;
 
 use rustix::process::Pid;
@@ -58,11 +57,11 @@ thread_local! {
 
 #[derive(Default)]
 struct PrevCache {
-    current: Option<Option<String>>,
-    exec: Option<Option<String>>,
-    fscreate: Option<Option<String>>,
-    keycreate: Option<Option<String>>,
-    sockcreate: Option<Option<String>>,
+    current: Option<Option<SecurityContext>>,
+    exec: Option<Option<SecurityContext>>,
+    fscreate: Option<Option<SecurityContext>>,
+    keycreate: Option<Option<SecurityContext>>,
+    sockcreate: Option<Option<SecurityContext>>,
 }
 
 /// One of the five SELinux process attributes a thread can read or
@@ -145,15 +144,8 @@ impl ProcAttr {
 /// the `thread-self` symlink (very old kernels — but the symlink has
 /// been universal since 3.17).
 fn open_self_attr(attr: &str, write: bool) -> Result<File> {
-    let try_open = |path: &PathBuf| {
-        let mut opts = OpenOptions::new();
-        if write {
-            opts.read(true).write(true);
-        } else {
-            opts.read(true);
-        }
-        opts.custom_flags(libc::O_CLOEXEC).open(path)
-    };
+    // std opens with O_CLOEXEC.
+    let try_open = |path: &PathBuf| OpenOptions::new().read(true).write(write).open(path);
 
     let p1 = PathBuf::from(format!("/proc/thread-self/attr/{}", attr));
     match try_open(&p1) {
@@ -176,24 +168,26 @@ fn open_self_attr(attr: &str, write: bool) -> Result<File> {
 /// Open `/proc/<pid>/attr/<attr>` for read.
 fn open_pid_attr(pid: Pid, attr: &str) -> Result<File> {
     let p = PathBuf::from(format!("/proc/{}/attr/{}", pid.as_raw_nonzero(), attr));
-    OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_CLOEXEC)
-        .open(&p)
-        .map_err(|e| Error::from_io_path("open", p, e))
+    File::open(&p).map_err(|e| Error::from_io_path("open", p, e))
 }
 
 /// Read a process attribute file and decode it as a context string.
 /// An empty file (no current label assigned for that attr) returns
 /// `Ok(None)` — for example `exec`/`fscreate` are usually empty.
-fn read_attr_file(mut f: File) -> Result<Option<String>> {
-    // Process attribute contexts are typically well under 128 bytes
-    // (`user:role:type:level` with short component names). A small
-    // up-front capacity avoids the `read_to_string` growth dance for
-    // the common case without over-allocating on the rare long context.
-    let mut buf = String::with_capacity(128);
-    f.read_to_string(&mut buf)
-        .map_err(|e| Error::from_io("read", e))?;
+fn read_attr_file(f: File) -> Result<Option<String>> {
+    // One read of up to a page, as libselinux's `getprocattrcon_raw`
+    // does: the kernel returns the whole value to the first read.
+    // `read_to_string` would add an `fstat`, an `lseek` and a second
+    // read for EOF.
+    let mut buf = vec![0u8; crate::init::page_size()];
+    let n = loop {
+        match rustix::io::read(&f, &mut buf[..]) {
+            Err(rustix::io::Errno::INTR) => continue,
+            result => break result.map_err(|e| Error::from_errno("read", e))?,
+        }
+    };
+    buf.truncate(n);
+    let mut buf = String::from_utf8(buf).map_err(|e| Error::not_utf8("read", e.utf8_error()))?;
     // libselinux strips a single trailing NUL the kernel may append,
     // plus trailing whitespace. Be conservative — strip both.
     let len = buf
@@ -233,7 +227,7 @@ fn write_attr_file(mut f: File, payload: Option<&[u8]>) -> Result<()> {
     }
 }
 
-fn cache_get(slot: ProcAttr) -> Option<Option<String>> {
+fn cache_get(slot: ProcAttr) -> Option<Option<SecurityContext>> {
     PREV.with(|p| {
         let p = p.borrow();
         match slot {
@@ -246,7 +240,7 @@ fn cache_get(slot: ProcAttr) -> Option<Option<String>> {
     })
 }
 
-fn cache_put(slot: ProcAttr, value: Option<String>) {
+fn cache_put(slot: ProcAttr, value: Option<SecurityContext>) {
     PREV.with(|p| {
         let mut p = p.borrow_mut();
         match slot {
@@ -271,7 +265,7 @@ fn get_self(slot: ProcAttr) -> Result<Option<SecurityContext>> {
     // uncached read still reflects the live kernel value instead of
     // freezing a stale label for the thread's lifetime.
     if let Some(cached) = cache_get(slot) {
-        return Ok(cached.map(SecurityContext::from_raw));
+        return Ok(cached);
     }
     let f = open_self_attr(slot.attr(), /* write = */ false)?;
     let raw = read_attr_file(f)?;
@@ -279,13 +273,12 @@ fn get_self(slot: ProcAttr) -> Result<Option<SecurityContext>> {
 }
 
 fn set_self(slot: ProcAttr, ctx: Option<&SecurityContext>) -> Result<()> {
-    // `SecurityContext` stores the kernel's raw form as the single
-    // source of truth; the on-disk write is a direct byte copy.
-    let raw_string: Option<String> = ctx.map(|c| c.raw().to_owned());
-    let payload: Option<&[u8]> = raw_string.as_deref().map(str::as_bytes);
+    // `SecurityContext` holds the kernel's raw form; the write is a
+    // direct byte copy.
+    let payload: Option<&[u8]> = ctx.map(|c| c.raw().as_bytes());
     let f = open_self_attr(slot.attr(), /* write = */ true)?;
     write_attr_file(f, payload)?;
-    cache_put(slot, raw_string);
+    cache_put(slot, ctx.cloned());
     Ok(())
 }
 
@@ -389,11 +382,11 @@ mod tests {
     #[test]
     fn cache_round_trip_isolated_per_slot() {
         ProcAttr::flush_thread_cache();
-        cache_put(ProcAttr::Exec, Some("u:r:t:s0".into()));
+        cache_put(ProcAttr::Exec, Some(SecurityContext::from_raw("u:r:t:s0")));
         cache_put(ProcAttr::Fscreate, None);
 
         match cache_get(ProcAttr::Exec) {
-            Some(Some(s)) => assert_eq!(s, "u:r:t:s0"),
+            Some(Some(s)) => assert_eq!(s.raw(), "u:r:t:s0"),
             other => panic!("unexpected exec cache state: {:?}", other),
         }
         match cache_get(ProcAttr::Fscreate) {
@@ -411,19 +404,18 @@ mod tests {
 
     #[test]
     fn flush_cache_drops_all_slots() {
-        cache_put(ProcAttr::Current, Some("c".into()));
-        cache_put(ProcAttr::Exec, Some("e".into()));
-        cache_put(ProcAttr::Fscreate, Some("f".into()));
-        cache_put(ProcAttr::Keycreate, Some("k".into()));
-        cache_put(ProcAttr::Sockcreate, Some("s".into()));
-        ProcAttr::flush_thread_cache();
-        for slot in [
+        let slots = [
             ProcAttr::Current,
             ProcAttr::Exec,
             ProcAttr::Fscreate,
             ProcAttr::Keycreate,
             ProcAttr::Sockcreate,
-        ] {
+        ];
+        for slot in slots {
+            cache_put(slot, Some(SecurityContext::from_raw(slot.attr())));
+        }
+        ProcAttr::flush_thread_cache();
+        for slot in slots {
             assert!(cache_get(slot).is_none(), "{:?} should be None", slot);
         }
     }

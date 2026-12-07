@@ -6,8 +6,6 @@
 //! extension, and the retry with the other candidate. The rules follow
 //! upstream libselinux's `open_file` / `process_file` (label_file.c).
 
-#![cfg(any(target_os = "linux", target_os = "android"))]
-
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -20,22 +18,15 @@ const TYPED_KINDS_V6_BIN: &[u8] = include_bytes!("corpus/typed_kinds.fc.bin");
 const BIN_REG: &str = "system_u:object_r:reg_t:s0";
 const TEXT_REG: &str = "system_u:object_r:text_t:s0";
 
-struct Dir(PathBuf);
+struct Dir(support::Scratch);
 
 impl Dir {
     fn new(name: &str) -> Self {
-        let dir = support::target_tmpdir().join(format!(
-            "label_file_candidates-{name}-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("create scratch dir");
-        Dir(dir)
+        Dir(support::Scratch::new(name))
     }
 
     fn write(&self, name: &str, body: &[u8], mtime_secs: u64) -> PathBuf {
-        let p = self.0.join(name);
-        std::fs::write(&p, body).expect("write fixture");
+        let p = self.0.write(name, body);
         let t = SystemTime::UNIX_EPOCH + Duration::from_secs(mtime_secs);
         std::fs::File::options()
             .write(true)
@@ -43,12 +34,6 @@ impl Dir {
             .and_then(|f| f.set_modified(t))
             .expect("set mtime");
         p
-    }
-}
-
-impl Drop for Dir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 
@@ -87,7 +72,7 @@ fn the_newer_of_text_and_bin_is_read() {
 #[test]
 fn a_bin_alone_is_read() {
     let dir = Dir::new("bin_only");
-    let fc = dir.0.join("file_contexts");
+    let fc = dir.0.path().join("file_contexts");
     dir.write("file_contexts.bin", TYPED_KINDS_V6_BIN, 1_000);
     assert_eq!(reg_of(&fc), BIN_REG);
 }
@@ -131,7 +116,7 @@ fn the_retry_takes_the_text_on_a_tie() {
 #[test]
 fn a_bin_holding_text_is_read_as_text() {
     let dir = Dir::new("bin_text");
-    let fc = dir.0.join("file_contexts");
+    let fc = dir.0.path().join("file_contexts");
     dir.write("file_contexts.bin", text_reg().as_bytes(), 1_000);
     assert_eq!(reg_of(&fc), TEXT_REG);
 

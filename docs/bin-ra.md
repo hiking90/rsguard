@@ -42,7 +42,7 @@ compiled; they are read as text.
 bytes to a program that builds images itself, provided the store holds
 exactly one text's specs, as `rsfcontext_compile` loads it
 (`LabelFileBuilder::build_from_bytes`). They fail for a store loaded
-from more than one file, with a subset, or with a dropped spec.
+from more than one file or with a dropped spec.
 
 ## How a load uses it
 
@@ -82,8 +82,7 @@ never checked against the stamp, so an image that ships `.bin` and an
 archive but no text keeps using the archive when only the `.bin` is
 updated.
 
-A subset (`LabelFileBuilder::subset`) keeps the same specs of an
-archive as of its text. A validating load
+A validating load
 (`LabelFileBuilder::validate_with`) checks the archive's contexts as it
 checks the text's, and a context it rejects fails the load, since the
 text it stands for would fail it too. The messages name the archive but
@@ -119,9 +118,11 @@ A lookup answers from the archive as from the text it was compiled from
 (`tests/bin_ra_roundtrip.rs` compares the two), and the archive keeps
 each spec's line number, so `security.sehash` digests and
 `LookupRecord::lineno` are the text's too. The digest of the loaded
-files (`LabelFile::digest`) covers the archive's bytes and lists the
+files (`LabelFile::digest`, when the load asks for it with
+`LabelFileBuilder::digest`) covers the archive's bytes and lists the
 archive's path, as libselinux's covers `file_contexts.bin`'s when it
-loads that.
+loads that. Without it the mapped archive is read only where lookups
+touch it.
 
 The byte layout is described in `src/fcontext_bin_ra.rs`. It is not a
 stable interface: any rsguard release may change it, together with the

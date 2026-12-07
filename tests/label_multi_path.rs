@@ -7,37 +7,12 @@
 //! the duplicate check and the subs files; Linux follows 3.12 and
 //! Android follows AOSP.
 
-#![cfg(any(target_os = "linux", target_os = "android"))]
-
 use std::path::PathBuf;
 
 use rsguard::{Error, LabelFile};
 
 mod support;
-
-struct Dir(PathBuf);
-
-impl Dir {
-    fn new(name: &str) -> Self {
-        let dir = support::target_tmpdir()
-            .join(format!("label_multi_path-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("create scratch dir");
-        Dir(dir)
-    }
-
-    fn write(&self, name: &str, body: &str) -> PathBuf {
-        let p = self.0.join(name);
-        std::fs::write(&p, body).expect("write fixture");
-        p
-    }
-}
-
-impl Drop for Dir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
+use support::Scratch as Dir;
 
 fn ctx(t: &str) -> String {
     format!("u:object_r:{t}:s0")
@@ -62,10 +37,11 @@ fn more_than_eight_files_load() {
         .collect();
     let label = LabelFile::builder()
         .paths(&paths)
+        .digest(true)
         .build()
         .expect("twelve files load");
     assert_eq!(raw(&label, "/p11"), Some(ctx("t11")));
-    assert_eq!(label.digest().spec_files, paths);
+    assert_eq!(label.digest().unwrap().spec_files, paths);
 }
 
 /// A spec in a later file outranks one in an earlier file even when the
@@ -210,12 +186,16 @@ fn subs_come_from_the_first_file() {
     let label = LabelFile::builder()
         .paths([&first, &second])
         .base_only(true)
+        .digest(true)
         .build()
         .expect("load");
     assert_eq!(raw(&label, "/alias/x"), Some(ctx("real_t")));
     assert_eq!(raw(&label, "/second/x"), None);
     assert_eq!(raw(&label, "/dist/x"), None);
-    assert_eq!(label.digest().spec_files, [first_subs, first, second]);
+    assert_eq!(
+        label.digest().unwrap().spec_files,
+        [first_subs, first, second]
+    );
 }
 
 #[test]

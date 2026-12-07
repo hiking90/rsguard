@@ -29,7 +29,8 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use crate::published::{LocalCopy, Published};
 
 use crate::errors::*;
-use crate::init::Selinux;
+use crate::init::{read_selinuxfs_num, Selinux};
+use crate::poison;
 
 /// Serializes writers to the global mapping table. `set_class_mapping`,
 /// `reset_class_mapping`, and `refresh_mapping` all acquire this
@@ -38,10 +39,6 @@ use crate::init::Selinux;
 /// outer lock is what keeps `refresh_mapping`'s stale snapshot from
 /// silently overwriting an intervening `set_class_mapping` call.
 static MAPPING_WRITE: Mutex<()> = Mutex::new(());
-
-fn mapping_write_lock() -> &'static Mutex<()> {
-    &MAPPING_WRITE
-}
 
 /// Maximum number of permission vectors (access vector bits)
 const MAXVECTORS: usize = 8 * std::mem::size_of::<AccessVector>();
@@ -243,10 +240,14 @@ impl DiscoverClassNode {
 /// added once, when first named, and the cache is emptied on a policy
 /// load, so every access check reads it and almost none change it:
 /// readers go through a per-thread snapshot (`Published`).
+///
+/// An access check by name hashes the class name here, so the maps use
+/// foldhash, as the AVC's per-thread copies do. They hold only the
+/// policy's classes.
 #[derive(Default, Clone)]
 struct ClassCache {
-    by_name: HashMap<String, Arc<DiscoverClassNode>>,
-    by_value: HashMap<SecurityClass, Arc<DiscoverClassNode>>,
+    by_name: HashMap<String, Arc<DiscoverClassNode>, foldhash::fast::RandomState>,
+    by_value: HashMap<SecurityClass, Arc<DiscoverClassNode>, foldhash::fast::RandomState>,
 }
 
 static DISCOVER_CLASS_CACHE: OnceLock<Published<ClassCache>> = OnceLock::new();
@@ -302,28 +303,19 @@ fn with_class_value<R>(value: SecurityClass, f: impl FnOnce(&DiscoverClassNode) 
 
 /// Discover a security class by reading from the SELinux filesystem
 fn discover_class(name: &str) -> Result<Arc<DiscoverClassNode>> {
-    let selinux = Selinux::as_self()
-        .map_err(|_| Error::operation_failed("discover_class: SELinux not enabled"))?;
+    let selinux = Selinux::enabled()?;
 
     // Check for invalid characters in name
     if name.contains('/') {
         return Err(Error::invalid_data("discover_class: invalid class name"));
     }
 
-    let selinux_mnt = selinux.mount_path();
-    let class_path = selinux_mnt.join("class").join(name);
+    let class_path = selinux.mount_path().join("class").join(name);
 
-    // Read class index
-    let index_path = class_path.join("index");
-    let index_content = std::fs::read_to_string(&index_path)
-        .map_err(|err| Error::from_io_path("read_to_string", &index_path, err))?;
-
-    let class_value: u16 = index_content
-        .trim()
-        .parse()
-        .map_err(|_| Error::invalid_data("discover_class: parse class index"))?;
-
-    let class_value = SecurityClass::new(class_value);
+    let class_value = SecurityClass::new(read_selinuxfs_num(
+        &class_path.join("index"),
+        "discover_class: parse class index",
+    )?);
 
     let mut node = DiscoverClassNode::new(name.to_string(), class_value);
 
@@ -332,22 +324,17 @@ fn discover_class(name: &str) -> Result<Arc<DiscoverClassNode>> {
     let perms_entries = read_dir(&perms_dir)
         .map_err(|err| Error::from_io_path("read_dir", &perms_dir, err))?
         .filter_map(|entry| entry.ok())
-        .filter(|entry| entry.metadata().is_ok_and(|m| m.is_file()));
+        // `d_type` from readdir; no `statx` per entry unless the
+        // filesystem leaves it unknown.
+        .filter(|entry| entry.file_type().is_ok_and(|t| t.is_file()));
 
     for entry in perms_entries {
         let file_name = entry
             .file_name()
             .into_string()
             .unwrap_or_else(|name| name.to_string_lossy().into_owned());
-        let perm_path = entry.path();
-
-        let perm_content = std::fs::read_to_string(&perm_path)
-            .map_err(|err| Error::from_io_path("read_to_string", &perm_path, err))?;
-
-        let perm_value: u32 = perm_content
-            .trim()
-            .parse()
-            .map_err(|_| Error::invalid_data("discover_class: parse permission value"))?;
+        let perm_value: u32 =
+            read_selinuxfs_num(&entry.path(), "discover_class: parse permission value")?;
 
         if perm_value == 0 || perm_value > MAXVECTORS as u32 {
             return Err(Error::invalid_data(
@@ -534,6 +521,56 @@ struct MappedClass {
     perms: Vec<MappedPerm>,
 }
 
+impl MappedClass {
+    /// Resolve `class_name` and its `perm_names` against the running
+    /// policy.
+    fn resolve<S: AsRef<str>>(
+        class_name: &str,
+        perm_names: &[S],
+    ) -> std::result::Result<Self, Unresolved> {
+        let node = discover_class(class_name).map_err(Unresolved::Class)?;
+        let perms = perm_names
+            .iter()
+            .map(|name| {
+                let name = name.as_ref();
+                // Linear scan over up to 32 entries — class size is bounded.
+                let bit = node
+                    .perms
+                    .iter()
+                    .position(|p| p.as_deref() == Some(name))
+                    .ok_or_else(|| Unresolved::Perm(name.to_owned()))?;
+                Ok(MappedPerm {
+                    user_name: name.to_owned(),
+                    kernel_value: 1u32 << bit,
+                })
+            })
+            .collect::<std::result::Result<_, _>>()?;
+        Ok(MappedClass {
+            user_name: class_name.to_owned(),
+            kernel_value: node.value.value(),
+            perms,
+        })
+    }
+
+    /// Kernel bits → user bits: each user bit is set when its kernel
+    /// bit is.
+    fn map_kernel_bits(&self, kernel: AccessVector) -> AccessVector {
+        self.perms
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| kernel & p.kernel_value != 0)
+            .fold(0, |out, (i, _)| out | (1u32 << i))
+    }
+}
+
+/// Why [`MappedClass::resolve`] failed.
+enum Unresolved {
+    /// The class could not be read from selinuxfs.
+    Class(Error),
+    /// The class has no perm of this name.
+    Perm(String),
+}
+
 #[derive(Debug, Default)]
 struct MappingTable {
     /// Indexed by user class id minus 1 (libselinux numbers user
@@ -546,10 +583,6 @@ static MAPPING: RwLock<Option<MappingTable>> = RwLock::new(None);
 /// Whether `MAPPING` holds a table. Written only by `set_mapping`, under
 /// the write lock.
 static MAPPING_ACTIVE: AtomicBool = AtomicBool::new(false);
-
-fn mapping_lock() -> &'static RwLock<Option<MappingTable>> {
-    &MAPPING
-}
 
 /// Install a user-defined class/perm mapping. After this call all
 /// AVC queries with SecurityClass/AccessVector values from this
@@ -581,66 +614,44 @@ pub fn set_class_mapping(map: &[(&str, &[&str])]) -> Result<()> {
     }
     // Hold the writer lock across discover_class + swap so a concurrent
     // refresh_mapping cannot interleave a stale snapshot rebuild.
-    let _w = mapping_write_lock()
-        .lock()
-        .map_err(|_| Error::lock_poisoned())?;
+    let _w = poison::lock(&MAPPING_WRITE);
     let mut classes = Vec::with_capacity(map.len());
     for (class_name, perm_names) in map {
-        let node = discover_class(class_name)?;
-        let mut perms = Vec::with_capacity(perm_names.len());
-        for perm_name in *perm_names {
-            // Linear scan over up to 32 entries — class size is bounded.
-            let bit = node
-                .perms
-                .iter()
-                .position(|p| p.as_deref() == Some(*perm_name))
-                .ok_or_else(|| {
-                    log::error!(
-                        "set_class_mapping: perm {:?} not found in class {:?}",
-                        perm_name,
-                        class_name,
-                    );
-                    Error::invalid_data("set_class_mapping: perm not found")
-                })?;
-            perms.push(MappedPerm {
-                user_name: (*perm_name).to_owned(),
-                kernel_value: 1u32 << bit,
-            });
-        }
-        classes.push(MappedClass {
-            user_name: (*class_name).to_owned(),
-            kernel_value: node.value.value(),
-            perms,
-        });
+        let class = MappedClass::resolve(class_name, perm_names).map_err(|e| match e {
+            Unresolved::Class(e) => e,
+            Unresolved::Perm(perm_name) => {
+                log::error!(
+                    "set_class_mapping: perm {:?} not found in class {:?}",
+                    perm_name,
+                    class_name,
+                );
+                Error::invalid_data("set_class_mapping: perm not found")
+            }
+        })?;
+        classes.push(class);
     }
-    set_mapping(Some(MappingTable { classes }))
+    set_mapping(Some(MappingTable { classes }));
+    Ok(())
 }
 
 /// Install or drop the mapping table. `MAPPING_ACTIVE` follows it, so
 /// that a process without a mapping (the usual case) skips the lock.
-fn set_mapping(table: Option<MappingTable>) -> Result<()> {
-    let mut g = mapping_lock().write().map_err(|_| Error::lock_poisoned())?;
+/// The caller holds `MAPPING_WRITE`.
+///
+/// The table is only ever replaced whole, so a poisoned `MAPPING` or
+/// `MAPPING_WRITE` still holds a table that was installed in full,
+/// and its data is taken ([`poison`]).
+fn set_mapping(table: Option<MappingTable>) {
+    let mut g = poison::write(&MAPPING);
     MAPPING_ACTIVE.store(table.is_some(), Ordering::Release);
     *g = table;
-    Ok(())
 }
 
 /// Drop the installed mapping. The next AVC call will use identity
 /// mapping.
 pub fn reset_class_mapping() {
-    let _w = match mapping_write_lock().lock() {
-        Ok(g) => g,
-        Err(_) => return,
-    };
-    let _ = set_mapping(None);
-}
-
-/// Internal reset that assumes the caller already holds the writer
-/// serialization lock. Used by `refresh_mapping` to drop the table on
-/// stale-name errors without taking the same lock twice (which would
-/// deadlock).
-fn reset_mapping_locked() {
-    let _ = set_mapping(None);
+    let _w = poison::lock(&MAPPING_WRITE);
+    set_mapping(None);
 }
 
 /// Rebuild the installed mapping table against the current policy.
@@ -662,17 +673,10 @@ pub(crate) fn refresh_mapping() {
     // `RwLock<MappingTable>` is released between the snapshot read
     // and the final write to keep readers (AVC hot path) unblocked
     // while we do filesystem I/O in `discover_class`.
-    let _w = match mapping_write_lock().lock() {
-        Ok(g) => g,
-        Err(_) => return,
-    };
+    let _w = poison::lock(&MAPPING_WRITE);
 
     let snapshot: Vec<(String, Vec<String>)> = {
-        let g = match mapping_lock().read() {
-            Ok(g) => g,
-            Err(_) => return,
-        };
-        match &*g {
+        match &*poison::read(&MAPPING) {
             Some(table) => table
                 .classes
                 .iter()
@@ -688,50 +692,30 @@ pub(crate) fn refresh_mapping() {
     flush_class_cache();
     let mut new_classes = Vec::with_capacity(snapshot.len());
     for (class_name, perm_names) in snapshot {
-        let node = match discover_class(&class_name) {
-            Ok(n) => n,
+        match MappedClass::resolve(&class_name, &perm_names) {
+            Ok(class) => new_classes.push(class),
             Err(e) => {
-                log::warn!(
-                    "refresh_mapping: class {:?} no longer present ({}); \
-                     dropping mapping table",
-                    class_name,
-                    e,
-                );
-                reset_mapping_locked();
-                return;
-            }
-        };
-        let mut perms = Vec::with_capacity(perm_names.len());
-        for perm_name in perm_names {
-            match node
-                .perms
-                .iter()
-                .position(|p| p.as_deref() == Some(perm_name.as_str()))
-            {
-                Some(bit) => perms.push(MappedPerm {
-                    user_name: perm_name,
-                    kernel_value: 1u32 << bit,
-                }),
-                None => {
-                    log::warn!(
+                match e {
+                    Unresolved::Class(e) => log::warn!(
+                        "refresh_mapping: class {:?} no longer present ({}); \
+                         dropping mapping table",
+                        class_name,
+                        e,
+                    ),
+                    Unresolved::Perm(perm_name) => log::warn!(
                         "refresh_mapping: perm {:?} of class {:?} no longer present; \
                          dropping mapping table",
                         perm_name,
                         class_name,
-                    );
-                    reset_mapping_locked();
-                    return;
+                    ),
                 }
+                set_mapping(None);
+                return;
             }
         }
-        new_classes.push(MappedClass {
-            user_name: class_name,
-            kernel_value: node.value.value(),
-            perms,
-        });
     }
 
-    let _ = set_mapping(Some(MappingTable {
+    set_mapping(Some(MappingTable {
         classes: new_classes,
     }));
 }
@@ -742,7 +726,7 @@ fn with_mapping<R>(f: impl FnOnce(&MappingTable) -> R) -> Option<R> {
     if !MAPPING_ACTIVE.load(Ordering::Acquire) {
         return None;
     }
-    let g = mapping_lock().read().ok()?;
+    let g = poison::read(&MAPPING);
     let table = g.as_ref()?;
     Some(f(table))
 }
@@ -792,17 +776,9 @@ pub(crate) fn map_perm(tclass: SecurityClass, perm: AccessVector) -> AccessVecto
         return perm;
     }
     with_mapping(|t| {
-        let mapped = match t.classes.get((user_id as usize).wrapping_sub(1)) {
-            Some(c) => c,
-            None => return perm,
-        };
-        let mut out: AccessVector = 0;
-        for (i, p) in mapped.perms.iter().enumerate() {
-            if perm & p.kernel_value != 0 {
-                out |= 1u32 << i;
-            }
-        }
-        out
+        t.classes
+            .get((user_id as usize).wrapping_sub(1))
+            .map_or(perm, |c| c.map_kernel_bits(perm))
     })
     .unwrap_or(perm)
 }
@@ -852,14 +828,7 @@ pub(crate) fn map_decision(tclass: SecurityClass, avd: &mut crate::avc::AvDecisi
 /// `allow_unknown` branches of libselinux never apply: every mapped
 /// perm has a kernel bit, since [`set_class_mapping`] rejects the rest.
 fn map_decision_for(class: &MappedClass, avd: &mut crate::avc::AvDecision) {
-    let map = |kernel: AccessVector| {
-        class
-            .perms
-            .iter()
-            .enumerate()
-            .filter(|(_, p)| kernel & p.kernel_value != 0)
-            .fold(0, |out, (i, _)| out | (1u32 << i))
-    };
+    let map = |kernel| class.map_kernel_bits(kernel);
     avd.allowed = map(avd.allowed);
     avd.decided = map(avd.decided);
     avd.auditallow = map(avd.auditallow);
@@ -1008,11 +977,11 @@ mod tests {
         // Construct a fake table without touching the kernel: user
         // class 1 → kernel class 99; user perms 0..2 → kernel bits 4, 8.
         //
-        // Hold `mapping_write_lock()` across the whole test so a
+        // Hold `MAPPING_WRITE` across the whole test so a
         // concurrent `refresh_mapping` (a policy reload noticed by
         // another test's `has_perm`) can't wipe the synthetic table
         // mid-assertion.
-        let _w = mapping_write_lock().lock().unwrap();
+        let _w = poison::lock(&MAPPING_WRITE);
 
         let table = MappingTable {
             classes: vec![MappedClass {
@@ -1030,7 +999,7 @@ mod tests {
                 ],
             }],
         };
-        set_mapping(Some(table)).unwrap();
+        set_mapping(Some(table));
 
         // libselinux convention: `unmap_class` translates user→kernel
         // (used right before a selinuxfs write); `map_class` is the
@@ -1052,6 +1021,6 @@ mod tests {
         // write is enough to clear the table, and we still want
         // `_w` held until function exit so any pending refresh
         // observes a clean reset rather than the synthetic state.
-        let _ = set_mapping(None);
+        set_mapping(None);
     }
 }

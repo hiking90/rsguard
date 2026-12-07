@@ -16,8 +16,6 @@
 //!
 //! The libselinux-differential counterparts live in `diff_libselinux.rs`.
 
-#![cfg(any(target_os = "linux", target_os = "android"))]
-
 use std::path::{Path, PathBuf};
 
 use rsguard::{Error, LabelFile, Selinux};
@@ -26,37 +24,8 @@ const TYPED_KINDS_FC: &[u8] = include_bytes!("corpus/typed_kinds.fc");
 const TYPED_KINDS_V6_BIN: &[u8] = include_bytes!("corpus/typed_kinds.fc.bin");
 const TYPED_KINDS_V5_BIN: &[u8] = include_bytes!("corpus/typed_kinds.v5.fc.bin");
 
-/// A fresh, empty directory unique to this call. Tests run in parallel,
-/// so a shared name would let one test overwrite another's fixture.
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let p = std::env::temp_dir().join(format!(
-            "rsguard-validate-{}-{}-{}",
-            tag,
-            std::process::id(),
-            n
-        ));
-        std::fs::create_dir_all(&p).expect("create temp dir");
-        TempDir(p)
-    }
-
-    fn write(&self, name: &str, bytes: &[u8]) -> PathBuf {
-        let p = self.0.join(name);
-        std::fs::write(&p, bytes).expect("write fixture");
-        p
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
+mod support;
+use support::Scratch as TempDir;
 
 fn load(path: &Path, validate: bool) -> rsguard::Result<LabelFile> {
     LabelFile::builder()

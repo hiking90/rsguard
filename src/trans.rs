@@ -146,7 +146,7 @@ fn send_request(
             rustix::net::SendFlags::NOSIGNAL,
         )
     })
-    .map_err(|err| Error::from_io_path("sendmsg", SETRANS_UNIX_SOCKET, err.into()))?;
+    .map_err(|err| Error::from_errno_path("sendmsg", SETRANS_UNIX_SOCKET, err))?;
 
     if written_size != expected_size {
         Err(Error::operation_failed("sendmsg"))

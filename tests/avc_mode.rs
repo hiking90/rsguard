@@ -62,7 +62,7 @@ fn permissive_mode_matches_avc_opt_setenforce() {
     let _their_avc =
         selinux::avc::AccessVectorCache::initialize(&[(AVC_OPT_SETENFORCE, std::ptr::null())])
             .expect("avc_open(AVC_OPT_SETENFORCE)");
-    avc.set_mode(AvcMode::Permissive).unwrap();
+    avc.set_mode(AvcMode::Permissive);
     assert!(!avc.is_enforcing());
     let (ours_permissive, theirs_permissive) = (ours(), theirs());
     eprintln!("permissive: rsguard={ours_permissive} libselinux={theirs_permissive}");
@@ -73,7 +73,7 @@ fn permissive_mode_matches_avc_opt_setenforce() {
     assert!(rsguard::Status::new().unwrap().is_enforcing());
 
     // Back to the kernel's mode: the permissive grant is not kept.
-    avc.set_mode(AvcMode::Kernel).unwrap();
+    avc.set_mode(AvcMode::Kernel);
     assert!(avc.is_enforcing());
     assert!(!ours());
 }

@@ -11,7 +11,7 @@
 
 #![allow(dead_code)] // each test crate uses only some of these
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 fn at_run_time(name: &str, built: &str) -> PathBuf {
     std::env::var_os(name)
@@ -27,6 +27,39 @@ pub fn manifest_dir() -> PathBuf {
 /// A directory for scratch files, on disk rather than a tmpfs.
 pub fn target_tmpdir() -> PathBuf {
     at_run_time("CARGO_TARGET_TMPDIR", env!("CARGO_TARGET_TMPDIR"))
+}
+
+/// A fresh, empty directory `<test binary>/<name>-<pid>` under
+/// [`target_tmpdir`], removed on drop. Tests run in parallel, so `name`
+/// must differ between the tests of one binary.
+pub struct Scratch(pub PathBuf);
+
+impl Scratch {
+    pub fn new(name: &str) -> Self {
+        let dir = target_tmpdir()
+            .join(env!("CARGO_CRATE_NAME"))
+            .join(format!("{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create scratch dir");
+        Scratch(dir)
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+
+    /// Write `body` to `name` in the directory and return its path.
+    pub fn write(&self, name: &str, body: &(impl AsRef<[u8]> + ?Sized)) -> PathBuf {
+        let p = self.0.join(name);
+        std::fs::write(&p, body).expect("write fixture");
+        p
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 /// The logger of a test binary, installed by [`init_logger`]. It prints
