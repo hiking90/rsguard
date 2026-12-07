@@ -413,16 +413,14 @@ mod tests {
     /// `Status` maps selinuxfs `status`.
     #[test]
     fn status_map_reads_each_field_by_name() {
-        let path = std::env::temp_dir().join(format!("rsguard-status-page-{}", std::process::id()));
+        let dir = crate::scratch::Scratch::new("status-page");
         let mut bytes = Vec::new();
         // version, sequence, enforcing, policyload, deny_unknown
         for v in [11u32, 22, 33, 44, 55] {
             bytes.extend_from_slice(&v.to_ne_bytes());
         }
-        std::fs::write(&path, &bytes).unwrap();
-        let file = File::open(&path).unwrap();
+        let file = File::open(dir.write("status", &bytes)).unwrap();
         let map = StatusMap::new(&file, bytes.len()).unwrap();
-        std::fs::remove_file(&path).unwrap();
         assert_eq!(map.read(Field::Sequence), 22);
         assert_eq!(map.read(Field::Enforcing), 33);
         assert_eq!(map.read(Field::Policyload), 44);

@@ -148,10 +148,13 @@ item applies on every target, Android included, unless it names one.
 ## restorecon
 
 - restorecon walks by file descriptor (`O_PATH | O_NOFOLLOW` relative to
-  the parent) and never follows symlinks. A starting path is opened one
-  component at a time, so a symlink among its directories fails it
-  (since libselinux 3.11; earlier releases let the kernel follow it),
-  with `ELOOP` as in 3.12 where 3.11 gives `ENOTDIR`.
+  the parent) and never follows symlinks, as libselinux does since 3.11
+  (67bc978b); earlier releases resolve each entry's full path for every
+  call, so a symlink swapped in between can redirect a label write. A
+  starting path is opened one component at a time, so a symlink among
+  its directories fails it (since libselinux 3.11; earlier releases let
+  the kernel follow it), with `ELOOP` as in 3.12 where 3.11 gives
+  `ENOTDIR`.
   `RestoreconRun::realpath`, which `rsrestorecon` turns on as
   restorecon(8) does, resolves such a path first.
 - A directory met again below itself (a bind mount of an ancestor) is

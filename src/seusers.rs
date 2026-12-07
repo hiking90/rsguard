@@ -407,29 +407,21 @@ mod nss {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scratch::Scratch;
 
-    struct Fixture(std::path::PathBuf);
+    /// `contents` as a seusers file in a scratch directory of its own.
+    struct Fixture {
+        path: std::path::PathBuf,
+        _dir: Scratch,
+    }
 
     impl Fixture {
         fn new(contents: impl AsRef<[u8]>) -> Self {
             use std::sync::atomic::{AtomicU64, Ordering};
             static N: AtomicU64 = AtomicU64::new(0);
-            let dir = std::env::var_os("CARGO_TARGET_TMPDIR")
-                .map(std::path::PathBuf::from)
-                .unwrap_or_else(std::env::temp_dir);
-            let path = dir.join(format!(
-                "rsguard-seusers-{}-{}.fixture",
-                std::process::id(),
-                N.fetch_add(1, Ordering::Relaxed)
-            ));
-            std::fs::write(&path, contents).expect("write fixture");
-            Fixture(path)
-        }
-    }
-
-    impl Drop for Fixture {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.0);
+            let dir = Scratch::new(&format!("seusers-{}", N.fetch_add(1, Ordering::Relaxed)));
+            let path = dir.write("seusers", contents);
+            Fixture { path, _dir: dir }
         }
     }
 
@@ -523,7 +515,7 @@ mod tests {
 
     fn lookup(body: &str, user: &str, groups: &[&str]) -> Option<SeUserEntry> {
         let f = Fixture::new(body);
-        lookup_at(&f.0, user, true, |g| groups.contains(&g)).expect("lookup")
+        lookup_at(&f.path, user, true, |g| groups.contains(&g)).expect("lookup")
     }
 
     fn su(seuser: &str, level: &str) -> Option<SeUserEntry> {
@@ -603,18 +595,18 @@ mod tests {
         body.extend_from_slice("alice\u{3000}:a_u:s0\n".as_bytes());
         let f = Fixture::new(body);
         let none = |_: &str| false;
-        let found = lookup_at(&f.0, "bob", true, none).unwrap();
+        let found = lookup_at(&f.path, "bob", true, none).unwrap();
         assert_eq!(found, Some(su("user_u", "s0").unwrap()));
         // U+3000 is not C whitespace: it is part of the luser.
-        let found = lookup_at(&f.0, "alice\u{3000}", true, none).unwrap();
+        let found = lookup_at(&f.path, "alice\u{3000}", true, none).unwrap();
         assert_eq!(found, Some(su("a_u", "s0").unwrap()));
         // `\v` ends the seuser, as `isspace` does.
         let f = Fixture::new("bob:b_u\x0bjunk\n");
-        let found = lookup_at(&f.0, "bob", false, none).unwrap();
+        let found = lookup_at(&f.path, "bob", false, none).unwrap();
         assert_eq!(found.map(|e| e.seuser).as_deref(), Some("b_u"));
         // The chosen entry is not UTF-8.
         let f = Fixture::new(b"bob:\xff_u:s0\n");
-        assert!(lookup_at(&f.0, "bob", true, none).is_err());
+        assert!(lookup_at(&f.path, "bob", true, none).is_err());
     }
 
     #[test]

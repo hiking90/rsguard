@@ -265,8 +265,8 @@ impl LabelFile {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scratch::Scratch;
     use crate::xattr::{SelinuxXattr, Symlink};
-    use std::io::Write;
 
     /// `set_default` is a thin composition of `lookup` + `lsetfilecon`.
     /// Build a synthetic LabelFile from one line of text, write the
@@ -281,28 +281,14 @@ mod tests {
         if crate::init::Selinux::as_self().is_err() {
             return;
         }
-        let dir = std::env::var_os("CARGO_TARGET_TMPDIR")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir);
-        let path = dir.join(format!("rsguard-set-default-{}.tmp", std::process::id()));
-        {
-            let mut f = std::fs::File::create(&path).expect("create tmp");
-            writeln!(f, "rsguard set_default test").ok();
-        }
+        let dir = Scratch::new("set-default");
+        let path = dir.write("file", "rsguard set_default test\n");
 
-        let label = match LabelFile::open_default() {
-            Ok(l) => l,
-            Err(_) => {
-                let _ = std::fs::remove_file(&path);
-                return;
-            }
+        let Ok(label) = LabelFile::open_default() else {
+            return;
         };
-        let expected = match label.lookup(&path, 0o100_644) {
-            Ok(rec) => rec.raw().to_owned(),
-            Err(_) => {
-                let _ = std::fs::remove_file(&path);
-                return;
-            }
+        let Ok(expected) = label.lookup(&path, 0o100_644) else {
+            return;
         };
 
         // A domain may be refused relabeling even its own files
@@ -311,19 +297,13 @@ mod tests {
             .get_label()
             .and_then(|cur| Symlink(&path).set_label(&cur));
         if let Err(e) = relabel {
-            let _ = std::fs::remove_file(&path);
             eprintln!("SKIP set_default_writes_expected_label_to_tmp_file: relabel refused: {e}");
             return;
         }
-        if let Err(e) = label.set_default(&path) {
-            let _ = std::fs::remove_file(&path);
-            panic!("set_default failed: {e:?}");
-        }
+        label.set_default(&path).expect("set_default");
         let got = Symlink(&path).get_label().expect("read back xattr");
-        let got_raw = got.raw().to_owned();
-        let _ = std::fs::remove_file(&path);
 
-        assert_eq!(got_raw.as_str(), expected.as_str());
+        assert_eq!(got.raw(), expected.raw());
     }
 
     /// `digest_hex` is the canonical 40-char hex form of the SHA-1
@@ -332,31 +312,15 @@ mod tests {
     #[test]
     fn digest_hex_is_40_chars_lowercase() {
         // Smallest reproducible LabelFile: one literal spec line.
-        let dir = std::env::var_os("CARGO_TARGET_TMPDIR")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir);
-        let path = dir.join(format!(
-            "rsguard-digest-{}-{}.fc",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0),
-        ));
-        {
-            let mut f = std::fs::File::create(&path).expect("create fc");
-            writeln!(f, "/foo  system_u:object_r:tmp_t:s0").expect("write fc");
-        }
-        let label = match LabelFile::builder().path(&path).digest(true).build() {
-            Ok(l) => l,
-            Err(e) => {
-                let _ = std::fs::remove_file(&path);
-                panic!("open fc fixture: {e}");
-            }
-        };
+        let dir = Scratch::new("digest");
+        let path = dir.write("fc", "/foo  system_u:object_r:tmp_t:s0\n");
+        let label = LabelFile::builder()
+            .path(&path)
+            .digest(true)
+            .build()
+            .expect("open fc fixture");
         let hex = label.digest_hex().expect("digest asked for");
         let digest = label.digest().expect("digest asked for");
-        let _ = std::fs::remove_file(&path);
         let unasked = LabelFile::from_bytes(b"/foo  system_u:object_r:tmp_t:s0\n").unwrap();
         assert_eq!(
             unasked.digest().unwrap_err().errno(),
