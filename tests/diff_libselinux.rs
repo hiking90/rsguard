@@ -1713,6 +1713,71 @@ fn restorecon_skips_filesystems_without_seclabel() {
     assert_eq!(walked.examined, 1, "{walked:?}");
 }
 
+/// A file with a filesystem without `seclabel` bind-mounted on it is
+/// skipped like a directory mount point. The walk takes a
+/// non-directory's device from its directory when it does not `fstat`
+/// it, so such a mount must turn the `fstat` back on.
+#[test]
+fn restorecon_skips_a_file_mounted_without_seclabel_as_root() {
+    let test = "restorecon_skips_a_file_mounted_without_seclabel_as_root";
+    if !rsguard::Selinux::is_enabled() {
+        return;
+    }
+    if !rustix::process::geteuid().is_root() {
+        eprintln!("SKIP {test}: needs root");
+        return;
+    }
+    let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").expect("read mountinfo");
+    if mountinfo.lines().any(|l| {
+        l.split(' ').nth(4) == Some("/proc") && l.split([' ', ',']).any(|o| o == "seclabel")
+    }) {
+        eprintln!("SKIP {test}: /proc has seclabel");
+        return;
+    }
+
+    /// Detached on drop, so a failed assertion leaves no mount behind.
+    struct Unmount(std::path::PathBuf);
+    impl Drop for Unmount {
+        fn drop(&mut self) {
+            let _ = rustix::mount::unmount(&self.0, rustix::mount::UnmountFlags::DETACH);
+        }
+    }
+
+    let base =
+        Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("file_mount-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let root = base.join("root");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("a"), b"").unwrap();
+    let mounted = root.join("b");
+    std::fs::write(&mounted, b"").unwrap();
+    rustix::mount::mount_bind("/proc/version", &mounted).expect("bind /proc/version");
+    let unmount = Unmount(mounted);
+
+    // One spec for every path, so only the seclabel check skips.
+    let fc = base.join("file_contexts");
+    std::fs::write(&fc, "/.*\tsystem_u:object_r:etc_t:s0\n").unwrap();
+    let label = rsguard::LabelFile::open(&fc).expect("open file_contexts");
+    for threads in [1, 4] {
+        let stats = label
+            .restorecon([&root])
+            .dry_run(true)
+            .use_digest(false)
+            .write_digest(false)
+            .threads(threads)
+            .run()
+            .expect("walk");
+        // root and a; b is on procfs.
+        assert_eq!(
+            (stats.examined, stats.skipped, stats.errors),
+            (2, 1, 0),
+            "threads={threads} {stats:?}"
+        );
+    }
+    drop(unmount);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 /// With hard-link tracking, rsguard gives each inode the same label as
 /// `setfiles` (which tracks them by default), and `conflict_error`
 /// fails where `setfiles -E` does. `x1` is a link of `x0` with its own

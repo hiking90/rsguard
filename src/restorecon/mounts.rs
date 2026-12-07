@@ -31,9 +31,14 @@ pub(super) struct Mount {
 /// libselinux skips the check then. A device that appears in no line
 /// (a btrfs subvolume's anonymous device, for one) is never in the set,
 /// so an entry is excluded only when a mount says so.
-pub(super) fn unlabeled_devices() -> HashSet<u64> {
+///
+/// The flag says whether one of them is mounted on a non-directory (a
+/// file bind mount), the only place where a non-directory's `st_dev`
+/// differs from its directory's. A mount point that cannot be stat-ed
+/// counts as one.
+pub(super) fn unlabeled_devices() -> (HashSet<u64>, bool) {
     if !crate::Selinux::is_enabled() {
-        return HashSet::new();
+        return (HashSet::new(), false);
     }
     let mounts = read();
     let labeled: HashSet<u64> = mounts
@@ -41,11 +46,17 @@ pub(super) fn unlabeled_devices() -> HashSet<u64> {
         .filter(|m| m.seclabel)
         .map(|m| m.dev)
         .collect();
-    mounts
-        .into_iter()
-        .map(|m| m.dev)
-        .filter(|dev| !labeled.contains(dev))
-        .collect()
+    let unlabeled: Vec<&Mount> = mounts
+        .iter()
+        .filter(|m| !labeled.contains(&m.dev))
+        .collect();
+    let on_file = unlabeled.iter().any(|m| {
+        let flags = rustix::fs::AtFlags::SYMLINK_NOFOLLOW | rustix::fs::AtFlags::NO_AUTOMOUNT;
+        rustix::fs::statat(rustix::fs::CWD, &m.mount_point, flags).map_or(true, |st| {
+            rustix::fs::FileType::from_raw_mode(st.st_mode) != rustix::fs::FileType::Directory
+        })
+    });
+    (unlabeled.iter().map(|m| m.dev).collect(), on_file)
 }
 
 /// One mount per superblock that has `seclabel`, the first listed.

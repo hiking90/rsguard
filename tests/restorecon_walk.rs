@@ -121,6 +121,62 @@ fn reaches_non_utf8_names_and_never_follows_symlinks() {
     }
 }
 
+/// A non-directory is looked up by its `d_type` when the walk does not
+/// `fstat` it, and by `st_mode` when an option needs the `fstat`
+/// (`skip_multilink`, `track_hardlinks`); specs for one file kind must
+/// see the same kind either way.
+#[test]
+fn file_kind_specs_match_with_and_without_fstat() {
+    let test = "file_kind_specs_match_with_and_without_fstat";
+    let scratch = Scratch::new("kinds");
+    let fc = scratch.0.join("file_contexts");
+    std::fs::write(
+        &fc,
+        "/.*\t-d\tsystem_u:object_r:etc_t:s0\n\
+         /.*\t-l\tsystem_u:object_r:etc_t:s0\n\
+         /.*\t-p\tsystem_u:object_r:etc_t:s0\n",
+    )
+    .unwrap();
+    let label = LabelFile::open(&fc).unwrap();
+
+    let root = scratch.0.join("root");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(root.join("file"), b"").unwrap();
+    std::os::unix::fs::symlink("file", root.join("link")).unwrap();
+    let fifo = rustix::fs::mknodat(
+        rustix::fs::CWD,
+        root.join("fifo"),
+        rustix::fs::FileType::Fifo,
+        rustix::fs::Mode::from_raw_mode(0o600),
+        0,
+    );
+    if refused(test, "a FIFO", fifo.map_err(Into::into)) {
+        return;
+    }
+
+    for threads in [1, 4] {
+        for (skip_multilink, track_hardlinks) in [(false, false), (true, false), (false, true)] {
+            let stats = label
+                .restorecon([&root])
+                .dry_run(true)
+                .use_digest(false)
+                .write_digest(false)
+                .threads(threads)
+                .skip_multilink(skip_multilink)
+                .track_hardlinks(track_hardlinks)
+                .run()
+                .expect("walk");
+            let case =
+                format!("threads={threads} multilink={skip_multilink} hardlinks={track_hardlinks}");
+            // root, link and fifo have a spec; file has none.
+            assert_eq!(stats.examined, 4, "{case} {stats:?}");
+            assert_eq!(stats.changed, 3, "{case} {stats:?}");
+            assert_eq!(stats.skipped, 1, "{case} {stats:?}");
+            assert_eq!(stats.errors, 0, "{case} {stats:?}");
+        }
+    }
+}
+
 /// A starting path is opened one component at a time, as libselinux's
 /// `safe_open`: a symlink among its directories fails it with `ELOOP`,
 /// a symlink as its last component is relabeled itself, and `realpath`

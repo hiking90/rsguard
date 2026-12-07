@@ -2544,10 +2544,13 @@ impl LabelFile {
     /// a spec 3.7 never tries for the key on the key's path (a stem such
     /// as `/a\d` or `/a\-b`), or a spec without a stem off it (`/a\.b/`).
     ///
-    /// Rather than walking the specs in array order, one pass keeps the
+    /// Rather than walking the specs in array order, this keeps the
     /// matched spec and the failed spec that come last in the array, by
-    /// metacharacter part, input, line, and then the order visited,
-    /// which follows the array's order between specs that tie. The
+    /// metacharacter part, input, line, and then the place in the node
+    /// order, which follows the array's order between specs that tie. A
+    /// regex that comes earlier than the match so far is not matched,
+    /// so the literals go first and the regexes from the deepest node,
+    /// each node's from its last, to meet a late match early. The
     /// lookup fails if the failed spec comes later, as 3.7 meets it
     /// first:
     ///
@@ -2567,34 +2570,59 @@ impl LabelFile {
         let key_stem = key_stem_v3_7(key);
         let tried =
             |flat: FlatMeta, regex: &str| flat.stem(regex).is_none_or(|s| key_stem == Some(s));
-        let stemless = self.stemless_nodes_v3_7();
-        let mut on_path: Vec<*const SpecNode> = Vec::new();
-        let mut visited = 0usize;
+        // The nodes to visit, each with the number of specs before it:
+        // the key's path, then the nodes of stemless specs off it. A
+        // spec's place in this order (`visited`) breaks ties in `Rank`,
+        // so it is fixed here, before the specs are visited in another
+        // order.
+        let mut nodes: Vec<(&'a SpecNode, usize)> = Vec::new();
+        self.descend_tree(key, |node| nodes.push((node, 0)));
+        let on_path = nodes.len();
+        for path in self.stemless_nodes_v3_7() {
+            let node = path.iter().fold(&self.root, |n, &i| &n.children[i]);
+            if !nodes[..on_path].iter().any(|(n, _)| std::ptr::eq(*n, node)) {
+                nodes.push((node, 0));
+            }
+        }
+        let mut count = 0usize;
+        for (node, before) in &mut nodes {
+            *before = count;
+            count += node.literal_specs.len() + node.regex_specs.len();
+        }
+
         let mut best: Option<(Rank, Hit<'a>)> = None;
         let mut failed: Option<(Rank, MatchError)> = None;
-        let mut visit = |node: &'a SpecNode| {
-            for spec in &node.literal_specs {
-                visited += 1;
+        // Literals first: one that matches outranks every spec with a
+        // metacharacter, which then need not be matched.
+        for &(node, before) in &nodes {
+            for (j, spec) in node.literal_specs.iter().enumerate() {
                 if !spec.file_kind.covers(wanted) || !spec.matches(key) {
                     continue;
                 }
                 let flat = spec.flat_v3_7();
                 if tried(flat, &spec.regex_str) {
-                    let r = rank(flat, spec.inputno, spec.lineno, visited);
+                    let r = rank(flat, spec.inputno, spec.lineno, before + j + 1);
                     if best.as_ref().is_none_or(|(b, _)| r > *b) {
                         best = Some((r, Hit::Literal(spec)));
                     }
                 }
             }
-            for spec in &node.regex_specs {
-                visited += 1;
+        }
+        // Then the regexes, the deepest node first and each node's from
+        // its last: in a text load a node's regexes are in input and
+        // line order, so the first that matches outranks the rest of
+        // that node. The answer does not depend on this order; only how
+        // many specs are matched does.
+        for &(node, before) in nodes.iter().rev() {
+            let before = before + node.literal_specs.len();
+            for (k, spec) in node.regex_specs.iter().enumerate().rev() {
                 let flat = spec.flat_v3_7();
                 if !spec.file_kind.covers(wanted) || !tried(flat, &spec.regex_str) {
                     continue;
                 }
                 // 3.7 answers before a spec that comes earlier than the
                 // best match so far, so it need not be matched.
-                let r = rank(flat, spec.inputno, spec.lineno, visited);
+                let r = rank(flat, spec.inputno, spec.lineno, before + k + 1);
                 if best.as_ref().is_some_and(|(b, _)| r < *b) {
                     continue;
                 }
@@ -2607,18 +2635,6 @@ impl LabelFile {
                         }
                     }
                 }
-            }
-        };
-        self.descend_tree(key, |node| {
-            if !stemless.is_empty() {
-                on_path.push(node);
-            }
-            visit(node);
-        });
-        for path in stemless {
-            let node = path.iter().fold(&self.root, |n, &i| &n.children[i]);
-            if !on_path.contains(&std::ptr::from_ref(node)) {
-                visit(node);
             }
         }
         if let Some((f, e)) = failed {
