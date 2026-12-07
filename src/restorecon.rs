@@ -16,8 +16,9 @@
 //! parent directory's fd, and all later operations go through that fd:
 //! `fstat`, the label read and the label write. Swapping a path
 //! component for a symlink between those calls cannot redirect the
-//! write to another file. (libselinux re-resolves the full path for
-//! each call.) Symlinks are never followed; a symlink entry gets its
+//! write to another file. libselinux has pinned entries the same way
+//! since 3.11 (67bc978b); earlier releases resolve the full path for
+//! each call. Symlinks are never followed; a symlink entry gets its
 //! own label, like `lsetfilecon`.
 //!
 //! Directories are reopened from that fd (`openat(fd, ".")`) to read
