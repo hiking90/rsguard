@@ -234,8 +234,13 @@ impl SecurityContext {
     pub fn trans(&self) -> &str {
         self.trans
             .get_or_init(|| {
+                // Without mcstransd the trans form is the raw one: share
+                // it instead of copying it twice.
+                if !Selinux::has_trans() {
+                    return self.raw.clone();
+                }
                 crate::trans::raw_to_trans_context(&self.raw)
-                    .map(|s| Arc::<str>::from(s.as_str()))
+                    .map(Arc::<str>::from)
                     .unwrap_or_else(|_| self.raw.clone())
             })
             .as_ref()
@@ -440,7 +445,7 @@ impl SecurityContext {
     /// always `Ok(false)` — the policy declares nothing customizable.
     /// Real IO failures propagate.
     pub fn is_customizable(&self) -> Result<bool> {
-        crate::policy_files::is_customizable_type(self.type_()?)
+        crate::PolicyRoot::system().is_customizable(self)
     }
 
     /// `true` if this context's type appears in the policy's
@@ -453,7 +458,7 @@ impl SecurityContext {
     /// `securetty_types` file surface to the caller. Missing file is
     /// still `Ok(false)` (no enumerated TTY types ⇒ none secure).
     pub fn check_securetty(&self) -> Result<bool> {
-        crate::policy_files::is_securetty_type(self.type_()?)
+        crate::PolicyRoot::system().check_securetty(self)
     }
 
     /// Compare two contexts ignoring the *user* field — useful for
@@ -496,10 +501,7 @@ impl SecurityContext {
     /// policy with `Selinux::check_context_raw`. The first surviving
     /// candidate is returned.
     pub fn default_for_se_user(&self, linux_user: &str) -> Result<Self> {
-        self.ordered_contexts_for_se_user(linux_user)?
-            .into_iter()
-            .next()
-            .ok_or_else(|| Error::operation_failed("default_for_se_user: no reachable context"))
+        crate::PolicyRoot::system().default_for_se_user(self, linux_user)
     }
 
     /// All reachable contexts for `linux_user` from `self`, in
@@ -516,7 +518,7 @@ impl SecurityContext {
     /// is tried, also as in libselinux. `Err` only when the failsafe
     /// context fails too.
     pub fn ordered_contexts_for_se_user(&self, linux_user: &str) -> Result<Vec<Self>> {
-        self.ordered_contexts_in(crate::PolicyRoot::system(), linux_user, None)
+        crate::PolicyRoot::system().ordered_contexts_for_se_user(self, linux_user)
     }
 
     /// [`Self::ordered_contexts_for_se_user`] from the files of `root`,
@@ -582,7 +584,7 @@ impl SecurityContext {
     /// first one libselinux's ordering would prefer. Equivalent to
     /// libselinux's `get_default_context_with_role`.
     pub fn default_for_se_user_with_role(&self, linux_user: &str, role: &str) -> Result<Self> {
-        self.default_with_role_in(crate::PolicyRoot::system(), linux_user, role, None)
+        crate::PolicyRoot::system().default_for_se_user_with_role(self, linux_user, role)
     }
 
     pub(crate) fn default_with_role_in(
@@ -615,12 +617,8 @@ impl SecurityContext {
         role: &str,
         level: &str,
     ) -> Result<Self> {
-        self.with_range(level)?.default_with_role_in(
-            crate::PolicyRoot::system(),
-            linux_user,
-            role,
-            Some(level),
-        )
+        crate::PolicyRoot::system()
+            .default_for_se_user_with_role_level(self, linux_user, role, level)
     }
 
     /// [`Self::ordered_contexts_for_se_user`] with the MLS level of
@@ -638,11 +636,7 @@ impl SecurityContext {
         linux_user: &str,
         level: &str,
     ) -> Result<Vec<Self>> {
-        self.with_range(level)?.ordered_contexts_in(
-            crate::PolicyRoot::system(),
-            linux_user,
-            Some(level),
-        )
+        crate::PolicyRoot::system().ordered_contexts_for_se_user_with_level(self, linux_user, level)
     }
 
     /// The first context of
@@ -651,12 +645,7 @@ impl SecurityContext {
     /// the selinux crate's `SecurityContext::default_for_se_user` with a
     /// level.
     pub fn default_for_se_user_with_level(&self, linux_user: &str, level: &str) -> Result<Self> {
-        self.ordered_contexts_for_se_user_with_level(linux_user, level)?
-            .into_iter()
-            .next()
-            .ok_or_else(|| {
-                Error::operation_failed("default_for_se_user_with_level: no reachable context")
-            })
+        crate::PolicyRoot::system().default_for_se_user_with_level(self, linux_user, level)
     }
 
     /// Polyinstantiation member context for `tcon` of `tclass`,
@@ -744,27 +733,19 @@ impl SecurityContext {
         path: &std::path::Path,
         label: &crate::LabelFile,
     ) -> Result<crate::label::VerifyResult> {
-        use crate::errors::IoSource;
         use crate::label::VerifyResult;
+        use rustix::io::Errno;
 
         let st = rustix::fs::lstat(path).map_err(|e| Error::from_errno("lstat", e))?;
         let expected = match label.lookup(path, st.st_mode) {
             Ok(rec) => rec.into_context(),
-            Err(Error::Io {
-                source: IoSource::Io(ref ioerr),
-                ..
-            }) if ioerr.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(VerifyResult::NoPolicyMatch);
-            }
+            Err(e) if e.errno() == Some(Errno::NOENT) => return Ok(VerifyResult::NoPolicyMatch),
             Err(e) => return Err(e),
         };
 
         let on_disk = match crate::xattr::SelinuxXattr::get_label(&crate::xattr::Symlink(path)) {
             Ok(c) => c,
-            Err(Error::Io {
-                source: IoSource::Errno(rustix::io::Errno::NODATA),
-                ..
-            }) => return Ok(VerifyResult::NoXattr),
+            Err(e) if e.errno() == Some(Errno::NODATA) => return Ok(VerifyResult::NoXattr),
             Err(e) => return Err(e),
         };
 
@@ -859,8 +840,8 @@ impl SecurityContext {
             Err(_) => return Ok(true),
         };
 
-        let scon = selinux.context_to_sid(self)?;
-        let tcon = selinux.context_to_sid(target)?;
+        let scon = selinux.context_to_sid(self);
+        let tcon = selinux.context_to_sid(target);
 
         // Drain any pending kernel notifications so subsequent AVC
         // operations see fresh enforce/seqno values.

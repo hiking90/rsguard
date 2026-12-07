@@ -62,13 +62,11 @@ fn fetch_peer_label(fd: libc::c_int) -> Result<String> {
         if rc == 0 {
             buf.truncate(len as usize);
             // Kernel emits a single trailing NUL; trim exactly that.
-            let end = buf.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
-            if end == 0 {
+            let label = crate::text::trim_trailing_nuls(&buf);
+            if label.is_empty() {
                 return Err(Error::invalid_data("getsockopt(SO_PEERSEC): empty label"));
             }
-            return std::str::from_utf8(&buf[..end])
-                .map(str::to_owned)
-                .map_err(|e| Error::not_utf8("getsockopt(SO_PEERSEC)", e));
+            return crate::text::utf8(label, "getsockopt(SO_PEERSEC)").map(str::to_owned);
         }
         let errno = std::io::Error::last_os_error();
         if errno.raw_os_error() == Some(libc::ERANGE) && attempt == 0 {

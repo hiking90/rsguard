@@ -21,8 +21,10 @@ use std::collections::HashMap;
 use std::num::NonZeroUsize;
 use std::sync::{
     atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering},
-    Arc, Mutex,
+    Arc, Mutex, MutexGuard,
 };
+
+use crate::poison::lock;
 
 use lru::LruCache;
 
@@ -39,11 +41,6 @@ use crate::{
 const AVC_CACHE_SLOTS: usize = 512;
 
 const SELINUX_AVD_FLAGS_PERMISSIVE: u32 = 0x0001;
-
-/// "All bits set" sentinel for an [`AccessVector`]. Used as the
-/// initial `auditdeny` value — denials audit everything until the
-/// kernel-side policy narrows the set.
-const ACCESS_VECTOR_ALL: AccessVector = AccessVector::MAX;
 
 /// Opaque handle the kernel-side AVC keys by. Each unique context
 /// string maps to one [`SecurityId`]; the AVC's internal LRU caches
@@ -101,7 +98,7 @@ impl AvDecision {
             allowed: 0,
             decided: 0,
             auditallow: 0,
-            auditdeny: ACCESS_VECTOR_ALL,
+            auditdeny: AccessVector::MAX,
             seqno: latest_notif,
             flags: 0,
         }
@@ -168,6 +165,33 @@ impl AvDecision {
             (true, 0, false)
         }
     }
+
+    /// [`process_allowed`](Self::process_allowed) with a copy of the
+    /// decision taken before it may OR a permissive grant into `self`.
+    /// libselinux copies `avd` to the caller first (avc.c: memcpy, then
+    /// `ae->avd.allowed |= requested`), so the caller sees the policy's
+    /// decision while the cached node absorbs the grant.
+    fn decide(&mut self, requested: AccessVector, enforcing: bool) -> Outcome {
+        let decision = self.clone();
+        let (allowed, denied, permissive) = self.process_allowed(requested, enforcing);
+        Outcome {
+            decision,
+            allowed,
+            denied,
+            permissive,
+        }
+    }
+}
+
+/// One request decided against an [`AvDecision`]: the decision as the
+/// kernel computed it or the cache held it, and the fields of
+/// [`AvDecision::process_allowed`].
+#[derive(Debug, Clone)]
+pub(crate) struct Outcome {
+    decision: AvDecision,
+    pub(crate) allowed: bool,
+    denied: AccessVector,
+    permissive: bool,
 }
 
 /// Cache key: the two SID numbers and the class. A SID number names one
@@ -210,7 +234,6 @@ impl AvcEntry {
 #[derive(Debug)]
 pub(crate) struct AvcCache {
     pub(crate) entries: LruCache<AvcKey, AvcEntry>,
-    pub(crate) active_nodes: u32,
     pub(crate) latest_notif: u32,
 }
 
@@ -220,7 +243,6 @@ impl Default for AvcCache {
             entries: LruCache::new(
                 NonZeroUsize::new(AVC_CACHE_SLOTS).expect("AVC_CACHE_SLOTS must be non-zero"),
             ),
-            active_nodes: 0,
             latest_notif: 0,
         }
     }
@@ -263,10 +285,7 @@ pub struct AvcCheck<'a> {
     tsid: &'a SecurityId,
     tclass: SecurityClass,
     requested: AccessVector,
-    decision: AvDecision,
-    allowed: bool,
-    denied: AccessVector,
-    permissive: bool,
+    outcome: Outcome,
 }
 
 impl<'a> AvcCheck<'a> {
@@ -294,7 +313,7 @@ impl<'a> AvcCheck<'a> {
     /// A permissive grant of this request is not folded in; one an
     /// earlier request cached is.
     pub fn decision(&self) -> &AvDecision {
-        &self.decision
+        &self.outcome.decision
     }
 
     /// Whether the request may proceed: every requested bit is granted,
@@ -302,18 +321,18 @@ impl<'a> AvcCheck<'a> {
     /// [`Avc::is_enforcing`], or the source domain is permissive). An
     /// empty request is denied when enforcing, as in libselinux.
     pub fn allowed(&self) -> bool {
-        self.allowed
+        self.outcome.allowed
     }
 
     /// The requested bits the policy does not grant, permissive or not.
     pub fn denied(&self) -> AccessVector {
-        self.denied
+        self.outcome.denied
     }
 
     /// `true` when bits were denied but the request is allowed because
     /// the denial is permissive.
     pub fn is_permissive(&self) -> bool {
-        self.permissive
+        self.outcome.permissive
     }
 }
 
@@ -430,10 +449,9 @@ fn fmt_audit(
     Ok(())
 }
 
-/// The event libselinux `avc_audit` would log for this decision, if
-/// any. `avd` is the decision as computed, before a permissive grant
-/// was folded into the cache entry; `denied` and `permissive` come
-/// from `AvDecision::process_allowed`.
+/// The event libselinux `avc_audit` would log for `check`, if any. Its
+/// decision is the one computed, before a permissive grant was folded
+/// into the cache entry.
 ///
 /// `avc_audit` has a third case, `!requested || result` with nothing
 /// denied, that sets `audited = requested`. [`Avc::audit`] only takes
@@ -443,38 +461,29 @@ fn fmt_audit(
 ///
 /// `audit` is rendered only for a decision that is audited, as
 /// libselinux calls its audit callback only then.
-#[allow(clippy::too_many_arguments)]
-fn audit_event(
-    avd: &AvDecision,
-    ssid: &SecurityId,
-    tsid: &SecurityId,
-    tclass: SecurityClass,
-    requested: AccessVector,
-    denied: AccessVector,
-    permissive: bool,
-    audit: Option<&dyn std::fmt::Display>,
-) -> Option<AvcEvent> {
-    let audited = if denied != 0 {
-        denied & avd.auditdeny
+fn audit_event(check: &AvcCheck<'_>, audit: Option<&dyn std::fmt::Display>) -> Option<AvcEvent> {
+    let o = &check.outcome;
+    let audited = if o.denied != 0 {
+        o.denied & o.decision.auditdeny
     } else {
-        requested & avd.auditallow
+        check.requested & o.decision.auditallow
     };
     if audited == 0 {
         return None;
     }
     let access = AvcAccess {
-        ssid: ssid.clone(),
-        tsid: tsid.clone(),
-        tclass,
-        requested,
+        ssid: check.ssid.clone(),
+        tsid: check.tsid.clone(),
+        tclass: check.tclass,
+        requested: check.requested,
         audited,
         audit_data: audit.map(|a| a.to_string()),
     };
-    Some(if denied != 0 {
+    Some(if o.denied != 0 {
         AvcEvent::Deny {
             access,
-            denied,
-            permissive,
+            denied: o.denied,
+            permissive: o.permissive,
         }
     } else {
         AvcEvent::Grant(access)
@@ -499,17 +508,16 @@ pub struct CallbackHandle(u64);
 #[derive(Debug, Default)]
 pub(crate) struct Sidtab {
     pub(crate) htable: HashMap<Arc<str>, SecurityId>,
-    pub(crate) nel: u32,
 }
 
 impl Sidtab {
+    /// The SID of `context`, numbered by insertion order when new.
+    /// Past `u32::MAX` contexts every new one gets `u32::MAX`.
     pub(crate) fn get_or_insert(&mut self, context: Arc<str>) -> &SecurityId {
-        let nel = &mut self.nel;
-        self.htable.entry(context.clone()).or_insert_with(|| {
-            let new_sid = SecurityId { id: *nel, context };
-            *nel = nel.saturating_add(1);
-            new_sid
-        })
+        let id = u32::try_from(self.htable.len()).unwrap_or(u32::MAX);
+        self.htable
+            .entry(context.clone())
+            .or_insert_with(|| SecurityId { id, context })
     }
 }
 
@@ -581,12 +589,20 @@ const LOCAL_SIDS: usize = 1024;
 /// (reset, clear, policy load). A copied SID stays valid for the life of
 /// the table, whose sidtab never evicts. The SIDs hold this thread's own
 /// `Arc<str>` of the context, so cloning one writes no shared refcount.
+///
+/// Both maps hash with foldhash, as the shared cache's `lru` map does:
+/// every cache hit hashes both contexts and the key, and SipHash took
+/// about 40% of a hit in `benches/avc_hit_path.rs`. foldhash is seeded
+/// per process but not built to resist chosen collisions; these maps are
+/// emptied at [`LOCAL_DECISIONS`] and [`LOCAL_SIDS`] entries, which
+/// bounds what colliding keys can cost. The shared [`Sidtab`], which has
+/// no bound, keeps SipHash.
 #[derive(Default)]
 struct LocalAvc {
     owner: u64,
     generation: u64,
-    decisions: HashMap<AvcKey, AvDecision>,
-    sids: HashMap<Arc<str>, SecurityId>,
+    decisions: HashMap<AvcKey, AvDecision, foldhash::fast::RandomState>,
+    sids: HashMap<Arc<str>, SecurityId, foldhash::fast::RandomState>,
 }
 
 impl LocalAvc {
@@ -791,7 +807,7 @@ impl Avc {
     /// reload and its callbacks never see `SetEnforcing`/`PolicyLoad`.
     #[cfg(test)]
     pub(crate) fn new() -> Result<Self> {
-        let selinux = crate::init::Selinux::as_self().map_err(|_| Error::SelinuxNotEnabled)?;
+        let selinux = crate::init::Selinux::enabled()?;
         Self::from_mount(selinux.mount_path(), selinux.page_size())
     }
 
@@ -833,26 +849,21 @@ impl Avc {
     /// thread was applying a change at that moment; for `Reset`, `Grant` and `Deny`, the
     /// thread that called [`reset`](Self::reset) or
     /// [`has_perm`](Self::has_perm).
-    pub fn add_callback<F>(&self, cb: F) -> Result<CallbackHandle>
+    pub fn add_callback<F>(&self, cb: F) -> CallbackHandle
     where
         F: Fn(&AvcEvent) + Send + Sync + 'static,
     {
         let id = self
             .next_callback_id
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        self.callbacks
-            .lock()
-            .map_err(|_| Error::lock_poisoned())?
-            .push((id, std::sync::Arc::new(cb) as AvcCallback));
-        Ok(CallbackHandle(id))
+        lock(&self.callbacks).push((id, std::sync::Arc::new(cb) as AvcCallback));
+        CallbackHandle(id)
     }
 
     /// Detach a previously registered callback. Calling with an
     /// unknown or already-removed handle is a no-op.
     pub fn remove_callback(&self, handle: CallbackHandle) {
-        if let Ok(mut cbs) = self.callbacks.lock() {
-            cbs.retain(|(id, _)| *id != handle.0);
-        }
+        lock(&self.callbacks).retain(|(id, _)| *id != handle.0);
     }
 
     /// Fire `event` to every registered callback. The lock is dropped
@@ -863,34 +874,13 @@ impl Avc {
     pub(crate) fn dispatch(&self, event: AvcEvent) {
         // Snapshot the `Arc`-wrapped closures under the lock, then
         // release it before invoking so callbacks are free to re-enter.
-        let snapshot: Vec<AvcCallback> = match self.callbacks.lock() {
-            Ok(cbs) => cbs.iter().map(|(_, cb)| cb.clone()).collect(),
-            Err(_) => return,
-        };
+        let snapshot: Vec<AvcCallback> = lock(&self.callbacks)
+            .iter()
+            .map(|(_, cb)| cb.clone())
+            .collect();
         for cb in &snapshot {
             cb(&event);
         }
-    }
-
-    pub(crate) fn lookup(
-        &self,
-        ssid: &SecurityId,
-        tsid: &SecurityId,
-        tclass: SecurityClass,
-        requested: AccessVector,
-    ) -> Option<(AvDecision, bool, AccessVector, bool)> {
-        self.table.lookup(ssid, tsid, tclass, requested)
-    }
-
-    pub(crate) fn insert(
-        &self,
-        ssid: &SecurityId,
-        tsid: &SecurityId,
-        tclass: SecurityClass,
-        requested: AccessVector,
-        ae: AvcEntry,
-    ) -> Result<(AvDecision, bool, AccessVector, bool)> {
-        self.table.insert(ssid, tsid, tclass, requested, ae)
     }
 
     /// Clear the cache
@@ -913,7 +903,7 @@ impl Avc {
     /// The SID of `context`'s raw string in this AVC's SID table, added
     /// on first use; libselinux's `avc_context_to_sid`. The kernel is
     /// not asked, so the context is not checked against the policy.
-    pub fn context_to_sid(&self, context: &SecurityContext) -> Result<SecurityId> {
+    pub fn context_to_sid(&self, context: &SecurityContext) -> SecurityId {
         self.table.context_to_sid(context)
     }
 
@@ -937,8 +927,8 @@ impl Avc {
     ) -> Result<SecurityId> {
         sync_kernel_state();
         let key = AvcKey::new(ssid, tsid, tclass);
-        let selinux = Selinux::as_self().map_err(|_| Error::SelinuxNotEnabled)?;
-        let seqno = match self.table.create_entry(key)? {
+        let selinux = Selinux::enabled()?;
+        let seqno = match self.table.create_entry(key) {
             Some((Some(sid), _)) => return Ok(sid),
             Some((None, seqno)) => Some(seqno),
             None => {
@@ -947,7 +937,7 @@ impl Avc {
                 let seqno = avd.seqno;
                 // A policy load since the query leaves no entry to keep
                 // the answer in; it is still returned.
-                match self.insert(ssid, tsid, tclass, 0, AvcEntry::new(avd)) {
+                match self.table.insert(ssid, tsid, tclass, 0, AvcEntry::new(avd)) {
                     Ok(_) => Some(seqno),
                     Err(Error::SeqnoOutdated { .. }) => None,
                     Err(e) => return Err(e),
@@ -955,9 +945,9 @@ impl Avc {
             }
         };
         let raw = selinux.compute_create_raw(ssid.context(), tsid.context(), tclass)?;
-        let sid = self.context_to_sid(&SecurityContext::from_raw(raw))?;
+        let sid = self.context_to_sid(&SecurityContext::from_raw(raw));
         if let Some(seqno) = seqno {
-            self.table.save_create_sid(key, &sid, seqno)?;
+            self.table.save_create_sid(key, &sid, seqno);
         }
         Ok(sid)
     }
@@ -972,28 +962,43 @@ impl Avc {
         tsid: &SecurityId,
         tclass: SecurityClass,
     ) -> Result<SecurityId> {
-        let selinux = Selinux::as_self().map_err(|_| Error::SelinuxNotEnabled)?;
+        let selinux = Selinux::enabled()?;
         let raw = selinux.compute_member_raw(ssid.context(), tsid.context(), tclass)?;
-        self.context_to_sid(&SecurityContext::from_raw(raw))
+        Ok(self.context_to_sid(&SecurityContext::from_raw(raw)))
     }
 
-    pub(crate) fn ss_reset(&self, seqno: u32) -> Result<()> {
+    pub(crate) fn ss_reset(&self, seqno: u32) {
         self.table.ss_reset(seqno)
     }
 }
 
+// The callbacks and the sidtab are only pushed to, so a poisoned lock
+// on them is taken as it is ([`lock`]); the cache goes through
+// [`AvcTable::cache`], which empties it after a poisoning.
+
 impl AvcTable {
-    /// Lookup an AVC entry in the cache. Returns
-    /// `(avd, allowed, denied_bits, permissive)` on hit — see
-    /// `AvDecision::process_allowed` for the meaning of the trailing
-    /// two fields.
+    /// Lock the cache. A thread that panicked holding it may have left
+    /// an entry half-written, so a poisoned cache is emptied and its
+    /// poisoning cleared: the next lookups ask the kernel again, as
+    /// after a policy load.
+    fn cache(&self) -> MutexGuard<'_, AvcCache> {
+        self.cache.lock().unwrap_or_else(|poisoned| {
+            let mut cache = poisoned.into_inner();
+            self.drop_decisions(&mut cache);
+            self.cache.clear_poison();
+            cache
+        })
+    }
+
+    /// Lookup an AVC entry in the cache. Returns the [`Outcome`] of
+    /// `requested` on hit.
     pub(crate) fn lookup(
         &self,
         ssid: &SecurityId,
         tsid: &SecurityId,
         tclass: SecurityClass,
         requested: AccessVector,
-    ) -> Option<(AvDecision, bool, AccessVector, bool)> {
+    ) -> Option<Outcome> {
         self.cache_stats.count(|s| &s.entry_lookups);
         let key = AvcKey::new(ssid, tsid, tclass);
 
@@ -1014,9 +1019,8 @@ impl AvcTable {
                 if avd.decided & requested != requested {
                     return None;
                 }
-                let (allowed, denied, permissive) =
-                    avd.clone().process_allowed(requested, enforcing);
-                (denied == 0 || !permissive).then(|| (avd.clone(), allowed, denied, permissive))
+                let outcome = avd.clone().decide(requested, enforcing);
+                (outcome.denied == 0 || !outcome.permissive).then_some(outcome)
             })
             .ok()
             .flatten();
@@ -1025,7 +1029,7 @@ impl AvcTable {
             return local;
         }
 
-        let mut cache = self.cache.lock().ok()?;
+        let mut cache = self.cache();
         let generation = self.generation.load(Ordering::Acquire);
         // Under the lock, so that no OR below follows a switch to
         // enforcing that has already dropped the cache.
@@ -1035,16 +1039,9 @@ impl AvcTable {
             // Check if the requested permissions are already decided
             if (entry.avd.decided & requested) == requested {
                 self.cache_stats.count(|s| &s.entry_hits);
-                // Snapshot the decision before `process_allowed` may OR
-                // in the requested bits (permissive case). libselinux
-                // copies `avd` to the caller *before* that mutation
-                // (avc.c: memcpy then `ae->avd.allowed |= requested`),
-                // so the returned `allowed` reflects true policy, while
-                // the cached node still absorbs the permissive grant.
-                let avd = entry.avd.clone();
-                let (allowed, denied, permissive) = entry.avd.process_allowed(requested, enforcing);
+                let outcome = entry.avd.decide(requested, enforcing);
                 keep_local(self.id, generation, key, &entry.avd);
-                return Some((avd, allowed, denied, permissive));
+                return Some(outcome);
             }
         }
 
@@ -1053,8 +1050,8 @@ impl AvcTable {
         None
     }
 
-    /// Insert an AVC entry into the cache. Returns the same tuple as
-    /// `lookup` so the caller can dispatch Grant/Deny events without
+    /// Insert an AVC entry into the cache. Returns the same [`Outcome`]
+    /// as `lookup` so the caller can dispatch Grant/Deny events without
     /// re-querying.
     pub(crate) fn insert(
         &self,
@@ -1063,9 +1060,9 @@ impl AvcTable {
         tclass: SecurityClass,
         requested: AccessVector,
         mut ae: AvcEntry,
-    ) -> Result<(AvDecision, bool, AccessVector, bool)> {
+    ) -> Result<Outcome> {
         // Check if the sequence number is outdated
-        let mut cache = self.cache.lock().map_err(|_| Error::lock_poisoned())?;
+        let mut cache = self.cache();
         // Read under the lock, as in `lookup`.
         let enforcing = self.enforcing();
 
@@ -1081,11 +1078,7 @@ impl AvcTable {
             });
         }
 
-        // Copy the decision out before `process_allowed` may OR the
-        // requested bits into the to-be-cached node (permissive case),
-        // matching libselinux's "memcpy to caller, then mutate cache".
-        let avd = ae.avd.clone();
-        let (allowed, denied, permissive) = ae.avd.process_allowed(requested, enforcing);
+        let outcome = ae.avd.decide(requested, enforcing);
 
         let key = AvcKey::new(ssid, tsid, tclass);
 
@@ -1096,13 +1089,8 @@ impl AvcTable {
             &ae.avd,
         );
         cache.entries.push(key, ae);
-        // `entries` is a bounded LRU: a push past capacity evicts an entry
-        // and a duplicate key replaces in place. Track the live count from
-        // the cache itself rather than a monotonic counter that would drift
-        // above the real size after the first eviction.
-        cache.active_nodes = cache.entries.len() as u32;
 
-        Ok((avd, allowed, denied, permissive))
+        Ok(outcome)
     }
 
     /// Drop every cached decision, here and in every thread's copy.
@@ -1110,19 +1098,17 @@ impl AvcTable {
     /// generation under the lock sees the emptied cache with it.
     fn drop_decisions(&self, cache: &mut AvcCache) {
         cache.entries.clear();
-        cache.active_nodes = 0;
         self.generation.fetch_add(1, Ordering::Release);
     }
 
     /// The entry for `key`: its saved create SID, and its decision's
     /// seqno. `None` when the key has no entry. Marks the entry used, as
     /// libselinux's `avc_lookup` does.
-    fn create_entry(&self, key: AvcKey) -> Result<Option<(Option<SecurityId>, u32)>> {
-        let mut cache = self.cache.lock().map_err(|_| Error::lock_poisoned())?;
-        Ok(cache
+    fn create_entry(&self, key: AvcKey) -> Option<(Option<SecurityId>, u32)> {
+        self.cache()
             .entries
             .get(&key)
-            .map(|e| (e.create_sid.clone(), e.avd.seqno)))
+            .map(|e| (e.create_sid.clone(), e.avd.seqno))
     }
 
     /// Save `sid` as the create SID of `key`'s entry, if the entry is
@@ -1130,21 +1116,18 @@ impl AvcTable {
     /// is not older than the latest policy load: a load in between
     /// would leave the old policy's answer in the new cache. libselinux
     /// saves it in any case.
-    fn save_create_sid(&self, key: AvcKey, sid: &SecurityId, seqno: u32) -> Result<()> {
-        let mut cache = self.cache.lock().map_err(|_| Error::lock_poisoned())?;
+    fn save_create_sid(&self, key: AvcKey, sid: &SecurityId, seqno: u32) {
+        let mut cache = self.cache();
         if seqno < cache.latest_notif {
-            return Ok(());
+            return;
         }
         if let Some(entry) = cache.entries.peek_mut(&key) {
             entry.create_sid = Some(sid.clone());
         }
-        Ok(())
     }
 
     fn clear(&self) {
-        if let Ok(mut cache) = self.cache.lock() {
-            self.drop_decisions(&mut cache);
-        }
+        self.drop_decisions(&mut self.cache());
     }
 
     /// Whether decisions are taken as enforcing: the mode, over the
@@ -1164,27 +1147,27 @@ impl AvcTable {
     /// denial ORed its bits into the cached node, which would stay
     /// allowed otherwise. Lookups take the value under the same lock
     /// before they OR, so none ORs after the drop with the old value.
-    fn change_enforcing<T>(&self, change: impl FnOnce(&Self) -> T) -> Result<T> {
-        let mut cache = self.cache.lock().map_err(|_| Error::lock_poisoned())?;
+    fn change_enforcing<T>(&self, change: impl FnOnce(&Self) -> T) -> T {
+        let mut cache = self.cache();
         let before = self.enforcing();
         let out = change(self);
         if !before && self.enforcing() {
             self.drop_decisions(&mut cache);
             self.cache_stats.reset();
         }
-        Ok(out)
+        out
     }
 
     /// Record the kernel's enforcing mode. `false` when it is the value
     /// already recorded: the page changed for a policy load, or the mode
     /// changed and changed back between two reads.
-    pub(crate) fn set_kernel_enforcing(&self, enforcing: bool) -> Result<bool> {
+    pub(crate) fn set_kernel_enforcing(&self, enforcing: bool) -> bool {
         self.change_enforcing(|t| {
             t.kernel_enforcing.swap(enforcing, Ordering::Relaxed) != enforcing
         })
     }
 
-    pub(crate) fn set_mode(&self, mode: AvcMode) -> Result<()> {
+    pub(crate) fn set_mode(&self, mode: AvcMode) {
         self.change_enforcing(|t| t.mode.store(mode as u8, Ordering::Relaxed))
     }
 
@@ -1193,14 +1176,14 @@ impl AvcTable {
     }
 
     fn reset(&self) {
-        if let Ok(mut cache) = self.cache.lock() {
-            self.drop_decisions(&mut cache);
-            cache.latest_notif = 0;
-        }
+        let mut cache = self.cache();
+        self.drop_decisions(&mut cache);
+        cache.latest_notif = 0;
+        drop(cache);
         self.cache_stats.reset();
     }
 
-    pub(crate) fn context_to_sid(&self, context: &SecurityContext) -> Result<SecurityId> {
+    pub(crate) fn context_to_sid(&self, context: &SecurityContext) -> SecurityId {
         let raw = context.raw();
         let local = LOCAL_AVC
             .try_with(|local| {
@@ -1211,13 +1194,10 @@ impl AvcTable {
             .ok()
             .flatten();
         if let Some(sid) = local {
-            return Ok(sid);
+            return sid;
         }
 
-        let shared = {
-            let mut sidtab = self.sidtab.lock().map_err(|_| Error::lock_poisoned())?;
-            sidtab.get_or_insert(context.raw_arc()).id
-        };
+        let shared = lock(&self.sidtab).get_or_insert(context.raw_arc()).id;
         // This thread's own allocation of the string, so that clones of
         // the SID it hands out never touch another thread's refcount.
         let sid = SecurityId {
@@ -1231,21 +1211,17 @@ impl AvcTable {
             }
             local.sids.insert(Arc::clone(&sid.context), sid.clone());
         });
-        Ok(sid)
+        sid
     }
 
-    fn ss_reset(&self, seqno: u32) -> Result<()> {
+    fn ss_reset(&self, seqno: u32) {
         // Clear the cache and update latest_notif
-        let mut cache = self.cache.lock().map_err(|_| Error::lock_poisoned())?;
-
+        let mut cache = self.cache();
         if seqno > cache.latest_notif {
             cache.latest_notif = seqno;
         }
         self.drop_decisions(&mut cache);
-
         self.cache_stats.reset();
-
-        Ok(())
     }
 }
 
@@ -1259,10 +1235,6 @@ fn keep_local(owner: u64, generation: u64, key: AvcKey, avd: &AvDecision) {
 }
 
 impl Avc {
-    pub(crate) fn enforcing(&self) -> bool {
-        self.table.enforcing()
-    }
-
     /// The kernel's enforcing mode as the AVC last saw it, whatever
     /// its [`mode`](Self::mode).
     #[cfg(test)]
@@ -1275,7 +1247,7 @@ impl Avc {
     /// mode as last seen. [`Selinux::is_enforcing`] and
     /// [`Status::is_enforcing`] read the kernel's mode itself.
     pub fn is_enforcing(&self) -> bool {
-        self.enforcing()
+        self.table.enforcing()
     }
 
     /// The mode set with [`set_mode`](Self::set_mode); [`AvcMode::Kernel`]
@@ -1302,7 +1274,7 @@ impl Avc {
     /// every later status page change, and its `selinux_check_access`
     /// clears the option the first time it is called; here the mode
     /// stays until it is set again.
-    pub fn set_mode(&self, mode: AvcMode) -> Result<()> {
+    pub fn set_mode(&self, mode: AvcMode) {
         self.table.set_mode(mode)
     }
 
@@ -1355,14 +1327,10 @@ impl Avc {
     /// dispatch for what changed. Runs inside [`SyncGate`].
     fn commit_kernel_state(&self, snap: Snapshot) -> [Option<AvcEvent>; 2] {
         let kernel = &self.kernel;
-        let set_enforcing = match self.table.set_kernel_enforcing(snap.enforcing) {
-            Ok(true) => Some(AvcEvent::SetEnforcing(snap.enforcing)),
-            Ok(false) => None,
-            Err(e) => {
-                log::error!("Failed to set enforcing mode: {}", e);
-                None
-            }
-        };
+        let set_enforcing = self
+            .table
+            .set_kernel_enforcing(snap.enforcing)
+            .then_some(AvcEvent::SetEnforcing(snap.enforcing));
         let prev = kernel
             .applied_policyload
             .swap(snap.policyload, Ordering::SeqCst);
@@ -1371,19 +1339,13 @@ impl Avc {
         // the seqno of `compute_av_flags_raw` (also the counter).
         // Passing the sequence would put `latest_notif` ahead of every
         // later `avd.seqno` and reject each `Avc::insert` as outdated.
-        let policy_load = match (prev != snap.policyload).then(|| self.ss_reset(snap.policyload)) {
-            None => None,
-            Some(Ok(())) => {
-                crate::stringrep::flush_class_cache();
-                crate::stringrep::refresh_mapping();
-                crate::policy_files::invalidate_caches();
-                Some(AvcEvent::PolicyLoad(snap.policyload))
-            }
-            Some(Err(e)) => {
-                log::error!("Failed to process policy load: {}", e);
-                None
-            }
-        };
+        let policy_load = (prev != snap.policyload).then(|| {
+            self.ss_reset(snap.policyload);
+            crate::stringrep::flush_class_cache();
+            crate::stringrep::refresh_mapping();
+            crate::policy_files::invalidate_caches();
+            AvcEvent::PolicyLoad(snap.policyload)
+        });
         kernel.applied_seqno.store(snap.seqno, Ordering::SeqCst);
         [set_enforcing, policy_load]
     }
@@ -1432,8 +1394,8 @@ impl Avc {
         // Audit before the success/failure branch, so a permissive
         // denial (allowed, with bits denied) is still reported.
         self.audit(&check, audit);
-        if check.allowed {
-            Ok(check.decision)
+        if check.outcome.allowed {
+            Ok(check.outcome.decision)
         } else {
             Err(Error::PermissionDenied {
                 ssid: ssid.clone(),
@@ -1474,10 +1436,10 @@ impl Avc {
         // this function also incremented them here, which produced
         // double-counted lookups and a spurious miss on every hit —
         // breaking the `hits + misses == lookups` invariant.
-        let (avd, allowed, denied, permissive) = match self.lookup(ssid, tsid, tclass, requested) {
-            Some(decision) => decision,
+        let outcome = match self.table.lookup(ssid, tsid, tclass, requested) {
+            Some(outcome) => outcome,
             None => {
-                let selinux = Selinux::as_self().map_err(|_| Error::SelinuxNotEnabled)?;
+                let selinux = Selinux::enabled()?;
 
                 // Bound the recompute retries so a host under constant
                 // policy churn cannot spin forever; the final attempt
@@ -1497,30 +1459,29 @@ impl Avc {
                         // enforcing, libselinux (avc.c) treats this as
                         // "allowed" rather than surfacing an error.
                         Err(e)
-                            if !self.enforcing() && e.errno() == Some(rustix::io::Errno::INVAL) =>
+                            if !self.is_enforcing()
+                                && e.errno() == Some(rustix::io::Errno::INVAL) =>
                         {
-                            let avd = AvDecision {
+                            let mut avd = AvDecision {
                                 allowed: 0,
                                 decided: 0,
                                 auditallow: 0,
-                                auditdeny: ACCESS_VECTOR_ALL,
+                                auditdeny: AccessVector::MAX,
                                 seqno: 0,
                                 flags: SELINUX_AVD_FLAGS_PERMISSIVE,
                             };
                             // Return the decision before the
                             // permissive grant is folded in, as
                             // `lookup` and `insert` do.
-                            let (allowed, denied, permissive) =
-                                avd.clone().process_allowed(requested, self.enforcing());
-                            break (avd, allowed, denied, permissive);
+                            break avd.decide(requested, self.is_enforcing());
                         }
                         Err(e) => return Err(e),
                     };
 
                     let entry = AvcEntry::new(avd);
 
-                    match self.insert(ssid, tsid, tclass, requested, entry) {
-                        Ok(decision) => break decision,
+                    match self.table.insert(ssid, tsid, tclass, requested, entry) {
+                        Ok(outcome) => break outcome,
                         // A policy reload landed between the lock-free
                         // compute and the insert (we deliberately drop
                         // the cache lock across the selinuxfs round-trip
@@ -1540,10 +1501,7 @@ impl Avc {
             tsid,
             tclass,
             requested,
-            decision: avd,
-            allowed,
-            denied,
-            permissive,
+            outcome,
         })
     }
 
@@ -1557,16 +1515,7 @@ impl Avc {
     /// Each call reports again, so auditing the same check twice logs
     /// two lines.
     pub fn audit(&self, check: &AvcCheck<'_>, audit: Option<&dyn std::fmt::Display>) {
-        let Some(event) = audit_event(
-            &check.decision,
-            check.ssid,
-            check.tsid,
-            check.tclass,
-            check.requested,
-            check.denied,
-            check.permissive,
-            audit,
-        ) else {
+        let Some(event) = audit_event(check, audit) else {
             return;
         };
         if log::log_enabled!(event.log_level()) {
@@ -1609,11 +1558,9 @@ mod tests {
         };
         let hits = Arc::new(AtomicU32::new(0));
         let h = hits.clone();
-        let handle = avc
-            .add_callback(move |_| {
-                h.fetch_add(1, Ordering::Relaxed);
-            })
-            .expect("add_callback");
+        let handle = avc.add_callback(move |_| {
+            h.fetch_add(1, Ordering::Relaxed);
+        });
 
         avc.dispatch(AvcEvent::Reset);
         avc.dispatch(AvcEvent::SetEnforcing(true));
@@ -1657,17 +1604,23 @@ mod tests {
         enforcing: bool,
         data: Option<&dyn std::fmt::Display>,
     ) -> Option<AvcEvent> {
-        let (_, denied, permissive) = avd.clone().process_allowed(requested, enforcing);
-        audit_event(
-            avd,
-            &sid(1, "s"),
-            &sid(2, "t"),
-            SecurityClass::new(0xfff0),
+        audit_outcome(avd.clone().decide(requested, enforcing), requested, data)
+    }
+
+    fn audit_outcome(
+        outcome: Outcome,
+        requested: AccessVector,
+        data: Option<&dyn std::fmt::Display>,
+    ) -> Option<AvcEvent> {
+        let (s, t) = (sid(1, "s"), sid(2, "t"));
+        let check = AvcCheck {
+            ssid: &s,
+            tsid: &t,
+            tclass: SecurityClass::new(0xfff0),
             requested,
-            denied,
-            permissive,
-            data,
-        )
+            outcome,
+        };
+        audit_event(&check, data)
     }
 
     /// Counts how often it is rendered.
@@ -1684,11 +1637,11 @@ mod tests {
     fn audit_data_is_rendered_only_when_audited() {
         let data = CountingData(std::cell::Cell::new(0));
         // Allowed without auditallow, and a dontaudit denial: nothing.
-        assert!(audit_with(&decision(0b1, 0, ACCESS_VECTOR_ALL), 0b1, true, Some(&data)).is_none());
+        assert!(audit_with(&decision(0b1, 0, AccessVector::MAX), 0b1, true, Some(&data)).is_none());
         assert!(audit_with(&decision(0, 0, !0b1), 0b1, true, Some(&data)).is_none());
         assert_eq!(data.0.get(), 0);
 
-        match audit_with(&decision(0, 0, ACCESS_VECTOR_ALL), 0b1, true, Some(&data)) {
+        match audit_with(&decision(0, 0, AccessVector::MAX), 0b1, true, Some(&data)) {
             Some(AvcEvent::Deny { access, .. }) => {
                 assert_eq!(access.audit_data.as_deref(), Some("pid=7 comm=\"x\""));
             }
@@ -1696,7 +1649,7 @@ mod tests {
         }
         assert_eq!(data.0.get(), 1);
 
-        match audit(&decision(0, 0, ACCESS_VECTOR_ALL), 0b1, true) {
+        match audit(&decision(0, 0, AccessVector::MAX), 0b1, true) {
             Some(AvcEvent::Deny { access, .. }) => assert_eq!(access.audit_data, None),
             other => panic!("expected Deny, got {other:?}"),
         }
@@ -1707,7 +1660,7 @@ mod tests {
     #[test]
     fn display_puts_audit_data_after_for() {
         let data = "pid=7 comm=\"x\"";
-        let event = audit_with(&decision(0, 0, ACCESS_VECTOR_ALL), 0b1, true, Some(&data)).unwrap();
+        let event = audit_with(&decision(0, 0, AccessVector::MAX), 0b1, true, Some(&data)).unwrap();
         assert_eq!(
             event.to_string(),
             "avc:  denied  { 0x1 } for pid=7 comm=\"x\" scontext=s tcontext=t tclass=65520 \
@@ -1727,7 +1680,7 @@ mod tests {
     ) -> AvDecision {
         let mut avd = AvDecision::new(0);
         avd.allowed = allowed;
-        avd.decided = ACCESS_VECTOR_ALL;
+        avd.decided = AccessVector::MAX;
         avd.auditallow = auditallow;
         avd.auditdeny = auditdeny;
         avd
@@ -1735,8 +1688,8 @@ mod tests {
 
     #[test]
     fn grants_audit_only_auditallow_bits() {
-        assert!(audit(&decision(0b11, 0, ACCESS_VECTOR_ALL), 0b11, true).is_none());
-        match audit(&decision(0b11, 0b10, ACCESS_VECTOR_ALL), 0b11, true) {
+        assert!(audit(&decision(0b11, 0, AccessVector::MAX), 0b11, true).is_none());
+        match audit(&decision(0b11, 0b10, AccessVector::MAX), 0b11, true) {
             Some(AvcEvent::Grant(a)) => assert_eq!(a.audited, 0b10),
             other => panic!("expected Grant, got {other:?}"),
         }
@@ -1765,7 +1718,7 @@ mod tests {
 
     #[test]
     fn empty_request_is_not_audited() {
-        let avd = decision(0, ACCESS_VECTOR_ALL, ACCESS_VECTOR_ALL);
+        let avd = decision(0, AccessVector::MAX, AccessVector::MAX);
         assert!(audit(&avd, 0, true).is_none());
         assert!(audit(&avd, 0, false).is_none());
     }
@@ -1774,20 +1727,10 @@ mod tests {
     /// holds the grant, so a repeat is not (libselinux behaves alike).
     #[test]
     fn permissive_denial_is_audited_once() {
-        let mut cached = decision(0, 0, ACCESS_VECTOR_ALL);
-        let snapshot = cached.clone();
-        let (allowed, denied, permissive) = cached.process_allowed(0b1, false);
-        assert!(allowed && permissive);
-        let first = audit_event(
-            &snapshot,
-            &sid(1, "s"),
-            &sid(2, "t"),
-            SecurityClass::new(0xfff0),
-            0b1,
-            denied,
-            permissive,
-            None,
-        );
+        let mut cached = decision(0, 0, AccessVector::MAX);
+        let outcome = cached.decide(0b1, false);
+        assert!(outcome.allowed && outcome.permissive);
+        let first = audit_outcome(outcome, 0b1, None);
         assert!(matches!(
             first,
             Some(AvcEvent::Deny {
@@ -1800,7 +1743,7 @@ mod tests {
 
     #[test]
     fn display_matches_libselinux_layout() {
-        let event = audit(&decision(0, 0, ACCESS_VECTOR_ALL), 0b101, true).unwrap();
+        let event = audit(&decision(0, 0, AccessVector::MAX), 0b101, true).unwrap();
         assert_eq!(
             event.to_string(),
             "avc:  denied  { 0x5 } for  scontext=s tcontext=t tclass=65520 permissive=0"
@@ -1886,7 +1829,8 @@ mod tests {
         avd.allowed = 0b1111;
         avd.decided = 0b1111;
         let entry = AvcEntry::new(avd);
-        avc.insert(&ssid, &tsid, tclass, requested, entry)
+        avc.table
+            .insert(&ssid, &tsid, tclass, requested, entry)
             .expect("seed cache entry");
 
         let before = avc.stats();
@@ -1924,20 +1868,19 @@ mod tests {
         avd.allowed = 0b01;
         avd.decided = 0b11;
         // Requesting the granted bit folds nothing in, enforcing or not.
-        avc.insert(&ssid, &tsid, tclass, 0b01, AvcEntry::new(avd))
+        avc.table
+            .insert(&ssid, &tsid, tclass, 0b01, AvcEntry::new(avd))
             .expect("seed cache entry");
 
         let events = Arc::new(AtomicU32::new(0));
         let seen = events.clone();
-        let handle = avc
-            .add_callback(move |e| {
-                if matches!(e, AvcEvent::Deny { .. }) {
-                    seen.fetch_add(1, Ordering::Relaxed);
-                }
-            })
-            .unwrap();
+        let handle = avc.add_callback(move |e| {
+            if matches!(e, AvcEvent::Deny { .. }) {
+                seen.fetch_add(1, Ordering::Relaxed);
+            }
+        });
 
-        let enforcing = avc.enforcing();
+        let enforcing = avc.is_enforcing();
         let check = avc
             .has_perm_noaudit(&ssid, &tsid, tclass, 0b10)
             .expect("a denial is a decision");
@@ -1980,16 +1923,12 @@ mod tests {
         let b_hits = Arc::new(AtomicU32::new(0));
         let a = a_hits.clone();
         let b = b_hits.clone();
-        let h_a = avc
-            .add_callback(move |_| {
-                a.fetch_add(1, Ordering::Relaxed);
-            })
-            .unwrap();
-        let _h_b = avc
-            .add_callback(move |_| {
-                b.fetch_add(1, Ordering::Relaxed);
-            })
-            .unwrap();
+        let h_a = avc.add_callback(move |_| {
+            a.fetch_add(1, Ordering::Relaxed);
+        });
+        let _h_b = avc.add_callback(move |_| {
+            b.fetch_add(1, Ordering::Relaxed);
+        });
 
         avc.dispatch(AvcEvent::Reset);
         assert_eq!(a_hits.load(Ordering::Relaxed), 1);
@@ -2014,7 +1953,7 @@ mod tests {
             allowed,
             decided,
             auditallow: 0,
-            auditdeny: ACCESS_VECTOR_ALL,
+            auditdeny: AccessVector::MAX,
             seqno: 0,
             flags,
         })
@@ -2025,16 +1964,16 @@ mod tests {
     #[test]
     fn local_sids_match_the_shared_table() {
         let table = Arc::new(AvcTable::default());
-        let a = table.context_to_sid(&ctx("u:r:a:s0")).unwrap();
-        let again = table.context_to_sid(&ctx("u:r:a:s0")).unwrap();
-        let b = table.context_to_sid(&ctx("u:r:b:s0")).unwrap();
+        let a = table.context_to_sid(&ctx("u:r:a:s0"));
+        let again = table.context_to_sid(&ctx("u:r:a:s0"));
+        let b = table.context_to_sid(&ctx("u:r:b:s0"));
         assert_eq!(a, again);
         assert_ne!(a.id(), b.id());
         let t = Arc::clone(&table);
         let (a2, b2) = std::thread::spawn(move || {
             (
-                t.context_to_sid(&ctx("u:r:a:s0")).unwrap(),
-                t.context_to_sid(&ctx("u:r:b:s0")).unwrap(),
+                t.context_to_sid(&ctx("u:r:a:s0")),
+                t.context_to_sid(&ctx("u:r:b:s0")),
             )
         })
         .join()
@@ -2045,12 +1984,12 @@ mod tests {
     #[test]
     fn reset_and_policy_load_drop_local_decisions() {
         let table = AvcTable::default();
-        let s = table.context_to_sid(&ctx("u:r:a:s0")).unwrap();
-        let t = table.context_to_sid(&ctx("u:r:b:s0")).unwrap();
+        let s = table.context_to_sid(&ctx("u:r:a:s0"));
+        let t = table.context_to_sid(&ctx("u:r:b:s0"));
         for drop_all in [
             (|t: &AvcTable| t.clear()) as fn(&AvcTable),
             |t| t.reset(),
-            |t| t.ss_reset(1).unwrap(),
+            |t| t.ss_reset(1),
         ] {
             table.insert(&s, &t, CLASS, 1, entry(1, 1, 0)).unwrap();
             assert!(table.lookup(&s, &t, CLASS, 1).is_some());
@@ -2063,11 +2002,11 @@ mod tests {
     fn tables_do_not_share_local_decisions() {
         let one = AvcTable::default();
         let two = AvcTable::default();
-        let s = one.context_to_sid(&ctx("u:r:a:s0")).unwrap();
-        let t = one.context_to_sid(&ctx("u:r:b:s0")).unwrap();
+        let s = one.context_to_sid(&ctx("u:r:a:s0"));
+        let t = one.context_to_sid(&ctx("u:r:b:s0"));
         // The same SID numbers in the second table.
-        assert_eq!(two.context_to_sid(&ctx("u:r:a:s0")).unwrap().id(), s.id());
-        assert_eq!(two.context_to_sid(&ctx("u:r:b:s0")).unwrap().id(), t.id());
+        assert_eq!(two.context_to_sid(&ctx("u:r:a:s0")).id(), s.id());
+        assert_eq!(two.context_to_sid(&ctx("u:r:b:s0")).id(), t.id());
         one.insert(&s, &t, CLASS, 1, entry(1, 1, 0)).unwrap();
         assert!(two.lookup(&s, &t, CLASS, 1).is_none());
         assert!(one.lookup(&s, &t, CLASS, 1).is_some());
@@ -2079,8 +2018,8 @@ mod tests {
     #[test]
     fn permissive_denials_are_reported_once_across_threads() {
         let table = Arc::new(AvcTable::default());
-        let s = table.context_to_sid(&ctx("u:r:a:s0")).unwrap();
-        let t = table.context_to_sid(&ctx("u:r:b:s0")).unwrap();
+        let s = table.context_to_sid(&ctx("u:r:a:s0"));
+        let t = table.context_to_sid(&ctx("u:r:b:s0"));
         table
             .insert(
                 &s,
@@ -2093,7 +2032,12 @@ mod tests {
 
         // This thread: bit 0 denied, let through, ORed in; its copy now
         // allows bit 0 only.
-        let (_, allowed, denied, permissive) = table.lookup(&s, &t, CLASS, 0b01).unwrap();
+        let Outcome {
+            allowed,
+            denied,
+            permissive,
+            ..
+        } = table.lookup(&s, &t, CLASS, 0b01).unwrap();
         assert!(allowed && permissive);
         assert_eq!(denied, 0b01);
 
@@ -2102,14 +2046,18 @@ mod tests {
         let other = std::thread::spawn(move || t2.lookup(&s2, &tt2, CLASS, 0b10).unwrap())
             .join()
             .unwrap();
-        assert_eq!(other.2, 0b10);
+        assert_eq!(other.denied, 0b10);
 
         // Back here, bit 1 is already allowed in the shared node.
-        let (_, allowed, denied, permissive) = table.lookup(&s, &t, CLASS, 0b10).unwrap();
+        let Outcome {
+            allowed,
+            denied,
+            permissive,
+            ..
+        } = table.lookup(&s, &t, CLASS, 0b10).unwrap();
         assert!(allowed);
         assert_eq!((denied, permissive), (0, false));
-        let (_, _, denied, _) = table.lookup(&s, &t, CLASS, 0b01).unwrap();
-        assert_eq!(denied, 0);
+        assert_eq!(table.lookup(&s, &t, CLASS, 0b01).unwrap().denied, 0);
     }
 
     #[test]
@@ -2130,32 +2078,31 @@ mod tests {
     #[test]
     fn switching_to_enforcing_drops_permissive_grants() {
         let table = AvcTable::default();
-        let s = table.context_to_sid(&ctx("u:r:a:s0")).unwrap();
-        let t = table.context_to_sid(&ctx("u:r:b:s0")).unwrap();
+        let s = table.context_to_sid(&ctx("u:r:a:s0"));
+        let t = table.context_to_sid(&ctx("u:r:b:s0"));
         let denied = || entry(0, 0b1, 0);
 
-        table.set_mode(AvcMode::Permissive).unwrap();
-        let (_, allowed, bits, permissive) = table.insert(&s, &t, CLASS, 1, denied()).unwrap();
-        assert!(allowed && permissive);
-        assert_eq!(bits, 1);
+        table.set_mode(AvcMode::Permissive);
+        let first = table.insert(&s, &t, CLASS, 1, denied()).unwrap();
+        assert!(first.allowed && first.permissive);
+        assert_eq!(first.denied, 1);
         // The grant is in the cache now.
-        let (_, allowed, bits, _) = table.lookup(&s, &t, CLASS, 1).unwrap();
-        assert!(allowed);
-        assert_eq!(bits, 0);
+        let cached = table.lookup(&s, &t, CLASS, 1).unwrap();
+        assert!(cached.allowed);
+        assert_eq!(cached.denied, 0);
 
-        table.set_mode(AvcMode::Enforcing).unwrap();
+        table.set_mode(AvcMode::Enforcing);
         assert!(table.lookup(&s, &t, CLASS, 1).is_none());
-        let (_, allowed, bits, _) = table.insert(&s, &t, CLASS, 1, denied()).unwrap();
-        assert!(!allowed);
-        assert_eq!(bits, 1);
+        let enforced = table.insert(&s, &t, CLASS, 1, denied()).unwrap();
+        assert!(!enforced.allowed);
+        assert_eq!(enforced.denied, 1);
 
         // The kernel: permissive, then enforcing again.
-        table.set_mode(AvcMode::Kernel).unwrap();
-        assert!(table.set_kernel_enforcing(false).unwrap());
-        assert!(!table.set_kernel_enforcing(false).unwrap(), "a duplicate");
-        let (_, allowed, _, _) = table.lookup(&s, &t, CLASS, 1).unwrap();
-        assert!(allowed);
-        assert!(table.set_kernel_enforcing(true).unwrap());
+        table.set_mode(AvcMode::Kernel);
+        assert!(table.set_kernel_enforcing(false));
+        assert!(!table.set_kernel_enforcing(false), "a duplicate");
+        assert!(table.lookup(&s, &t, CLASS, 1).unwrap().allowed);
+        assert!(table.set_kernel_enforcing(true));
         assert!(table.lookup(&s, &t, CLASS, 1).is_none());
     }
 
@@ -2164,19 +2111,21 @@ mod tests {
     #[test]
     fn a_fixed_mode_ignores_kernel_changes() {
         let table = AvcTable::default();
-        let s = table.context_to_sid(&ctx("u:r:a:s0")).unwrap();
-        let t = table.context_to_sid(&ctx("u:r:b:s0")).unwrap();
-        table.set_mode(AvcMode::Enforcing).unwrap();
+        let s = table.context_to_sid(&ctx("u:r:a:s0"));
+        let t = table.context_to_sid(&ctx("u:r:b:s0"));
+        table.set_mode(AvcMode::Enforcing);
         table.insert(&s, &t, CLASS, 1, entry(0, 0b1, 0)).unwrap();
 
-        assert!(table.set_kernel_enforcing(false).unwrap());
+        assert!(table.set_kernel_enforcing(false));
         assert!(table.enforcing());
-        assert!(table.set_kernel_enforcing(true).unwrap());
-        let (_, allowed, _, _) = table.lookup(&s, &t, CLASS, 1).unwrap();
-        assert!(!allowed, "still cached, still denied");
+        assert!(table.set_kernel_enforcing(true));
+        assert!(
+            !table.lookup(&s, &t, CLASS, 1).unwrap().allowed,
+            "still cached, still denied"
+        );
 
         // Enforcing to permissive keeps the cached decision.
-        table.set_mode(AvcMode::Permissive).unwrap();
+        table.set_mode(AvcMode::Permissive);
         assert!(table.lookup(&s, &t, CLASS, 1).is_some());
         assert_eq!(table.mode(), AvcMode::Permissive);
     }
@@ -2200,20 +2149,19 @@ mod tests {
         let seed = || {
             let mut avd = AvDecision::new(0);
             avd.decided = 0b1;
-            avc.insert(&ssid, &tsid, tclass, 0, AvcEntry::new(avd))
+            avc.table
+                .insert(&ssid, &tsid, tclass, 0, AvcEntry::new(avd))
                 .expect("seed cache entry");
         };
         let permissive = Arc::new(Mutex::new(Vec::new()));
         let seen = Arc::clone(&permissive);
-        let handle = avc
-            .add_callback(move |e| {
-                if let AvcEvent::Deny { permissive, .. } = e {
-                    seen.lock().unwrap().push(*permissive);
-                }
-            })
-            .unwrap();
+        let handle = avc.add_callback(move |e| {
+            if let AvcEvent::Deny { permissive, .. } = e {
+                seen.lock().unwrap().push(*permissive);
+            }
+        });
 
-        avc.set_mode(AvcMode::Permissive).unwrap();
+        avc.set_mode(AvcMode::Permissive);
         assert_eq!(avc.mode(), AvcMode::Permissive);
         assert!(!avc.is_enforcing());
         seed();
@@ -2221,7 +2169,7 @@ mod tests {
             .expect("let through as permissive");
         assert_eq!(*permissive.lock().unwrap(), [true]);
 
-        avc.set_mode(AvcMode::Enforcing).unwrap();
+        avc.set_mode(AvcMode::Enforcing);
         assert!(avc.is_enforcing());
         seed();
         assert!(matches!(
@@ -2230,9 +2178,40 @@ mod tests {
         ));
         assert_eq!(*permissive.lock().unwrap(), [true, false]);
 
-        avc.set_mode(AvcMode::Kernel).unwrap();
+        avc.set_mode(AvcMode::Kernel);
         assert_eq!(avc.is_enforcing(), avc.kernel_enforcing());
         avc.remove_callback(handle);
+    }
+
+    /// A thread that panics holding the cache lock leaves the cache
+    /// emptied and usable, not failing: the next lock takes the data,
+    /// drops every entry and clears the poisoning.
+    #[test]
+    fn a_poisoned_cache_is_emptied_and_used() {
+        let table = Arc::new(AvcTable::default());
+        let s = table.context_to_sid(&ctx("u:r:a:s0"));
+        let t = table.context_to_sid(&ctx("u:r:b:s0"));
+        table
+            .insert(&s, &t, CLASS, 0b1, entry(0b1, 0b1, 0))
+            .unwrap();
+        let key = AvcKey::new(&s, &t, CLASS);
+        assert!(table.create_entry(key).is_some());
+
+        let holder = Arc::clone(&table);
+        let panicked = std::thread::spawn(move || {
+            let _cache = holder.cache.lock().unwrap();
+            panic!("poison the cache");
+        })
+        .join();
+        assert!(panicked.is_err());
+        assert!(table.cache.is_poisoned());
+
+        assert!(table.create_entry(key).is_none(), "entries dropped");
+        assert!(!table.cache.is_poisoned(), "poisoning cleared");
+        table
+            .insert(&s, &t, CLASS, 0b1, entry(0b1, 0b1, 0))
+            .unwrap();
+        assert!(table.create_entry(key).is_some(), "used again");
     }
 
     /// A saved create SID lives as long as its entry: it is kept until
@@ -2241,40 +2220,34 @@ mod tests {
     #[test]
     fn create_sids_go_with_their_entry() {
         let table = AvcTable::default();
-        let s = table.context_to_sid(&ctx("u:r:a:s0")).unwrap();
-        let t = table.context_to_sid(&ctx("u:r:b:s0")).unwrap();
-        let new = table.context_to_sid(&ctx("u:r:new:s0")).unwrap();
+        let s = table.context_to_sid(&ctx("u:r:a:s0"));
+        let t = table.context_to_sid(&ctx("u:r:b:s0"));
+        let new = table.context_to_sid(&ctx("u:r:new:s0"));
         let key = AvcKey::new(&s, &t, CLASS);
-        assert!(table.create_entry(key).unwrap().is_none());
+        assert!(table.create_entry(key).is_none());
 
         for drop_all in [
             (|t: &AvcTable| t.clear()) as fn(&AvcTable),
             |t| t.reset(),
-            |t| t.ss_reset(0).unwrap(),
+            |t| t.ss_reset(0),
         ] {
             table.insert(&s, &t, CLASS, 0, entry(0, 0, 0)).unwrap();
-            assert_eq!(table.create_entry(key).unwrap(), Some((None, 0)));
-            table.save_create_sid(key, &new, 0).unwrap();
-            assert_eq!(
-                table.create_entry(key).unwrap(),
-                Some((Some(new.clone()), 0))
-            );
+            assert_eq!(table.create_entry(key), Some((None, 0)));
+            table.save_create_sid(key, &new, 0);
+            assert_eq!(table.create_entry(key), Some((Some(new.clone()), 0)));
             drop_all(&table);
-            assert!(table.create_entry(key).unwrap().is_none());
+            assert!(table.create_entry(key).is_none());
         }
 
         // Computed under policy 0, after policy 1 was loaded.
-        table.ss_reset(1).unwrap();
+        table.ss_reset(1);
         let mut current = entry(0, 0, 0);
         current.avd.seqno = 1;
         table.insert(&s, &t, CLASS, 0, current).unwrap();
-        table.save_create_sid(key, &new, 0).unwrap();
-        assert_eq!(table.create_entry(key).unwrap(), Some((None, 1)));
-        table.save_create_sid(key, &new, 1).unwrap();
-        assert_eq!(
-            table.create_entry(key).unwrap(),
-            Some((Some(new.clone()), 1))
-        );
+        table.save_create_sid(key, &new, 0);
+        assert_eq!(table.create_entry(key), Some((None, 1)));
+        table.save_create_sid(key, &new, 1);
+        assert_eq!(table.create_entry(key), Some((Some(new.clone()), 1)));
 
         // Evicted with the entry.
         for n in 0..AVC_CACHE_SLOTS as u16 {
@@ -2284,7 +2257,7 @@ mod tests {
                 .insert(&s, &t, SecurityClass::new(1000 + n), 0, other)
                 .unwrap();
         }
-        assert!(table.create_entry(key).unwrap().is_none());
+        assert!(table.create_entry(key).is_none());
     }
 
     /// `compute_create` and `compute_member` on a detached [`Avc`] give
@@ -2303,15 +2276,15 @@ mod tests {
         let tcon =
             crate::xattr::SelinuxXattr::get_label(std::path::Path::new("/")).expect("label of /");
         let tclass = crate::string_to_security_class("file").expect("class file");
-        let ssid = avc.context_to_sid(&scon).unwrap();
-        let tsid = avc.context_to_sid(&tcon).unwrap();
+        let ssid = avc.context_to_sid(&scon);
+        let tsid = avc.context_to_sid(&tcon);
 
         let created = avc.compute_create(&ssid, &tsid, tclass).unwrap();
         let want = scon.compute_create(&tcon, tclass).unwrap();
         assert_eq!(created.context(), want.raw());
         let key = AvcKey::new(&ssid, &tsid, tclass);
         assert_eq!(
-            avc.table.create_entry(key).unwrap().map(|(sid, _)| sid),
+            avc.table.create_entry(key).map(|(sid, _)| sid),
             Some(Some(created.clone()))
         );
         assert_eq!(avc.compute_create(&ssid, &tsid, tclass).unwrap(), created);
@@ -2326,8 +2299,8 @@ mod tests {
     #[test]
     fn stats_add_up_across_threads() {
         let table = Arc::new(AvcTable::default());
-        let s = table.context_to_sid(&ctx("u:r:a:s0")).unwrap();
-        let t = table.context_to_sid(&ctx("u:r:b:s0")).unwrap();
+        let s = table.context_to_sid(&ctx("u:r:a:s0"));
+        let t = table.context_to_sid(&ctx("u:r:b:s0"));
         table.insert(&s, &t, CLASS, 1, entry(1, 1, 0)).unwrap();
         let workers: Vec<_> = (0..4)
             .map(|_| {

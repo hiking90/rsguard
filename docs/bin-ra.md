@@ -8,8 +8,16 @@ or v6) beyond holding the same specs.
 
 ## Why it exists
 
-libselinux's `file_contexts.bin` stores each regex as a PCRE2 blob,
-which only PCRE2 can use. A text or `.bin` load in rsguard keeps each
+A `file_contexts.bin` (v5 or v6) written by a libselinux built with
+PCRE2, its default, stores each regex as a pattern compiled and
+serialized by PCRE2 (`pcre2_serialize_encode`). Only the PCRE2 C
+library can load it, and only a build of the same version, pointer and
+`PCRE2_SIZE` width, and byte order; the file records the version and
+those three, and libselinux compiles the pattern text instead when
+they differ. No Rust regex crate reads that format (the `pcre2` crate
+binds the C library, which rsguard does not depend on), so rsguard
+skips each blob and reads the pattern text beside it. A text or `.bin`
+load in rsguard keeps each
 regex as its pattern and builds its DFA the first time a lookup reaches
 it (a validating load builds them all at load). An archive stores each
 regex's DFA already built, so the first lookup that reaches it checks
@@ -34,14 +42,14 @@ compiled; they are read as text.
 bytes to a program that builds images itself, provided the store holds
 exactly one text's specs, as `rsfcontext_compile` loads it
 (`LabelFileBuilder::build_from_bytes`). They fail for a store loaded
-from more than one file, with a subset, or with a dropped spec.
+from more than one file or with a dropped spec.
 
 ## How a load uses it
 
 For each input file, `LabelFile` first looks for `<path>.bin.ra`:
 
 1. No archive: the load goes on as without rsguard's format, with the
-   newest of `<path>`, `<path>.bin` and `<path>.rctx` (see
+   newer of `<path>` and `<path>.bin` (see
    [differences.md](differences.md#file_contexts-loading)).
 2. An archive that can be used: its specs are used for that input.
    `<path>` is read to check the stamp but not parsed, and `<path>.bin`
@@ -74,8 +82,7 @@ never checked against the stamp, so an image that ships `.bin` and an
 archive but no text keeps using the archive when only the `.bin` is
 updated.
 
-A subset (`LabelFileBuilder::subset`) keeps the same specs of an
-archive as of its text. A validating load
+A validating load
 (`LabelFileBuilder::validate_with`) checks the archive's contexts as it
 checks the text's, and a context it rejects fails the load, since the
 text it stands for would fail it too. The messages name the archive but
@@ -111,9 +118,11 @@ A lookup answers from the archive as from the text it was compiled from
 (`tests/bin_ra_roundtrip.rs` compares the two), and the archive keeps
 each spec's line number, so `security.sehash` digests and
 `LookupRecord::lineno` are the text's too. The digest of the loaded
-files (`LabelFile::digest`) covers the archive's bytes and lists the
+files (`LabelFile::digest`, when the load asks for it with
+`LabelFileBuilder::digest`) covers the archive's bytes and lists the
 archive's path, as libselinux's covers `file_contexts.bin`'s when it
-loads that.
+loads that. Without it the mapped archive is read only where lookups
+touch it.
 
 The byte layout is described in `src/fcontext_bin_ra.rs`. It is not a
 stable interface: any rsguard release may change it, together with the

@@ -611,20 +611,12 @@ fn rsguard_validating_open(path: &Path, base_only: bool) -> bool {
 /// Write `contents` as a lone `file_contexts` in a fresh directory, run
 /// both validating loads on it, and return `(rsguard_ok, libselinux_ok)`.
 fn validate_both(name: &str, contents: &[u8]) -> (bool, bool) {
-    let dir = std::env::temp_dir().join(format!(
-        "rsguard-diff-validate-{}-{}",
-        name,
-        std::process::id()
-    ));
-    std::fs::create_dir_all(&dir).expect("create temp dir");
-    let fc = dir.join("file_contexts");
-    std::fs::write(&fc, contents).expect("write fixture");
-    let result = (
+    let scratch = support::Scratch::new(&format!("validate-{name}"));
+    let fc = scratch.write("file_contexts", contents);
+    (
         rsguard_validating_open(&fc, true),
         libselinux_validating_open(&fc, true),
-    );
-    let _ = std::fs::remove_dir_all(&dir);
-    result
+    )
 }
 
 #[test]
@@ -898,14 +890,11 @@ fn check_access_audit_matches_libselinux() {
     let selinux = rsguard::Selinux::as_self().unwrap();
     let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let sink = seen.clone();
-    let handle = selinux
-        .avc()
-        .add_callback(move |event| {
-            if let rsguard::AvcEvent::Grant(_) | rsguard::AvcEvent::Deny { .. } = event {
-                sink.lock().unwrap().push(event.to_string());
-            }
-        })
-        .unwrap();
+    let handle = selinux.avc().add_callback(move |event| {
+        if let rsguard::AvcEvent::Grant(_) | rsguard::AvcEvent::Deny { .. } = event {
+            sink.lock().unwrap().push(event.to_string());
+        }
+    });
     let mut ours = Vec::new();
     for case in &AUDIT_CASES {
         let (source, target) = (parse(case.source).unwrap(), parse(case.target).unwrap());
@@ -1221,8 +1210,8 @@ fn compute_av_matches_libselinux() {
         );
         assert_eq!(ours_fields, theirs_fields, "{source} {class} {perm}");
 
-        let ssid = avc.context_to_sid(&scon).expect("source SID");
-        let tsid = avc.context_to_sid(&current).expect("target SID");
+        let ssid = avc.context_to_sid(&scon);
+        let tsid = avc.context_to_sid(&current);
         let check = avc
             .has_perm_noaudit(&ssid, &tsid, tclass, av)
             .expect("has_perm_noaudit");
@@ -2855,13 +2844,11 @@ fn listener_and_polls_follow_the_kernel_as_root() {
     assert_eq!(avc.mode(), rsguard::AvcMode::Kernel);
     let events = Arc::new(Mutex::new(Vec::new()));
     let seen = Arc::clone(&events);
-    let handle = avc
-        .add_callback(move |e| {
-            if matches!(e, AvcEvent::SetEnforcing(_) | AvcEvent::PolicyLoad(_)) {
-                seen.lock().unwrap().push(e.clone());
-            }
-        })
-        .unwrap();
+    let handle = avc.add_callback(move |e| {
+        if matches!(e, AvcEvent::SetEnforcing(_) | AvcEvent::PolicyLoad(_)) {
+            seen.lock().unwrap().push(e.clone());
+        }
+    });
     let last_set_enforcing = || {
         events.lock().unwrap().iter().rev().find_map(|e| match e {
             AvcEvent::SetEnforcing(on) => Some(*on),
@@ -3229,7 +3216,7 @@ fn avc_mode_overrides_a_permissive_kernel_as_root() {
     struct Restore<'a>(&'a rsguard::Selinux, bool);
     impl Drop for Restore<'_> {
         fn drop(&mut self) {
-            let _ = self.0.avc().set_mode(rsguard::AvcMode::Kernel);
+            self.0.avc().set_mode(rsguard::AvcMode::Kernel);
             self.0
                 .set_enforcing(self.1)
                 .expect("restore the enforcing mode");
@@ -3245,22 +3232,20 @@ fn avc_mode_overrides_a_permissive_kernel_as_root() {
 
     let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let seen = std::sync::Arc::clone(&events);
-    let handle = avc
-        .add_callback(move |e| {
-            if let rsguard::AvcEvent::SetEnforcing(on) = e {
-                seen.lock().unwrap().push(*on);
-            }
-        })
-        .unwrap();
+    let handle = avc.add_callback(move |e| {
+        if let rsguard::AvcEvent::SetEnforcing(on) = e {
+            seen.lock().unwrap().push(*on);
+        }
+    });
 
-    avc.set_mode(rsguard::AvcMode::Enforcing).unwrap();
+    avc.set_mode(rsguard::AvcMode::Enforcing);
     selinux.set_enforcing(false).expect("set_enforcing");
     assert!(!allowed(), "Enforcing on a permissive kernel");
     assert!(!allowed());
     assert!(avc.is_enforcing());
     assert_eq!(*events.lock().unwrap(), [false], "reported once");
 
-    avc.set_mode(rsguard::AvcMode::Kernel).unwrap();
+    avc.set_mode(rsguard::AvcMode::Kernel);
     assert!(allowed(), "the permissive kernel again");
     assert!(!avc.is_enforcing());
     avc.remove_callback(handle);
@@ -3481,6 +3466,96 @@ fn sehash_digests_interoperate_as_root() {
     assert_eq!(stats.digest_skipped_trees, 1, "{stats:?}");
     remove_all();
 
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// `restorecon_xattr -r` leaves out a directory on tmpfs but walks
+/// below it, and so does rsguard, which asks `fstatfs` once per device
+/// where libselinux asks for every directory: a disk directory
+/// bind-mounted below the tmpfs is listed again. Mounting and writing
+/// the xattr need root.
+#[test]
+fn sehash_scan_skips_tmpfs_directories_as_root() {
+    struct Unmount(std::path::PathBuf);
+    impl Drop for Unmount {
+        fn drop(&mut self) {
+            let _ = rustix::mount::unmount(&self.0, rustix::mount::UnmountFlags::DETACH);
+        }
+    }
+    const SEHASH: &str = "security.sehash";
+
+    if !rsguard::Selinux::is_enabled() {
+        return;
+    }
+    if !rustix::process::geteuid().is_root() {
+        eprintln!("SKIP sehash_scan_skips_tmpfs_directories_as_root: needs root");
+        return;
+    }
+    let (Some(restorecon), Some(xattr_tool)) = (tool("restorecon"), tool("restorecon_xattr"))
+    else {
+        eprintln!(
+            "SKIP sehash_scan_skips_tmpfs_directories_as_root: policycoreutils is not installed"
+        );
+        return;
+    };
+    let Some(input) = libselinux_sehash_input() else {
+        eprintln!("SKIP sehash_scan_skips_tmpfs_directories_as_root: unknown libselinux release");
+        return;
+    };
+    let base =
+        Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("sehash_tmpfs-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let root = base.join("root");
+    let (tmp, bound) = (root.join("t"), root.join("t/m"));
+    std::fs::create_dir_all(root.join("a")).unwrap();
+    std::fs::create_dir_all(&tmp).unwrap();
+    std::fs::create_dir_all(base.join("disk")).unwrap();
+
+    rustix::mount::mount(
+        "tmpfs",
+        &tmp,
+        "tmpfs",
+        rustix::mount::MountFlags::empty(),
+        None,
+    )
+    .expect("mount tmpfs");
+    let _tmpfs = Unmount(tmp.clone());
+    std::fs::create_dir_all(tmp.join("u")).unwrap();
+    std::fs::create_dir_all(&bound).unwrap();
+    rustix::mount::mount_bind(base.join("disk"), &bound).expect("bind mount");
+    let _bound = Unmount(bound.clone());
+
+    // libselinux writes its digests; the tmpfs directories get a copy
+    // of the root's value, so each one has an xattr to leave out.
+    let out = std::process::Command::new(&restorecon)
+        .arg("-RD")
+        .arg(&root)
+        .output()
+        .expect("run restorecon");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let mut value = [0u8; 64];
+    let n = rustix::fs::getxattr(&root, SEHASH, &mut value).expect("root's sehash");
+    for dir in [tmp.clone(), tmp.join("u")] {
+        if let Err(e) =
+            rustix::fs::setxattr(&dir, SEHASH, &value[..n], rustix::fs::XattrFlags::empty())
+        {
+            eprintln!("SKIP sehash_scan_skips_tmpfs_directories_as_root: tmpfs xattr: {e}");
+            return;
+        }
+    }
+
+    let label = rsguard::LabelFile::open_default().expect("open file_contexts");
+    let ours = rsguard_sehash(&label, &root, input);
+    let paths: Vec<_> = ours.iter().map(|e| e.0.clone()).collect();
+    assert_eq!(paths, [root.clone(), root.join("a"), bound.clone()]);
+    assert_eq!(ours, libselinux_sehash(&xattr_tool, &root));
+
+    drop(_bound);
+    drop(_tmpfs);
     let _ = std::fs::remove_dir_all(&base);
 }
 

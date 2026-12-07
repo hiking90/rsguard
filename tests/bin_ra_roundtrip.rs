@@ -16,21 +16,23 @@
 //! (where the `.bin.ra` cache matters — Android ships precompiled
 //! `file_contexts.bin`).
 
-#![cfg(any(target_os = "linux", target_os = "android"))]
-
 use std::io::Write;
 use std::path::PathBuf;
 
 use rsguard::__bench::grafted_archives;
 use rsguard::label_file::{BinRaEncoding, LabelFile};
 
+mod support;
+
 const REPRESENTATIVE_FC: &[u8] = include_bytes!("corpus/representative.fc");
 
+/// A fresh name under [`support::target_tmpdir`], on disk rather than a
+/// tmpfs.
 fn tmp_path(suffix: &str) -> PathBuf {
     use std::sync::atomic::{AtomicU64, Ordering};
     static N: AtomicU64 = AtomicU64::new(0);
     let n = N.fetch_add(1, Ordering::Relaxed);
-    std::env::temp_dir().join(format!(
+    support::target_tmpdir().join(format!(
         "rsguard-binra-{}-{}-{}",
         std::process::id(),
         n,
@@ -85,11 +87,7 @@ fn text_and_bin_ra_produce_identical_lookups() {
     // Pass 2: serialize → write .bin.ra → reload from same base
     // (loader probes sibling .bin.ra first via try_load_bin_ra).
     let bytes = label_text.to_bin_ra(REPRESENTATIVE_FC).expect("serialize");
-    let bin_ra_path = {
-        let mut s = text_path.as_os_str().to_os_string();
-        s.push(".bin.ra");
-        PathBuf::from(s)
-    };
+    let bin_ra_path = LabelFile::bin_ra_path(&text_path);
     std::fs::File::create(&bin_ra_path)
         .expect("create .bin.ra")
         .write_all(&bytes)
@@ -185,11 +183,7 @@ fn sparse_archive_round_trip_matches_text() {
         dense_bytes.len()
     );
 
-    let bin_ra_path = {
-        let mut s = text_path.as_os_str().to_os_string();
-        s.push(".bin.ra");
-        PathBuf::from(s)
-    };
+    let bin_ra_path = LabelFile::bin_ra_path(&text_path);
     std::fs::File::create(&bin_ra_path)
         .expect("create .bin.ra")
         .write_all(&bytes)
@@ -236,11 +230,7 @@ fn stale_archive_falls_back_to_text() {
         .try_init();
 
     let text_path = write_text_fc();
-    let bin_ra_path = {
-        let mut s = text_path.as_os_str().to_os_string();
-        s.push(".bin.ra");
-        PathBuf::from(s)
-    };
+    let bin_ra_path = LabelFile::bin_ra_path(&text_path);
 
     // Build an archive from one source, but mutate the text on disk
     // afterwards so the sha256 stamps no longer agree.
@@ -315,11 +305,7 @@ fn concurrent_lookups_share_archive_safely() {
         .build()
         .expect("seed load");
     let bytes = label_seed.to_bin_ra(REPRESENTATIVE_FC).expect("serialize");
-    let bin_ra_path = {
-        let mut s = text_path.as_os_str().to_os_string();
-        s.push(".bin.ra");
-        PathBuf::from(s)
-    };
+    let bin_ra_path = LabelFile::bin_ra_path(&text_path);
     std::fs::File::create(&bin_ra_path)
         .expect("create .bin.ra")
         .write_all(&bytes)
@@ -407,11 +393,7 @@ fn drop_cycle_unmaps_cleanly_after_borrowed_lookups() {
         .to_bin_ra(REPRESENTATIVE_FC)
         .expect("serialize");
 
-    let bin_ra_path = {
-        let mut s = text_path.as_os_str().to_os_string();
-        s.push(".bin.ra");
-        PathBuf::from(s)
-    };
+    let bin_ra_path = LabelFile::bin_ra_path(&text_path);
     std::fs::File::create(&bin_ra_path)
         .expect("create .bin.ra")
         .write_all(&bytes)
@@ -753,8 +735,7 @@ fn archive_keeps_literal_line_numbers() {
             .expect("load")
     };
     let from_text = open();
-    let mut archive_path = path.clone().into_os_string();
-    archive_path.push(".bin.ra");
+    let archive_path = LabelFile::bin_ra_path(&path);
     let bytes = LabelFile::builder()
         .build_from_bytes(text)
         .expect("load text")
@@ -784,71 +765,6 @@ fn archive_keeps_literal_line_numbers() {
     std::fs::remove_file(&path).expect("clean up");
 }
 
-/// An archive load keeps only the subset's specs, as a text load does,
-/// and refuses a subset the text load refuses.
-#[test]
-fn archive_load_applies_the_subset() {
-    let text = b"/a/x\tsystem_u:object_r:x_t:s0\n\
-                 /a/b/.*\tsystem_u:object_r:ab_t:s0\n\
-                 /b/z\tsystem_u:object_r:z_t:s0\n\
-                 /b/.*\tsystem_u:object_r:b_t:s0\n\
-                 .*\tsystem_u:object_r:default_t:s0\n";
-    let path = tmp_path("fc-subset");
-    std::fs::write(&path, text).expect("write fc");
-    let open = |subset: &str| {
-        LabelFile::builder()
-            .path(&path)
-            .base_only(true)
-            .subset(subset)
-            .build()
-    };
-    let from_text = open("/a").expect("text load");
-    let mut archive_path = path.clone().into_os_string();
-    archive_path.push(".bin.ra");
-    let bytes = LabelFile::builder()
-        .build_from_bytes(text)
-        .expect("load text")
-        .to_bin_ra(text)
-        .expect("compile");
-    std::fs::write(&archive_path, bytes).expect("write archive");
-    let from_archive = open("/a").expect("archive load");
-    assert_eq!(grafted_archives(&from_archive), 1);
-
-    assert_eq!(from_archive.num_specs(), from_text.num_specs());
-    assert_eq!(from_text.num_specs(), 3);
-    for key in ["/a/x", "/a/b/c", "/b/z", "/c"] {
-        let raw = |label: &LabelFile| label.lookup(key, 0).ok().map(|r| r.raw().to_owned());
-        assert_eq!(raw(&from_archive), raw(&from_text), "{key}");
-    }
-    assert!(
-        open("nope").is_err(),
-        "an invalid subset fails the archive load"
-    );
-
-    // A validating load does not check the specs the subset leaves out:
-    // a check that rejects them passes with the archive as with the text.
-    let validated = || {
-        LabelFile::builder()
-            .path(&path)
-            .base_only(true)
-            .subset("/a")
-            .validate_with(|ctx: &str| {
-                Ok(if ctx.contains(":b_t:") || ctx.contains(":z_t:") {
-                    rsguard::label_file::ContextValidation::Invalid
-                } else {
-                    rsguard::label_file::ContextValidation::Valid
-                })
-            })
-            .build()
-    };
-    let from_archive = validated().expect("validating archive load");
-    assert_eq!(grafted_archives(&from_archive), 1);
-    std::fs::remove_file(&archive_path).expect("clean up");
-    validated().expect("validating text load");
-
-    std::fs::remove_file(&path).expect("clean up");
-}
-
 /// `to_bin_ra` refuses a store that is not exactly one file's specs,
 /// because the archive would stand in for that file with other specs.
 #[test]
@@ -859,12 +775,6 @@ fn to_bin_ra_refuses_a_store_that_is_not_one_whole_file() {
         .build_from_bytes(text)
         .expect("load whole file");
     whole.to_bin_ra(text).expect("one whole file compiles");
-
-    let subset = LabelFile::builder()
-        .subset("/a")
-        .build_from_bytes(text)
-        .expect("load subset");
-    assert!(subset.to_bin_ra(text).is_err(), "a subset is refused");
 
     let dropped = b"/a/x\tsystem_u:object_r:x_t:s0\n/a/(?=y).*\tsystem_u:object_r:y_t:s0\n";
     let lossy = LabelFile::builder()

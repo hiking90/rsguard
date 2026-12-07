@@ -206,12 +206,7 @@ fn main() -> std::process::ExitCode {
             return ExitCode::from(2);
         }
     };
-    let output = output.unwrap_or_else(|| {
-        // <input>.bin.ra
-        let mut s = input.as_os_str().to_os_string();
-        s.push(".bin.ra");
-        PathBuf::from(s)
-    });
+    let output = output.unwrap_or_else(|| LabelFile::bin_ra_path(&input));
 
     let (src, perm) = match read_input(&input) {
         Ok(v) => v,

@@ -2,64 +2,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Bounded byte-buffer reader used by the binary `file_contexts.bin`
-//! parser and the status page mmap layout. Provides native-endian
-//! (`read_u{16,32,64}`) and big-endian (`read_u{16,32,64}_be`) accessors
-//! plus bytes / skip primitives. Every read is length-checked against
-//! the underlying slice; running off the end returns
-//! [`crate::Error::InvalidData`] rather than panicking.
+//! parser (big-endian) and the `.bin.ra` reader (little-endian).
+//! Every read is length-checked against the underlying slice; running
+//! off the end returns [`crate::Error::NotEnoughData`] rather than
+//! panicking.
 
 use crate::errors::*;
-
-macro_rules! read_primitive_ne {
-    ($this:ident, $typ:ty) => {{
-        const SIZE: usize = core::mem::size_of::<$typ>();
-        if $this.cursor + SIZE > $this.bytes.len() {
-            return Err(Error::not_enough_data());
-        }
-
-        let value = <$typ>::from_ne_bytes(
-            $this.bytes[$this.cursor..$this.cursor + SIZE]
-                .try_into()
-                .unwrap(),
-        );
-        $this.cursor += SIZE;
-        Ok(value)
-    }};
-}
-
-macro_rules! read_primitive_le {
-    ($this:ident, $typ:ty) => {{
-        const SIZE: usize = core::mem::size_of::<$typ>();
-        if $this.cursor + SIZE > $this.bytes.len() {
-            return Err(Error::not_enough_data());
-        }
-
-        let value = <$typ>::from_le_bytes(
-            $this.bytes[$this.cursor..$this.cursor + SIZE]
-                .try_into()
-                .unwrap(),
-        );
-        $this.cursor += SIZE;
-        Ok(value)
-    }};
-}
-
-macro_rules! read_primitive_be {
-    ($this:ident, $typ:ty) => {{
-        const SIZE: usize = core::mem::size_of::<$typ>();
-        if $this.cursor + SIZE > $this.bytes.len() {
-            return Err(Error::not_enough_data());
-        }
-
-        let value = <$typ>::from_be_bytes(
-            $this.bytes[$this.cursor..$this.cursor + SIZE]
-                .try_into()
-                .unwrap(),
-        );
-        $this.cursor += SIZE;
-        Ok(value)
-    }};
-}
 
 pub struct Bytes<'a> {
     bytes: &'a [u8],
@@ -71,35 +19,41 @@ impl<'a> Bytes<'a> {
         Self { bytes, cursor: 0 }
     }
 
+    /// The next `N` bytes.
+    fn array<const N: usize>(&mut self) -> Result<[u8; N]> {
+        Ok(self
+            .read_bytes(N)?
+            .try_into()
+            .expect("read_bytes returns N bytes"))
+    }
+
     pub fn read_u8(&mut self) -> Result<u8> {
-        read_primitive_ne!(self, u8)
+        self.array().map(u8::from_ne_bytes)
     }
 
     /// Big-endian readers — `file_contexts.bin` is written via
-    /// `htobe{16,32,64}` regardless of host endianness, so binary
-    /// file_contexts loading goes through these instead of the native
-    /// readers above.
+    /// `htobe{16,32,64}` regardless of host endianness.
     pub fn read_u16_be(&mut self) -> Result<u16> {
-        read_primitive_be!(self, u16)
+        self.array().map(u16::from_be_bytes)
     }
 
     pub fn read_u32_be(&mut self) -> Result<u32> {
-        read_primitive_be!(self, u32)
+        self.array().map(u32::from_be_bytes)
     }
 
     pub fn read_u64_be(&mut self) -> Result<u64> {
-        read_primitive_be!(self, u64)
+        self.array().map(u64::from_be_bytes)
     }
 
     /// Little-endian readers — used by the `.bin.ra` reader, which
     /// always serializes in canonical little-endian byte order so that
     /// cross-arch loads have one form to interpret.
-    pub fn read_u16(&mut self) -> Result<u16> {
-        read_primitive_le!(self, u16)
+    pub fn read_u16_le(&mut self) -> Result<u16> {
+        self.array().map(u16::from_le_bytes)
     }
 
     pub fn read_u32_le(&mut self) -> Result<u32> {
-        read_primitive_le!(self, u32)
+        self.array().map(u32::from_le_bytes)
     }
 
     pub fn read_bytes(&mut self, len: usize) -> Result<&'a [u8]> {
@@ -120,16 +74,7 @@ impl<'a> Bytes<'a> {
     }
 
     pub fn skip(&mut self, len: usize) -> Result<()> {
-        let end = self
-            .cursor
-            .checked_add(len)
-            .ok_or_else(Error::not_enough_data)?;
-        if end > self.bytes.len() {
-            return Err(Error::not_enough_data());
-        }
-
-        self.cursor = end;
-        Ok(())
+        self.read_bytes(len).map(drop)
     }
 
     /// Remaining bytes not yet consumed. Used for "must reach EOF"

@@ -373,8 +373,8 @@ fn restorecon_relabels_like_the_device() {
     if !selinux_or_skip(test) || !root_or_skip(test) {
         return;
     }
-    let dir = support::target_tmpdir().join(format!("android_device-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let scratch = support::Scratch::new("android_device");
+    let dir = scratch.path().to_path_buf();
     std::fs::create_dir_all(dir.join("a/b")).unwrap();
     std::fs::write(dir.join("f"), b"").unwrap();
     std::fs::write(dir.join("a/b/g"), b"").unwrap();
@@ -437,6 +437,4 @@ fn restorecon_relabels_like_the_device() {
         (1, 0),
         "{third:?}"
     );
-
-    std::fs::remove_dir_all(&dir).unwrap();
 }

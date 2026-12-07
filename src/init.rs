@@ -15,7 +15,7 @@ use std::{
     sync::OnceLock,
 };
 
-use crate::{avc::Avc, errors::*, AccessVector, SecurityClass, SecurityContext};
+use crate::{avc::Avc, errors::*, text, AccessVector, SecurityClass, SecurityContext};
 
 pub(crate) const SELINUXMNT: &str = "/sys/fs/selinux";
 
@@ -44,6 +44,14 @@ pub struct Selinux {
     page_size: usize,
     path: PathBuf,
     avc: Avc,
+}
+
+/// What the one-time init decided, kept for the life of the process.
+struct Instance {
+    handle: Result<Selinux>,
+    /// The selinuxfs mount was found, so a failed `handle` means the AVC
+    /// could not be built rather than that SELinux is off.
+    selinuxfs_found: bool,
 }
 
 impl std::fmt::Debug for Selinux {
@@ -78,7 +86,6 @@ impl Selinux {
             }
         };
 
-        #[cfg(any(target_os = "linux", target_os = "android"))]
         if stat.f_type as u64 == SELINUX_MAGIC {
             let state =
                 rustix::fs::statvfs(path).map_err(|err| Error::from_errno("statvfs", err))?;
@@ -96,41 +103,56 @@ impl Selinux {
     /// call's result, success or error, is returned for the rest of
     /// the process.
     pub fn as_self() -> Result<&'static Self> {
-        static INSTANCE: OnceLock<Result<Selinux>> = OnceLock::new();
-        let result = INSTANCE
-            .get_or_init(|| {
-                let page_size = page_size();
-                match Self::init_mount() {
-                    Ok(path) => {
-                        // Use `from_mount` (not `Avc::new`) so the AVC
-                        // construction here does not recursively call
-                        // back into `Selinux::as_self` — that path
-                        // goes through `Status::new → Selinux::as_self`
-                        // and deadlocks the `OnceLock` from the same
-                        // thread.
-                        let avc = Avc::from_mount(&path, page_size).map_err(|err| {
-                            log::error!("Failed to initialize AVC: {}", err);
-                            err
-                        })?;
-
-                        Ok(Selinux {
-                            page_size,
-                            path,
-                            avc,
-                        })
-                    }
-                    Err(err) => {
-                        log::error!("Failed to initialize SELinux mount: {}", err);
-                        Err(err)
-                    }
-                }
-            })
-            .as_ref();
-
         // No netlink listener is started here: a library-spawned thread
         // would make every later `setcon` subject to the kernel's
         // bounded-transition rule. See `NetlinkListener`.
-        result.map_err(Clone::clone)
+        Self::instance().handle.as_ref().map_err(Clone::clone)
+    }
+
+    /// The one-time init behind [`as_self`](Self::as_self) and
+    /// [`selinuxfs_found`](Self::selinuxfs_found).
+    fn instance() -> &'static Instance {
+        static INSTANCE: OnceLock<Instance> = OnceLock::new();
+        INSTANCE.get_or_init(|| {
+            let page_size = page_size();
+            match Self::init_mount() {
+                Ok(path) => {
+                    // Use `from_mount` (not `Avc::new`) so the AVC
+                    // construction here does not recursively call back
+                    // into `Selinux::as_self` — that path goes through
+                    // `Status::new → Selinux::as_self` and deadlocks the
+                    // `OnceLock` from the same thread.
+                    let handle = Avc::from_mount(&path, page_size)
+                        .map_err(|err| {
+                            log::error!("Failed to initialize AVC: {}", err);
+                            err
+                        })
+                        .map(|avc| Selinux {
+                            page_size,
+                            path,
+                            avc,
+                        });
+                    Instance {
+                        handle,
+                        selinuxfs_found: true,
+                    }
+                }
+                Err(err) => {
+                    log::error!("Failed to initialize SELinux mount: {}", err);
+                    Instance {
+                        handle: Err(err),
+                        selinuxfs_found: false,
+                    }
+                }
+            }
+        })
+    }
+
+    /// [`as_self`](Self::as_self) with any failure reported as
+    /// [`Error::SelinuxNotEnabled`], for the calls that need the handle
+    /// and report only that SELinux is missing.
+    pub(crate) fn enabled() -> Result<&'static Self> {
+        Self::as_self().map_err(|_| Error::SelinuxNotEnabled)
     }
 
     pub(crate) fn page_size(&self) -> usize {
@@ -158,11 +180,13 @@ impl Selinux {
         Self::as_self().is_ok()
     }
 
-    /// `true` when a selinuxfs mount is found, whether or not
-    /// [`as_self`](Self::as_self) could build its handle on it (the AVC
-    /// also needs the status page). Probes the mount again on every call.
+    /// `true` when the one-time init found a selinuxfs mount, whether or
+    /// not [`as_self`](Self::as_self) could build its handle on it (the
+    /// AVC also needs the status page). Decided once with the handle, as
+    /// libselinux 3.12's `avc_init_once` latches `selinux_enabled` and
+    /// `avc_ok` (1845375b): a mount that appears later is not seen.
     pub(crate) fn selinuxfs_found() -> bool {
-        Self::init_mount().is_ok()
+        Self::instance().selinuxfs_found
     }
 
     /// Returns `true` when SELinux is enabled **and** the configured
@@ -217,14 +241,7 @@ impl Selinux {
     /// This is the kernel's mode. The AVC may decide otherwise under an
     /// [`AvcMode`](crate::AvcMode); see [`Avc::is_enforcing`](crate::Avc::is_enforcing).
     pub fn is_enforcing(&self) -> Result<bool> {
-        let enforce_path = self.path.join("enforce");
-        let content = std::fs::read_to_string(&enforce_path)
-            .map_err(|e| Error::from_io_path("read(enforce)", &enforce_path, e))?;
-        match content.trim() {
-            "0" => Ok(false),
-            "1" => Ok(true),
-            _ => Err(Error::invalid_data("is_enforcing: unexpected payload")),
-        }
+        read_selinuxfs_bool(&self.path, "enforce")
     }
 
     /// Switch the kernel to enforcing (`true`) or permissive (`false`)
@@ -290,11 +307,10 @@ impl Selinux {
     /// `DEFAULT_POLICY_VERSION` in that case. rsguard surfaces the IO
     /// error so callers can decide whether to fall back.
     pub fn policy_version(&self) -> Result<u32> {
-        let p = self.path.join("policyvers");
-        let s = std::fs::read_to_string(&p).map_err(|e| Error::from_io_path("read", &p, e))?;
-        s.trim()
-            .parse::<u32>()
-            .map_err(|_| Error::invalid_data("policy_version: malformed integer"))
+        read_selinuxfs_num(
+            &self.path.join("policyvers"),
+            "policy_version: malformed integer",
+        )
     }
 
     /// `<mount>/checkreqprot` — `true` iff the kernel evaluates
@@ -326,10 +342,10 @@ impl Selinux {
     /// [`SelinuxPaths::binary_policy`](crate::SelinuxPaths::binary_policy).
     pub fn binary_policy_path(&self) -> Result<std::path::PathBuf> {
         let ver = self.policy_version()?;
-        Ok(self
-            .policy_root()
-            .join("policy")
-            .join(format!("policy.{}", ver)))
+        Ok(crate::label_file::with_suffix(
+            self.paths().binary_policy(),
+            &ver.to_string(),
+        ))
     }
 
     /// `<mount>/policy` — selinuxfs alias for the running policy
@@ -355,16 +371,11 @@ impl Selinux {
         let p = self.path.join("initial_contexts").join(name);
         let bytes = std::fs::read(&p).map_err(|e| Error::from_io_path("read", &p, e))?;
         // Kernel writes a NUL-terminated context.
-        let end = bytes.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
-        let raw = std::str::from_utf8(&bytes[..end])
-            .map_err(|e| Error::not_utf8("initial_sid_context", e))?;
+        let raw = text::utf8(text::trim_trailing_nuls(&bytes), "initial_sid_context")?;
         Ok(SecurityContext::from_raw(raw))
     }
 
-    pub(crate) fn context_to_sid(
-        &self,
-        context: &SecurityContext,
-    ) -> Result<crate::avc::SecurityId> {
+    pub(crate) fn context_to_sid(&self, context: &SecurityContext) -> crate::avc::SecurityId {
         self.avc.context_to_sid(context)
     }
 
@@ -400,27 +411,25 @@ impl Selinux {
 
         let request = format!("{scon} {tcon} {} {unmapped_perm:x}", kclass.value());
 
-        let buf =
-            self.selinuxfs_write_read("access", request.as_bytes(), /* read_back = */ true)?;
+        let buf = self.selinuxfs_write_read("access", request.as_bytes())?;
         let buf_string = String::from_utf8_lossy(&buf);
 
         let parts: Vec<&str> = buf_string.split_whitespace().collect();
         if parts.len() < 5 {
             return Err(Error::operation_failed("parse_avd"));
         }
-        let allowed = u32::from_str_radix(parts[0], 16)
-            .map_err(|_| Error::operation_failed("parse_allowed"))?;
-        let decided = u32::from_str_radix(parts[1], 16)
-            .map_err(|_| Error::operation_failed("parse_decided"))?;
-        let auditallow = u32::from_str_radix(parts[2], 16)
-            .map_err(|_| Error::operation_failed("parse_auditallow"))?;
-        let auditdeny = u32::from_str_radix(parts[3], 16)
-            .map_err(|_| Error::operation_failed("parse_auditdeny"))?;
+        let hex = |i: usize, what: &'static str| {
+            u32::from_str_radix(parts[i], 16).map_err(|_| Error::operation_failed(what))
+        };
+        let allowed = hex(0, "parse_allowed")?;
+        let decided = hex(1, "parse_decided")?;
+        let auditallow = hex(2, "parse_auditallow")?;
+        let auditdeny = hex(3, "parse_auditdeny")?;
         let seqno = parts[4]
             .parse::<u32>()
             .map_err(|_| Error::operation_failed("parse_seqno"))?;
         let flags = if parts.len() > 5 {
-            u32::from_str_radix(parts[5], 16).map_err(|_| Error::operation_failed("parse_flags"))?
+            hex(5, "parse_flags")?
         } else {
             0
         };
@@ -453,30 +462,13 @@ impl Selinux {
     /// rsguard surfaces that as [`Error::InvalidData`]. Other I/O errors
     /// pass through as [`Error::Io`].
     pub fn check_context_raw(&self, ctx: &str) -> Result<()> {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-
-        let context_path = self.path.join("context");
-        let mut file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .custom_flags(libc::O_CLOEXEC)
-            .open(&context_path)
-            .map_err(|err| Error::from_io_path("open", &context_path, err))?;
-
-        // Kernel expects a NUL-terminated string. libselinux writes
-        // `strlen(con) + 1` bytes; we mirror that exactly.
-        let mut buf = Vec::with_capacity(ctx.len() + 1);
-        buf.extend_from_slice(ctx.as_bytes());
-        buf.push(0);
-
-        match file.write_all(&buf) {
-            Ok(()) => Ok(()),
-            Err(e) if e.raw_os_error() == Some(libc::EINVAL) => {
-                Err(Error::invalid_data("check_context: rejected by policy"))
-            }
-            Err(e) => Err(Error::from_io_path("write", &context_path, e)),
-        }
+        let (mut file, context_path) = self.open_rw("context")?;
+        write_context(
+            &mut file,
+            &context_path,
+            ctx,
+            "check_context: rejected by policy",
+        )
     }
 
     /// Canonicalize a *raw* context string against the loaded policy.
@@ -489,16 +481,9 @@ impl Selinux {
     /// `EINVAL` on the read; in that case the input string is returned
     /// unchanged — same fallback libselinux applies.
     pub fn canonicalize_context_raw(&self, ctx: &str) -> Result<String> {
-        use std::io::{Read, Write};
-        use std::os::unix::fs::OpenOptionsExt;
+        use std::io::Read;
 
-        let context_path = self.path.join("context");
-        let mut file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .custom_flags(libc::O_CLOEXEC)
-            .open(&context_path)
-            .map_err(|err| Error::from_io_path("open", &context_path, err))?;
+        let (mut file, context_path) = self.open_rw("context")?;
 
         // libselinux bounds the buffer to one page. Match exactly so a
         // pathologically long context returns the same error shape.
@@ -508,18 +493,12 @@ impl Selinux {
             ));
         }
 
-        let mut wbuf = Vec::with_capacity(ctx.len() + 1);
-        wbuf.extend_from_slice(ctx.as_bytes());
-        wbuf.push(0);
-
-        if let Err(e) = file.write_all(&wbuf) {
-            return match e.raw_os_error() {
-                Some(libc::EINVAL) => Err(Error::invalid_data(
-                    "canonicalize_context: rejected by policy",
-                )),
-                _ => Err(Error::from_io_path("write", &context_path, e)),
-            };
-        }
+        write_context(
+            &mut file,
+            &context_path,
+            ctx,
+            "canonicalize_context: rejected by policy",
+        )?;
 
         let mut rbuf = vec![0u8; self.page_size - 1];
         let n = match file.read(&mut rbuf) {
@@ -532,45 +511,36 @@ impl Selinux {
             Err(e) => return Err(Error::from_io_path("read", &context_path, e)),
         };
 
-        // Kernel writes a NUL-terminated string. Trim trailing NULs the
-        // same way `compute_create_raw` does.
-        let end = rbuf[..n].iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
-        let s = std::str::from_utf8(&rbuf[..end])
-            .map_err(|e| Error::not_utf8("selinuxfs_write_read", e))?
-            .to_owned();
-        Ok(s)
+        // Kernel writes a NUL-terminated string, framed as on `create`.
+        parse_single_context(&rbuf[..n])
+    }
+
+    /// Open `<mount>/<leaf>` read-write, as libselinux opens its
+    /// transaction files (std adds `O_CLOEXEC`).
+    fn open_rw(&self, leaf: &str) -> Result<(std::fs::File, std::path::PathBuf)> {
+        let path = self.path.join(leaf);
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .map_err(|err| Error::from_io_path("open", &path, err))?;
+        Ok((file, path))
     }
 
     /// Open `<mount>/<leaf>` and run the transactional write-then-read
-    /// the kernel exposes on `create` / `member` / `relabel` / `user`.
-    /// Returns the raw bytes the kernel wrote back (NUL terminator
-    /// and all — callers post-process per file's framing).
-    ///
-    /// When `read_back` is `false` the file is opened write-only,
-    /// matching `validatetrans` semantics: success of the write IS
-    /// the answer, and no readback is attempted.
+    /// the kernel exposes on `access` / `create` / `member` / `relabel`
+    /// / `user`. Returns the raw bytes the kernel wrote back (NUL
+    /// terminator and all — callers post-process per file's framing).
     ///
     /// `payload` is sent verbatim; callers append a trailing NUL when
     /// the kernel leaf requires it (only `context` does, per
     /// libselinux's `strlen+1` convention).
-    fn selinuxfs_write_read(&self, leaf: &str, payload: &[u8], read_back: bool) -> Result<Vec<u8>> {
+    fn selinuxfs_write_read(&self, leaf: &str, payload: &[u8]) -> Result<Vec<u8>> {
         use std::io::{Read, Write};
-        use std::os::unix::fs::OpenOptionsExt;
 
-        let path = self.path.join(leaf);
-        let mut file = std::fs::OpenOptions::new()
-            .read(read_back)
-            .write(true)
-            .custom_flags(libc::O_CLOEXEC)
-            .open(&path)
-            .map_err(|err| Error::from_io_path("open", &path, err))?;
-
+        let (mut file, path) = self.open_rw(leaf)?;
         file.write_all(payload)
             .map_err(|err| Error::from_io_path("write", &path, err))?;
-
-        if !read_back {
-            return Ok(Vec::new());
-        }
 
         let mut buf = vec![0u8; self.page_size];
         let n = file
@@ -623,7 +593,7 @@ impl Selinux {
         if payload.len() >= self.page_size {
             return Err(Error::overflow());
         }
-        let buf = self.selinuxfs_write_read("create", &payload, /* read_back = */ true)?;
+        let buf = self.selinuxfs_write_read("create", &payload)?;
         parse_single_context(&buf)
     }
 
@@ -637,10 +607,7 @@ impl Selinux {
         tcon: &str,
         tclass: SecurityClass,
     ) -> Result<String> {
-        let payload = format!("{} {} {}", scon, tcon, tclass.unmap());
-        let buf =
-            self.selinuxfs_write_read("member", payload.as_bytes(), /* read_back = */ true)?;
-        parse_single_context(&buf)
+        self.compute_context_raw("member", scon, tcon, tclass)
     }
 
     /// Relabel decision: ask the kernel what context `tcon` becomes
@@ -653,9 +620,20 @@ impl Selinux {
         tcon: &str,
         tclass: SecurityClass,
     ) -> Result<String> {
+        self.compute_context_raw("relabel", scon, tcon, tclass)
+    }
+
+    /// `member` and `relabel`: write `"scon tcon tclass"` to `leaf` and
+    /// read back one context.
+    fn compute_context_raw(
+        &self,
+        leaf: &str,
+        scon: &str,
+        tcon: &str,
+        tclass: SecurityClass,
+    ) -> Result<String> {
         let payload = format!("{} {} {}", scon, tcon, tclass.unmap());
-        let buf =
-            self.selinuxfs_write_read("relabel", payload.as_bytes(), /* read_back = */ true)?;
+        let buf = self.selinuxfs_write_read(leaf, payload.as_bytes())?;
         parse_single_context(&buf)
     }
 
@@ -679,12 +657,8 @@ impl Selinux {
         // new=newcon. Mis-ordering here yielded EINVAL on every
         // call before this fix.
         let payload = format!("{} {} {} {}", old, target, tclass.unmap(), new);
-        self.selinuxfs_write_read(
-            "validatetrans",
-            payload.as_bytes(),
-            /* read_back = */ false,
-        )?;
-        Ok(())
+        // Write-only: success of the write is the answer.
+        write_selinuxfs(&self.path, "validatetrans", payload.as_bytes())
     }
 
     /// Reachable contexts for `seuser` from `fromcon`. Equivalent to
@@ -695,8 +669,7 @@ impl Selinux {
     /// `get_ordered_context_list` re-sorts; this raw helper does not).
     pub fn compute_user_raw(&self, fromcon: &str, seuser: &str) -> Result<Vec<String>> {
         let payload = format!("{} {}", fromcon, seuser);
-        let buf =
-            self.selinuxfs_write_read("user", payload.as_bytes(), /* read_back = */ true)?;
+        let buf = self.selinuxfs_write_read("user", payload.as_bytes())?;
         parse_user_list(&buf)
     }
 }
@@ -706,13 +679,22 @@ impl Selinux {
 /// `true`; anything else is a kernel/buggy condition reported as
 /// `InvalidData`.
 fn read_selinuxfs_bool(mount: &std::path::Path, leaf: &str) -> Result<bool> {
-    let p = mount.join(leaf);
-    let s = std::fs::read_to_string(&p).map_err(|e| Error::from_io_path("read", &p, e))?;
-    match s.trim() {
-        "0" => Ok(false),
-        "1" => Ok(true),
+    match read_selinuxfs_num::<u32>(&mount.join(leaf), "read_selinuxfs_bool: malformed integer")? {
+        0 => Ok(false),
+        1 => Ok(true),
         _ => Err(Error::invalid_data("read_selinuxfs_bool: unexpected value")),
     }
+}
+
+/// Read the decimal number a selinuxfs file at `path` holds
+/// (`policyvers`, a class `index`, a permission value). A value that
+/// does not parse is `InvalidData` named `what`.
+pub(crate) fn read_selinuxfs_num<T: std::str::FromStr>(
+    path: &std::path::Path,
+    what: &'static str,
+) -> Result<T> {
+    let s = std::fs::read_to_string(path).map_err(|e| Error::from_io_path("read", path, e))?;
+    s.trim().parse().map_err(|_| Error::invalid_data(what))
 }
 
 /// Write `data` to `<mount>/<leaf>` in one `write`, as libselinux's
@@ -763,13 +745,31 @@ fn encode_object_name(name: &[u8], out: &mut Vec<u8>) {
     }
 }
 
+/// Write `ctx` and its NUL to an open `<mount>/context`, as libselinux
+/// writes `strlen(con) + 1` bytes. The kernel answers a context the
+/// policy rejects with `EINVAL`, reported as `rejected`.
+fn write_context(
+    file: &mut std::fs::File,
+    path: &std::path::Path,
+    ctx: &str,
+    rejected: &'static str,
+) -> Result<()> {
+    use std::io::Write;
+
+    let mut buf = Vec::with_capacity(ctx.len() + 1);
+    buf.extend_from_slice(ctx.as_bytes());
+    buf.push(0);
+    match file.write_all(&buf) {
+        Ok(()) => Ok(()),
+        Err(e) if e.raw_os_error() == Some(libc::EINVAL) => Err(Error::invalid_data(rejected)),
+        Err(e) => Err(Error::from_io_path("write", path, e)),
+    }
+}
+
 /// Parse a NUL-terminated single-context response from selinuxfs.
 /// Trims trailing NULs and turns the bytes into a UTF-8 string.
 fn parse_single_context(buf: &[u8]) -> Result<String> {
-    let end = buf.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
-    Ok(std::str::from_utf8(&buf[..end])
-        .map_err(|e| Error::not_utf8("parse_single_context", e))?
-        .to_owned())
+    text::utf8(text::trim_trailing_nuls(buf), "parse_single_context").map(str::to_owned)
 }
 
 /// Parse the `<count>\0<ctx1>\0<ctx2>\0...` framing used by the
@@ -778,8 +778,7 @@ fn parse_user_list(buf: &[u8]) -> Result<Vec<String>> {
     // First NUL-terminated chunk = decimal count.
     let mut it = buf.split(|b| *b == 0);
     let head = it.next().unwrap_or(&[]);
-    let count_str =
-        std::str::from_utf8(head).map_err(|e| Error::not_utf8("parse_user_list: count", e))?;
+    let count_str = text::utf8(head, "parse_user_list: count")?;
     let count: usize = count_str
         .parse()
         .map_err(|_| Error::invalid_data("compute_user_raw: bad count header"))?;
@@ -794,11 +793,7 @@ fn parse_user_list(buf: &[u8]) -> Result<Vec<String>> {
         if chunk.is_empty() {
             continue;
         }
-        out.push(
-            std::str::from_utf8(chunk)
-                .map_err(|e| Error::not_utf8("parse_user_list: ctx", e))?
-                .to_owned(),
-        );
+        out.push(text::utf8(chunk, "parse_user_list: ctx")?.to_owned());
     }
     if out.len() < count {
         return Err(Error::invalid_data(

@@ -33,9 +33,11 @@
 use std::ffi::{CStr, CString};
 use std::path::{Path, PathBuf};
 
-use crate::android_contexts::{read_opened_regular, read_regular, MEMORY_SOURCE};
+use crate::android_contexts::{read_opened_regular, read_regular};
 use crate::config::{FilePathIndex, PolicyRoot};
 use crate::errors::{Error, Result};
+use crate::label::MEMORY_SOURCE;
+use crate::text;
 
 macro_rules! object_kinds {
     (
@@ -216,37 +218,26 @@ impl<K: Copy + Eq> Specs<K> {
     }
 }
 
-/// The C locale's `isspace`, which `sscanf` uses to split fields.
-/// `u8::is_ascii_whitespace` leaves out `\v`.
-fn is_c_space(b: &u8) -> bool {
-    matches!(*b, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r')
-}
-
 /// The lines `getline` returns, numbered from 1, each cut at its first
 /// NUL as `sscanf` reads it.
-fn c_lines(data: &[u8]) -> impl Iterator<Item = (usize, &[u8])> {
-    data.split(|&b| b == b'\n')
-        .map(|line| line.split(|&b| b == 0).next().unwrap_or_default())
+fn numbered_lines(data: &[u8]) -> impl Iterator<Item = (usize, &[u8])> {
+    text::c_lines(data)
         .enumerate()
         .map(|(i, line)| (i + 1, line))
-}
-
-fn fields(line: &[u8]) -> impl Iterator<Item = &[u8]> {
-    line.split(is_c_space).filter(|f| !f.is_empty())
 }
 
 /// `label_x.c`'s `process_line`.
 fn parse_x(data: &[u8], path: &Path) -> Specs<XObjectKind> {
     let mut specs = Specs::default();
-    for (lineno, line) in c_lines(data) {
+    for (lineno, line) in numbered_lines(data) {
         // Only a line whose first non-blank character is `#` is a
         // comment; `#` later on is an ordinary character.
-        match line.iter().find(|b| !is_c_space(b)) {
+        match text::trim_start(line).first() {
             None | Some(b'#') => continue,
             Some(_) => {}
         }
         // Fields past the third are ignored.
-        let mut it = fields(line);
+        let mut it = text::fields(line);
         let (Some(class), Some(pattern), Some(context)) = (it.next(), it.next(), it.next()) else {
             log::warn!(
                 "{}:  line {lineno} is missing fields, skipping",
@@ -268,10 +259,10 @@ fn parse_x(data: &[u8], path: &Path) -> Specs<XObjectKind> {
 /// `label_db.c`'s `process_line`.
 fn parse_db(data: &[u8], path: &Path) -> Specs<DbObjectKind> {
     let mut specs = Specs::default();
-    for (lineno, line) in c_lines(data) {
+    for (lineno, line) in numbered_lines(data) {
         // Everything from the first `#` on is a comment.
         let line = line.split(|&b| b == b'#').next().unwrap_or_default();
-        let found: Vec<&[u8]> = fields(line).take(4).collect();
+        let found: Vec<&[u8]> = text::fields(line).take(4).collect();
         let [class, pattern, context] = found[..] else {
             // A line of exactly three fields is a spec; any other
             // non-empty line is skipped.

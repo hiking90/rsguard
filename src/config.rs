@@ -6,8 +6,6 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use strum_macros::FromRepr;
-
 use crate::errors::*;
 
 pub(crate) const NEL: usize = 30;
@@ -82,39 +80,40 @@ pub(crate) fn not_found_in_roots(refused: bool) -> io::Error {
     io::Error::from_raw_os_error(errno.raw_os_error())
 }
 
-#[derive(FromRepr, Debug, Clone, Copy, PartialEq)]
-#[repr(usize)]
+/// One configuration file of a policy root; the value indexes
+/// `PolicyRoot::file_paths`.
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum FilePathIndex {
-    Binpolicy = 0,
-    ContextsDir = 1,
-    FileContexts = 2,
-    HomedirContexts = 3,
-    DefaultContexts = 4,
-    UserContexts = 5,
-    FailsafeContext = 6,
-    DefaultType = 7,
-    MediaContexts = 8,
-    RemovableContext = 9,
-    CustomizableTypes = 10,
-    Seusers = 11,
-    Translations = 12,
-    NetfilterContexts = 13,
-    FileContextsHomedir = 14,
-    FileContextsLocal = 15,
-    SecurettyTypes = 16,
-    XContexts = 17,
-    Colors = 18,
-    VirtualDomain = 19,
-    VirtualImage = 20,
-    FileContextSubs = 21,
-    SepgsqlContexts = 22,
-    FileContextSubsDist = 23,
-    LxcContexts = 24,
-    BooleanSubs = 25,
-    OpensshContexts = 26,
-    SystemdContexts = 27,
-    SnapperdContexts = 28,
-    OpenrcContexts = 29,
+    Binpolicy,
+    ContextsDir,
+    FileContexts,
+    HomedirContexts,
+    DefaultContexts,
+    UserContexts,
+    FailsafeContext,
+    DefaultType,
+    MediaContexts,
+    RemovableContext,
+    CustomizableTypes,
+    Seusers,
+    Translations,
+    NetfilterContexts,
+    FileContextsHomedir,
+    FileContextsLocal,
+    SecurettyTypes,
+    XContexts,
+    Colors,
+    VirtualDomain,
+    VirtualImage,
+    FileContextSubs,
+    SepgsqlContexts,
+    FileContextSubsDist,
+    LxcContexts,
+    BooleanSubs,
+    OpensshContexts,
+    SystemdContexts,
+    SnapperdContexts,
+    OpenrcContexts,
 }
 
 /// A policy root directory (`/etc/selinux/<type>`) and the paths of the
@@ -434,8 +433,8 @@ impl PolicyRoot {
     /// against this root's `customizable_types`, read on each call
     /// unless this is [`system`](Self::system).
     pub fn is_customizable(&self, context: &crate::SecurityContext) -> Result<bool> {
-        let list = crate::policy_files::customizable_types(self)?;
         let ty = context.type_()?;
+        let list = crate::policy_files::customizable_types(self)?;
         Ok(list.iter().any(|t| t == ty))
     }
 
@@ -443,8 +442,8 @@ impl PolicyRoot {
     /// against this root's `securetty_types`, read on each call unless
     /// this is [`system`](Self::system).
     pub fn check_securetty(&self, context: &crate::SecurityContext) -> Result<bool> {
-        let list = crate::policy_files::securetty_types(self)?;
         let ty = context.type_()?;
+        let list = crate::policy_files::securetty_types(self)?;
         Ok(list.iter().any(|t| t == ty))
     }
 
@@ -614,8 +613,8 @@ impl PolicyRoot {
         // Each row: (index, path components relative to policy_root). The
         // table mirrors libselinux's `selinux_*_path()` family one-to-one
         // — adding a new path-kind here means adding one row, not another
-        // match arm. Row order must match the `FilePathIndex` numeric
-        // values because we index `file_paths` by `FilePathIndex as usize`.
+        // match arm. Each row stores its path at `FilePathIndex as usize`,
+        // so row order does not matter.
         const TABLE: &[(FilePathIndex, &[&str])] = &[
             (FilePathIndex::Binpolicy, &["policy", "policy"]),
             (FilePathIndex::ContextsDir, &["contexts"]),
@@ -822,17 +821,11 @@ mod require_seusers_tests {
 mod tests {
     use super::*;
 
-    /// True when `/etc/selinux/config` carries a `SELINUXTYPE=` line,
-    /// using the same tag match as `Settings::parse`.
+    /// True when `Settings::parse` finds a policy type in
+    /// `/etc/selinux/config`.
     fn config_file_sets_policy_type() -> bool {
-        let Ok(content) = std::fs::read_to_string("/etc/selinux/config") else {
-            return false;
-        };
-        content.lines().any(|line| {
-            line.trim()
-                .split_once('=')
-                .is_some_and(|(key, _)| key.eq_ignore_ascii_case("SELINUXTYPE"))
-        })
+        std::fs::read("/etc/selinux/config")
+            .is_ok_and(|data| !Settings::parse(&data).policy_type.is_empty())
     }
 
     #[test]

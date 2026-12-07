@@ -25,10 +25,6 @@
 //! One test also writes them to files to check that a file load and a
 //! memory load of the same bytes agree.
 
-#![cfg(any(target_os = "linux", target_os = "android"))]
-
-use std::path::PathBuf;
-
 use rsguard::LabelFile;
 
 mod support;
@@ -115,23 +111,11 @@ fn text_v5_v6_lookups_agree() {
     }
 }
 
-/// A directory under cargo's per-target temp dir, removed on drop.
-struct Scratch(PathBuf);
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
 /// `open` and `from_bytes` share the format dispatch; the same bytes
 /// must give the same specs either way.
 #[test]
 fn file_and_memory_loads_agree() {
-    let scratch =
-        Scratch(support::target_tmpdir().join(format!("bin_file_kind-{}", std::process::id())));
-    let _ = std::fs::remove_dir_all(&scratch.0);
-    std::fs::create_dir_all(&scratch.0).expect("create scratch dir");
+    let scratch = support::Scratch::new("file_and_memory");
 
     for &(tag, bytes) in FIXTURES {
         let path = scratch.0.join(format!("{tag}.fc"));

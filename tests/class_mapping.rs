@@ -5,8 +5,6 @@
 //! Kept in its own test binary because `set_class_mapping` is process
 //! wide and would change every other AVC test.
 
-#![cfg(any(target_os = "linux", target_os = "android"))]
-
 use rsguard::stringrep::{
     reset_class_mapping, set_class_mapping, string_to_av_perm, string_to_security_class,
 };
@@ -19,7 +17,7 @@ fn mapped_decision_uses_the_callers_bits() {
         return;
     };
     let me = SecurityContext::current().expect("current context");
-    let sid = selinux.avc().context_to_sid(&me).expect("sid");
+    let sid = selinux.avc().context_to_sid(&me);
 
     // The kernel's own numbering first: `file` read and write are not
     // bits 0 and 1, so a decision left in kernel bits cannot pass for

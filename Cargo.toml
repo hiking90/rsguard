@@ -32,13 +32,15 @@ targets = ["x86_64-unknown-linux-gnu", "aarch64-linux-android"]
 [dependencies]
 thiserror = "2.0"
 rustix = { version = "1", features = ["fs", "mm", "event", "process", "thread", "param", "net", "mount"] }
-strum_macros = "0.28"
 log = "0.4"
 regex-automata = { version = "0.4", features = ["std", "dfa-build", "dfa-onepass", "dfa-search"] }
 # The version regex-automata uses; rsguard builds the anchored HIR itself.
 regex-syntax = "0.8"
 libc = "0.2"
 lru = "0.18"
+# The hasher of lru's own map (through hashbrown), for the AVC's
+# per-thread copies and the class cache.
+foldhash = "0.2"
 sha1 = "0.10"
 sha2 = "0.10"
 

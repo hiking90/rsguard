@@ -21,13 +21,12 @@ item applies on every target, Android included, unless it names one.
 
 - For each input, rsguard first tries its own compiled form,
   `<path>.bin.ra`, which libselinux never reads; see
-  [bin-ra.md](bin-ra.md). Without a usable one it chooses among
-  `<path>`, `<path>.bin` and `<path>.rctx`, a name earlier rsguard
-  versions read, as libselinux chooses between the first two: the
-  newest, and the oldest if the newest fails to parse.
+  [bin-ra.md](bin-ra.md). Without a usable one it chooses between
+  `<path>` and `<path>.bin` as libselinux does: the newer, and the
+  older if the newer fails to parse.
 - Only the candidates this process can read take part in that choice,
   so an unreadable newer `.bin` does not hide the text, as in 3.12.
-- When the newest candidate fails to parse and another one loads, the
+- When the newer candidate fails to parse and the older one loads, the
   failed attempt's specs are dropped; libselinux keeps them.
 - A compiled `file_contexts.bin` whose file kind byte is above 7 fails
   to load, as in 3.11.
@@ -42,14 +41,21 @@ item applies on every target, Android included, unless it names one.
   both, as AOSP's does.
 - Up to 254 paths may be loaded, besides the two overlays, as 3.12
   takes them; 3.11 and earlier failed past eight files when a digest was
-  requested, and rsguard always computes the digest. 3.12 also counts
-  the validate and subset options toward its limit, which rsguard does
-  not.
+  requested (`LabelFileBuilder::digest`, `SELABEL_OPT_DIGEST`). 3.12
+  also counts other options, such as validate and subset, toward its
+  limit; rsguard counts only paths and has no subset option.
 - On Linux, a `*` in a `file_contexts.subs` source is one whole path
   component and stands for one component of the path; a `*` inside a
   component fails the load, as in 3.12.
 - On Linux, a `.subs` line is read whole; libselinux reads it in
   1024-byte pieces, so it splits a longer line into several.
+- There is no counterpart of `SELABEL_OPT_SUBSET`
+  (`matchpathcon_init_prefix`), which libselinux has deprecated since
+  2.5: every load reads the whole file. libselinux's releases also
+  disagree on it. 3.7, and AOSP, keep every spec whose first component
+  is a prefix of the subset (`strncmp`, as matchpathcon(3) describes
+  it). 3.8 to 3.12 do so for a literal pattern but keep a regex only
+  when its first component equals the subset's.
 - The check of a validating load is given to that load alone
   (`LabelFileBuilder::validate_with`); libselinux's
   `SELINUX_CB_VALIDATE` callback applies to every handle of the
@@ -303,4 +309,5 @@ item applies on every target, Android included, unless it names one.
   libselinux on the same system.
 - `PropertyContexts` follows `init`'s property_info rules (`exact`
   entries match whole names only) rather than libselinux's prefix-only
-  property backend.
+  property backend. A line that is not UTF-8 is logged and skipped,
+  where `init` reads its bytes.
