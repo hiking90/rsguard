@@ -169,11 +169,11 @@ item applies on every target, Android included, unless it names one.
   lists, so it also skips a labeled filesystem mounted below an
   unlabeled one.
 - A non-directory entry is not `fstat`-ed, as in libselinux since 3.11
-  (05e969c2): its type comes from `d_type` and, for the check above,
-  its device from its directory. rsguard keeps the `fstat` when an
-  unlabeled filesystem is mounted on a non-directory, and under
-  `skip_multilink`, which reads `st_nlink`; libselinux keeps it only
-  for `xdev` and hard-link tracking.
+  (05e969c2, d5593544): its type comes from `d_type` and, for the check
+  above, its device from its directory. Both keep the `fstat` under
+  `xdev`, hard-link tracking and `skip_multilink`; rsguard also keeps it
+  when an unlabeled filesystem is mounted on a non-directory, which
+  gives that entry a device of its own.
 - Hard-link tracking keys inodes by `(st_dev, st_ino)` over all the
   paths of one run; libselinux uses `st_ino` per starting path.
 - A file on a read-only filesystem is skipped with an info line, as in

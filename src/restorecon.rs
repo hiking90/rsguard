@@ -52,12 +52,13 @@
 //! pinned without `fstat`: its file type comes from `d_type` and its
 //! device from its directory. A rename between `readdir` and `openat`
 //! that turns it into a directory then goes unseen; it is looked up
-//! by its old type and not walked. The `fstat` stays for an entry of
-//! unknown type, and for every entry under
-//! [`RestoreconRun::xdev`], [`RestoreconRun::track_hardlinks`],
-//! [`RestoreconRun::skip_multilink`], or when a filesystem without
-//! `seclabel` is mounted on a non-directory, which gives that entry a
-//! device of its own.
+//! by its old type and not walked. As in libselinux (d5593544 adds
+//! the last), the `fstat` stays for an entry of unknown type and for
+//! every entry under [`RestoreconRun::xdev`],
+//! [`RestoreconRun::track_hardlinks`] or
+//! [`RestoreconRun::skip_multilink`]. rsguard also keeps it when a
+//! filesystem without `seclabel` is mounted on a non-directory, which
+//! gives that entry a device of its own.
 //!
 //! A directory's `security.sehash` is written when the last entry of
 //! its subtree has been relabeled, whichever thread that happens on,
@@ -1299,7 +1300,7 @@ struct Shared<'a> {
     /// Off with one thread, where it would only add an allocation.
     pin_outside_lock: bool,
     /// Pin a non-directory entry without `fstat` ([`pin_typed`]), as
-    /// libselinux does since 3.11 (05e969c2): nothing reads its device
+    /// libselinux does since 3.11 (05e969c2, d5593544): nothing reads its device
     /// beyond the directory's, its inode, or its link count. On unless
     /// `xdev`, hard link tracking, `skip_multilink`, or a filesystem
     /// without `seclabel` mounted on a non-directory.
