@@ -1,30 +1,38 @@
 // Copyright 2022 Jeff Kim <hiking90@gmail.com>
 // SPDX-License-Identifier: Apache-2.0
 
-//! Measures how much RSS is duplicated across N processes that each
-//! load the same `.bin.ra` archive.
+//! Measures the memory that N processes use when each loads the same
+//! `file_contexts`, to compare a text load with a `.bin.ra` load.
 //!
-//! The fork shape follows workloads that load the same policy in many
-//! processes: Android `init` spawning service processes, container orchestrators
-//! launching identical workloads, `selinuxd` + `restorecond` + …
-//! consumers running side-by-side. Each child calls
-//! `Label::<LabelFile>::new` and then sleeps; the parent reads
-//! `/proc/<pid>/smaps_rollup` to attribute RSS into:
+//! A load from text builds every regex DFA on the process's heap. A
+//! load from a `.bin.ra` archive maps the archive and reads the DFAs
+//! from that mapping, so their pages are shared through the page cache
+//! by every process that maps the same file.
 //!
-//! - **`Private_Clean` + `Private_Dirty`** — process-private heap.
-//!   Today's `OnceLock<CompiledDfa>` lives here because
-//!   `DFA::to_owned()` allocates `Vec<u32>` on the process heap.
-//! - **`Shared_Clean`** — pages backed by a file mapping shared
-//!   across processes (page cache). The mmap of `.bin.ra` is here.
-//! - **`Pss`** — proportional set size; a page shared by N processes
-//!   contributes `1/N` to each. Best single-number summary.
+//! Each child loads the file, compiles every regex spec, reports ready
+//! and waits; the parent then reads each child's
+//! `/proc/<pid>/smaps_rollup` and prints:
+//!
+//! - **`Private_Clean` + `Private_Dirty`**: pages only this process
+//!   uses, including the heap. DFAs built from text count here.
+//! - **`Shared_Clean`**: file-backed pages that other processes also
+//!   map. An archive's DFAs count here.
+//! - **`Pss`**: proportional set size; a page shared by N processes
+//!   adds `1/N` to each.
 //!
 //! Usage:
 //!   cargo run --release --example multiproc_rss -- <file_contexts> [N]
 //!
-//! `<file_contexts>` is the text source; the sibling `.bin.ra` is
-//! probed automatically (you must precompile it first with
-//! `rsfcontext_compile`). `N` defaults to 20.
+//! `N` defaults to 20. A load uses `<file_contexts>.bin.ra` when it
+//! exists and matches the text; otherwise it reads the text. To compare
+//! the two, run once without the archive and once after
+//! `rsfcontext_compile <file_contexts>`; the first line printed says
+//! whether the archive exists. An archive that cannot be used is
+//! reported at info level and the text is read instead.
+//!
+//! With `RSGUARD_BASELINE` set, the children do not load anything, so
+//! the output is the fixed per-process overhead (binary, libc,
+//! allocator) to subtract from a measured run.
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -43,7 +51,7 @@ fn main() {
         None => {
             eprintln!(
                 "usage: multiproc_rss <file_contexts> [N]\n\n\
-                 The sibling .bin.ra is auto-probed. Precompile with\n\
+                 <file_contexts>.bin.ra is used when it exists. Build it with\n\
                  `cargo run --release --bin rsfcontext_compile -- <file_contexts>`."
             );
             std::process::exit(2);
@@ -69,34 +77,47 @@ fn main() {
 }
 
 fn run_child(fc: &std::path::Path, baseline: bool) {
-    let n_ok = if baseline {
-        // Baseline mode: do NOT load the labeler. This isolates the
-        // fixed per-process overhead (binary text, libc, allocator
-        // arena) so the parent can subtract it from the labeled
-        // measurement to get the labeler's actual contribution.
-        0
-    } else {
-        let label = LabelFile::builder()
+    // Baseline mode loads nothing, which isolates the fixed per-process
+    // overhead (binary text, libc, allocator arena).
+    let label = (!baseline).then(|| {
+        LabelFile::builder()
             .path(fc)
             .base_only(true)
             .build()
-            .expect("child LabelFile::builder failed");
-        label.__force_compile_all_regex()
-    };
+            .expect("child LabelFile::builder failed")
+    });
+    // A regex spec's DFA is built, or read from the archive, on its
+    // first match. This hidden helper (not part of the API) does it
+    // for every spec, so the RSS does not depend on which paths
+    // happened to be looked up.
+    let n_ok = label
+        .as_ref()
+        .map_or(0, LabelFile::__force_compile_all_regex);
 
     let mut stdout = std::io::stdout().lock();
     writeln!(stdout, "READY {}", n_ok).expect("READY write");
     stdout.flush().expect("flush");
 
     // Block on stdin so the parent can read /proc/<pid>/smaps_rollup
-    // while this process is still alive.
+    // while this process is still alive and still holds `label`.
     let mut buf = [0u8; 1];
     let _ = std::io::stdin().read_exact(&mut buf);
+    drop(label);
 }
 
 fn run_parent(fc: &PathBuf, n: usize) {
     let exe = std::env::current_exe().expect("current_exe");
 
+    let archive = LabelFile::bin_ra_path(fc);
+    eprintln!(
+        "multiproc_rss: {} {}",
+        archive.display(),
+        if archive.exists() {
+            "exists; a usable archive is loaded instead of the text"
+        } else {
+            "does not exist; the text is loaded"
+        }
+    );
     eprintln!(
         "multiproc_rss: spawning {} children for {}",
         n,
@@ -107,7 +128,7 @@ fn run_parent(fc: &PathBuf, n: usize) {
     let child_env = if baseline { "baseline" } else { "1" };
 
     if baseline {
-        eprintln!("  (BASELINE mode: children skip Label::new — measures fixed overhead)");
+        eprintln!("  (baseline: children load nothing; this is the fixed overhead)");
     }
 
     let mut children: Vec<(Child, ChildStdout)> = Vec::with_capacity(n);
@@ -127,7 +148,7 @@ fn run_parent(fc: &PathBuf, n: usize) {
         }
     }
 
-    // Wait until every child has finished `Label::new + __force_compile_all_regex`.
+    // Wait until every child has loaded the file and built its DFAs.
     for (i, (_, ref mut out)) in children.iter_mut().enumerate() {
         let mut reader = BufReader::new(out);
         let mut line = String::new();
@@ -167,7 +188,6 @@ fn run_parent(fc: &PathBuf, n: usize) {
                 "Private_Dirty",
                 "Referenced",
                 "Anonymous",
-                "File",
             ] {
                 if let Some(rest) = line.strip_prefix(&format!("{}:", key)) {
                     if let Some(num) = rest.split_whitespace().next() {
@@ -198,7 +218,6 @@ fn run_parent(fc: &PathBuf, n: usize) {
         "Shared_Clean",
         "Shared_Dirty",
         "Anonymous",
-        "File",
     ] {
         let total = totals.get(key).copied().unwrap_or(0);
         let mean = total / count;
@@ -208,16 +227,12 @@ fn run_parent(fc: &PathBuf, n: usize) {
         + totals.get("Private_Dirty").copied().unwrap_or(0);
     let shared_total = totals.get("Shared_Clean").copied().unwrap_or(0);
     eprintln!(
-        "\n  → Private (heap, owned `Vec<u32>` lives here) total:  {} kB",
+        "\n  Private total (heap; DFAs built from text):      {} kB",
         private_total
     );
     eprintln!(
-        "  → Shared_Clean (file-backed mmap, page-cache shared): {} kB",
+        "  Shared_Clean total (file mappings; archive DFAs): {} kB",
         shared_total
-    );
-    eprintln!(
-        "  → If true zero-copy moved Private → Shared_Clean, the\n     {} kB above would drop ~proportionally.",
-        private_total
     );
 
     // Tear children down: close stdin → child unblocks → exits.

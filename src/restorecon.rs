@@ -14,7 +14,8 @@
 //!
 //! Every entry is opened with `O_PATH | O_NOFOLLOW` relative to its
 //! parent directory's fd, and all later operations go through that fd:
-//! `fstat`, the label read and the label write. Swapping a path
+//! the label read, the label write, and `fstat` where the walk needs
+//! it (see below). Swapping a path
 //! component for a symlink between those calls cannot redirect the
 //! write to another file. libselinux has pinned entries the same way
 //! since 3.11 (67bc978b); earlier releases resolve the full path for
@@ -42,8 +43,8 @@
 //! releasing the lock (lookup, label read and write). An entry that may
 //! be a directory (`d_type` directory or unknown) is also pinned under
 //! the lock, with its sehash check and the push onto the stack, so the
-//! walk order holds; any other entry is pinned (`openat`, `fstat`, xdev
-//! check) after the lock is released. libselinux pins every entry
+//! walk order holds; any other entry is pinned (`openat`, plus `fstat`
+//! and the xdev check where they apply) after the lock is released. libselinux pins every entry
 //! under the lock. With one thread, the default, the calling thread
 //! runs the same loop, pins every entry itself, and no thread is
 //! created.
@@ -52,12 +53,13 @@
 //! pinned without `fstat`: its file type comes from `d_type` and its
 //! device from its directory. A rename between `readdir` and `openat`
 //! that turns it into a directory then goes unseen; it is looked up
-//! by its old type and not walked. The `fstat` stays for an entry of
-//! unknown type, and for every entry under
-//! [`RestoreconRun::xdev`], [`RestoreconRun::track_hardlinks`],
-//! [`RestoreconRun::skip_multilink`], or when a filesystem without
-//! `seclabel` is mounted on a non-directory, which gives that entry a
-//! device of its own.
+//! by its old type and not walked. As in libselinux (d5593544 adds
+//! the last), the `fstat` stays for an entry of unknown type and for
+//! every entry under [`RestoreconRun::xdev`],
+//! [`RestoreconRun::track_hardlinks`] or
+//! [`RestoreconRun::skip_multilink`]. rsguard also keeps it when a
+//! filesystem without `seclabel` is mounted on a non-directory, which
+//! gives that entry a device of its own.
 //!
 //! A directory's `security.sehash` is written when the last entry of
 //! its subtree has been relabeled, whichever thread that happens on,
@@ -884,14 +886,14 @@ where
         0 => std::thread::available_parallelism().map_or(1, |n| n.get()),
         n => n,
     };
-    let (unlabeled, unlabeled_on_file) = if opts.skip_non_seclabel {
-        mounts::unlabeled_devices()
+    let unlabeled = if opts.skip_non_seclabel {
+        mounts::unlabeled_mounts()
     } else {
-        (HashSet::new(), false)
+        Vec::new()
     };
     let run = RunState {
-        unlabeled,
-        unlabeled_on_file,
+        unlabeled: unlabeled.iter().map(|m| m.dev).collect(),
+        unlabeled_on_file: mounts::any_on_non_directory(&unlabeled),
         inodes: opts.track_hardlinks.then(|| Mutex::new(HashMap::new())),
         progress,
         matched: AtomicU64::new(0),
@@ -919,9 +921,10 @@ where
 
 /// State one [`RestoreconRun::run`] shares across its starting paths.
 struct RunState<'a> {
-    /// See [`mounts::unlabeled_devices`]; empty when the check is off.
+    /// Devices of [`mounts::unlabeled_mounts`]; empty when the check is
+    /// off.
     unlabeled: HashSet<u64>,
-    /// One of `unlabeled` is mounted on a non-directory.
+    /// See [`mounts::any_on_non_directory`].
     unlabeled_on_file: bool,
     /// `(st_dev, st_ino)` → the first path's spec, under
     /// [`RestoreconRun::track_hardlinks`].
@@ -1299,7 +1302,7 @@ struct Shared<'a> {
     /// Off with one thread, where it would only add an allocation.
     pin_outside_lock: bool,
     /// Pin a non-directory entry without `fstat` ([`pin_typed`]), as
-    /// libselinux does since 3.11 (05e969c2): nothing reads its device
+    /// libselinux does since 3.11 (05e969c2, d5593544): nothing reads its device
     /// beyond the directory's, its inode, or its link count. On unless
     /// `xdev`, hard link tracking, `skip_multilink`, or a filesystem
     /// without `seclabel` mounted on a non-directory.
