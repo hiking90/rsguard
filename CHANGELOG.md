@@ -22,7 +22,10 @@ deliberate difference.
 - `file_contexts` labeling from text, compiled `file_contexts.bin` (v5
   and v6) and rsguard's own `.bin.ra` archive: lookups, best match,
   partial match and `security.sehash` digests for every released
-  libselinux input (`SehashInput`).
+  libselinux input (`SehashInput`). The digest of the loaded files is
+  kept only when the load asks for it with `LabelFileBuilder::digest`
+  (`SELABEL_OPT_DIGEST`); otherwise `LabelFile::digest` fails with
+  `EINVAL`, as `selabel_digest` does.
 - `restorecon`, single-threaded or parallel, and `restorecon_xattr`.
 - Android's per-partition context files: property, service, hwservice,
   vndservice, tee_service and keystore2_key contexts.
