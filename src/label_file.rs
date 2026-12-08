@@ -8,6 +8,9 @@
 //! `.subs[_dist]`) and the compiled `file_contexts.bin` cache in both
 //! v5 (flat) and v6 (TREE_LAYOUT) layouts (the PCRE2 blob is skipped and
 //! each regex is recompiled through the `regex_compat` RE2 adapter).
+//! A load first looks for rsguard's own `.bin.ra` archive next to the
+//! text ([`LabelFile::bin_ra_path`]) and maps its prebuilt DFAs
+//! instead; `docs/bin-ra.md` in the repository describes the format.
 //!
 //! See [`crate::LabelFile`] for the user-facing front-end; this module
 //! is the engine room.

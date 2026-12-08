@@ -646,7 +646,7 @@ static NEXT_TABLE: AtomicU64 = AtomicU64::new(1);
 #[non_exhaustive]
 pub struct AvcStats {
     /// Lookups in the decision cache. Each is counted as a hit or a
-    /// miss, unless the cache's lock was poisoned.
+    /// miss.
     pub entry_lookups: u32,
     /// Lookups that found a cached decision covering every requested
     /// bit.

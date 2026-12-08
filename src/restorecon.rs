@@ -14,7 +14,8 @@
 //!
 //! Every entry is opened with `O_PATH | O_NOFOLLOW` relative to its
 //! parent directory's fd, and all later operations go through that fd:
-//! `fstat`, the label read and the label write. Swapping a path
+//! the label read, the label write, and `fstat` where the walk needs
+//! it (see below). Swapping a path
 //! component for a symlink between those calls cannot redirect the
 //! write to another file. libselinux has pinned entries the same way
 //! since 3.11 (67bc978b); earlier releases resolve the full path for
@@ -42,8 +43,8 @@
 //! releasing the lock (lookup, label read and write). An entry that may
 //! be a directory (`d_type` directory or unknown) is also pinned under
 //! the lock, with its sehash check and the push onto the stack, so the
-//! walk order holds; any other entry is pinned (`openat`, `fstat`, xdev
-//! check) after the lock is released. libselinux pins every entry
+//! walk order holds; any other entry is pinned (`openat`, plus `fstat`
+//! and the xdev check where they apply) after the lock is released. libselinux pins every entry
 //! under the lock. With one thread, the default, the calling thread
 //! runs the same loop, pins every entry itself, and no thread is
 //! created.

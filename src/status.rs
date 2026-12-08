@@ -3,7 +3,8 @@
 
 //! SELinux kernel status page interface.
 //!
-//! This module provides access to the SELinux kernel status page at `/selinux/status`.
+//! This module provides access to the SELinux kernel status page at
+//! `/sys/fs/selinux/status`.
 //! It allows monitoring SELinux enforcing mode, policy reload events, and other status
 //! information without making system calls for each query.
 
@@ -193,7 +194,8 @@ pub(crate) struct Snapshot {
 impl Status {
     /// Opens and maps the SELinux kernel status page.
     ///
-    /// This function attempts to open `/selinux/status` and map it into memory.
+    /// This function attempts to open `status` under the selinuxfs mount
+    /// (`/sys/fs/selinux/status`) and map it into memory.
     /// The status page provides efficient access to SELinux state without
     /// requiring system calls for each query.
     ///
