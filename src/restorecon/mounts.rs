@@ -25,20 +25,16 @@ pub(super) struct Mount {
     pub seclabel: bool,
 }
 
-/// Devices of the superblocks mounted without `seclabel`.
+/// The mounts of superblocks that no line lists with `seclabel`; an
+/// entry whose `st_dev` is one of theirs is skipped.
 ///
 /// Empty when SELinux is disabled, where no mount shows `seclabel`, as
 /// libselinux skips the check then. A device that appears in no line
-/// (a btrfs subvolume's anonymous device, for one) is never in the set,
+/// (a btrfs subvolume's anonymous device, for one) is never among them,
 /// so an entry is excluded only when a mount says so.
-///
-/// The flag says whether one of them is mounted on a non-directory (a
-/// file bind mount), the only place where a non-directory's `st_dev`
-/// differs from its directory's. A mount point that cannot be stat-ed
-/// counts as one.
-pub(super) fn unlabeled_devices() -> (HashSet<u64>, bool) {
+pub(super) fn unlabeled_mounts() -> Vec<Mount> {
     if !crate::Selinux::is_enabled() {
-        return (HashSet::new(), false);
+        return Vec::new();
     }
     let mounts = read();
     let labeled: HashSet<u64> = mounts
@@ -46,17 +42,23 @@ pub(super) fn unlabeled_devices() -> (HashSet<u64>, bool) {
         .filter(|m| m.seclabel)
         .map(|m| m.dev)
         .collect();
-    let unlabeled: Vec<&Mount> = mounts
-        .iter()
+    mounts
+        .into_iter()
         .filter(|m| !labeled.contains(&m.dev))
-        .collect();
-    let on_file = unlabeled.iter().any(|m| {
-        let flags = rustix::fs::AtFlags::SYMLINK_NOFOLLOW | rustix::fs::AtFlags::NO_AUTOMOUNT;
+        .collect()
+}
+
+/// Whether one of `mounts` is mounted on a non-directory (a file bind
+/// mount), the only place where a non-directory's `st_dev` differs
+/// from its directory's. A mount point that cannot be stat-ed counts as
+/// one. One `statat` per mount.
+pub(super) fn any_on_non_directory(mounts: &[Mount]) -> bool {
+    let flags = rustix::fs::AtFlags::SYMLINK_NOFOLLOW | rustix::fs::AtFlags::NO_AUTOMOUNT;
+    mounts.iter().any(|m| {
         rustix::fs::statat(rustix::fs::CWD, &m.mount_point, flags).map_or(true, |st| {
             rustix::fs::FileType::from_raw_mode(st.st_mode) != rustix::fs::FileType::Directory
         })
-    });
-    (unlabeled.iter().map(|m| m.dev).collect(), on_file)
+    })
 }
 
 /// One mount per superblock that has `seclabel`, the first listed.

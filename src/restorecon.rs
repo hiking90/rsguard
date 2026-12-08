@@ -885,14 +885,14 @@ where
         0 => std::thread::available_parallelism().map_or(1, |n| n.get()),
         n => n,
     };
-    let (unlabeled, unlabeled_on_file) = if opts.skip_non_seclabel {
-        mounts::unlabeled_devices()
+    let unlabeled = if opts.skip_non_seclabel {
+        mounts::unlabeled_mounts()
     } else {
-        (HashSet::new(), false)
+        Vec::new()
     };
     let run = RunState {
-        unlabeled,
-        unlabeled_on_file,
+        unlabeled: unlabeled.iter().map(|m| m.dev).collect(),
+        unlabeled_on_file: mounts::any_on_non_directory(&unlabeled),
         inodes: opts.track_hardlinks.then(|| Mutex::new(HashMap::new())),
         progress,
         matched: AtomicU64::new(0),
@@ -920,9 +920,10 @@ where
 
 /// State one [`RestoreconRun::run`] shares across its starting paths.
 struct RunState<'a> {
-    /// See [`mounts::unlabeled_devices`]; empty when the check is off.
+    /// Devices of [`mounts::unlabeled_mounts`]; empty when the check is
+    /// off.
     unlabeled: HashSet<u64>,
-    /// One of `unlabeled` is mounted on a non-directory.
+    /// See [`mounts::any_on_non_directory`].
     unlabeled_on_file: bool,
     /// `(st_dev, st_ino)` → the first path's spec, under
     /// [`RestoreconRun::track_hardlinks`].

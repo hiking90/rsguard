@@ -178,7 +178,10 @@ impl<'a> SehashScan<'a> {
     pub fn run(self) -> Result<Vec<SehashEntry>> {
         let mut walk = WalkState {
             unlabeled: if self.skip_non_seclabel {
-                mounts::unlabeled_devices().0
+                mounts::unlabeled_mounts()
+                    .into_iter()
+                    .map(|m| m.dev)
+                    .collect()
             } else {
                 HashSet::new()
             },
