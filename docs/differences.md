@@ -112,6 +112,12 @@ item applies on every target, Android included, unless it names one.
   match, such as at its match limit on a pathological pattern and path;
   on Android, as in 3.7, the spec does not match. rsguard's DFAs do not
   backtrack and give the answer PCRE2 would give with no limit.
+- A pattern whose NFA or DFA would need more than 10 MiB, such as `.*>`
+  followed by fourteen `.`, does not compile in rsguard: lookups that
+  reach it fail as above, and a validating load fails. PCRE2 compiles
+  such a pattern into a backtracking program, so libselinux matches it.
+  The largest automaton of the Fedora and AOSP policies tested is
+  63 KB.
 
 ## Comparing label stores
 
