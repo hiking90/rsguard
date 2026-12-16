@@ -4,6 +4,15 @@ Changes that a user of a previous release can observe are listed here:
 the public API, results that differ from before, input that is newly
 refused, and defaults. Each release says what to change when upgrading.
 
+## Unreleased
+
+- A `file_contexts` regex whose NFA or DFA would need more than 10 MiB
+  no longer compiles, where 0.1.0 kept building it until the process
+  ran out of memory: a 72-byte pattern took over 2 GB. A lookup that
+  reaches it fails with `EINVAL`, and a validating load fails. Policy
+  patterns need far less (63 KB at most in the Fedora and AOSP
+  policies tested), so nothing changes for them.
+
 ## 0.1.0
 
 The first release on crates.io.

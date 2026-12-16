@@ -3914,6 +3914,10 @@ impl std::fmt::Display for DfaBuildError {
 /// anchored only its first and last branches. The wrapping is done on
 /// the parsed pattern, not on the string: a string wrap would make
 /// `a)|(b` valid, and a `(?x)` comment would swallow the closing `)$`.
+///
+/// The NFA, the DFA and the determinizer's working memory are each
+/// capped at [`AUTOMATON_SIZE_LIMIT`]; a pattern over it fails as one
+/// that does not compile.
 #[allow(clippy::result_large_err)]
 fn build_byte_dfa(pattern: &str) -> std::result::Result<DFA<Vec<u32>>, DfaBuildError> {
     use regex_syntax::hir::{Hir, Look};
@@ -3929,13 +3933,37 @@ fn build_byte_dfa(pattern: &str) -> std::result::Result<DFA<Vec<u32>>, DfaBuildE
         syntax::parse_with(pattern, &config).map_err(|e| DfaBuildError::Syntax(Box::new(e)))?;
     let whole = Hir::concat(vec![Hir::look(Look::Start), hir, Hir::look(Look::End)]);
     let nfa = thompson::Compiler::new()
-        .configure(thompson::Config::new().utf8(false))
+        .configure(
+            thompson::Config::new()
+                .utf8(false)
+                .nfa_size_limit(Some(AUTOMATON_SIZE_LIMIT)),
+        )
         .build_from_hir(&whole)
         .map_err(DfaBuildError::Nfa)?;
     DenseBuilder::new()
+        .configure(
+            DFA::config()
+                .dfa_size_limit(Some(AUTOMATON_SIZE_LIMIT))
+                .determinize_size_limit(Some(AUTOMATON_SIZE_LIMIT)),
+        )
         .build_from_nfa(&nfa)
         .map_err(DfaBuildError::Dfa)
 }
+
+/// Heap bytes [`build_byte_dfa`] lets each of the NFA, the DFA and the
+/// determinizer use.
+///
+/// regex-automata sets no limit by default, and a short pattern can
+/// need an automaton exponential in its length: `.*>` followed by `n`
+/// dots needs 2^n DFA states (over the limit from n = 14), and
+/// `((a{1000}){1000}){100}` (22 bytes) a 10^8-state NFA, which took
+/// 6.6 GB before failing on the DFA side. The largest of 8,310 patterns
+/// from a Fedora `file_contexts` and AOSP's plat and vendor ones needs
+/// a 63 KB DFA and a 5 KB NFA, so 10 MiB, the `regex` crate's default
+/// NFA limit, leaves two orders of magnitude for policy patterns while
+/// a pattern over it fails in well under a second (5 to 15 s in the
+/// ASan-instrumented fuzz build).
+const AUTOMATON_SIZE_LIMIT: usize = 10 << 20;
 
 /// Why [`scan_literal_prefix`] stopped before the end of a pattern —
 /// surfaced so each caller can emit its own diagnostic.
@@ -5461,6 +5489,22 @@ mod tests {
             SehashInput::V3_0,
         );
         assert_eq!(flat, want);
+    }
+
+    /// A pattern whose automaton would outgrow [`AUTOMATON_SIZE_LIMIT`]
+    /// fails as one that does not compile, instead of taking gigabytes.
+    /// The first is the `text_fc` fuzz input that ran out of memory in
+    /// the DFA; the second outgrows the NFA.
+    #[test]
+    fn an_automaton_over_the_size_limit_does_not_compile() {
+        let dfa = ".\x07%/.A*A.>.%..../..*>.................AA%..............................>";
+        assert!(matches!(build_byte_dfa(dfa), Err(DfaBuildError::Dfa(_))));
+        let lf = LabelFile::from_bytes(format!("{dfa}\t!S").as_bytes()).unwrap();
+        let err = lf.lookup("/etc/passwd", 0).unwrap_err();
+        assert_eq!(err.errno(), Some(rustix::io::Errno::INVAL), "{err}");
+
+        let nfa = "((a{1000}){1000}){100}";
+        assert!(matches!(build_byte_dfa(nfa), Err(DfaBuildError::Nfa(_))));
     }
 
     /// A lookup fails only if libselinux reaches the spec: walking from
